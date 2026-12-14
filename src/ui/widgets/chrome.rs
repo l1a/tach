@@ -11,7 +11,14 @@ use ratatui::text::{Line, Span};
 use crate::ui::theme::Theme;
 
 /// Tab labels shown across the top navigation strip.
-pub const TAB_TITLES: [&str; 6] = ["Overview", "CPU", "GPU", "Disk/Net", "Processes", "Sensors"];
+pub const TAB_TITLES: [&str; 6] = [
+    "Overview",
+    "CPU",
+    "GPU/NPU",
+    "Disk/Net",
+    "Processes",
+    "Sensors",
+];
 
 /// Hitbox returned for each tab rendered by [`render_tab_bar`] so mouse clicks switch tabs.
 #[derive(Debug, Clone, Copy)]
@@ -22,12 +29,31 @@ pub struct TabHitbox {
     pub row: u16,
 }
 
-/// Draws a borderless section header: `▎ Title  right_metric ──────────`.
+/// Draws a borderless section header with a single-colored metric string:
+/// `▎ Title  metric ──────────`.
 pub fn draw_section_header(
     buf: &mut Buffer,
     area: Rect,
     title: &str,
     metric: &str,
+    accent: ratatui::style::Color,
+    theme: &Theme,
+) {
+    let metrics = if metric.is_empty() {
+        Vec::new()
+    } else {
+        vec![(metric, accent)]
+    };
+    draw_section_header_spans(buf, area, title, &metrics, accent, theme);
+}
+
+/// Draws a borderless section header with individually colored metric spans:
+/// `▎ Title  span1 span2 ... ──────────`.
+pub fn draw_section_header_spans(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    metrics: &[(&str, ratatui::style::Color)],
     accent: ratatui::style::Color,
     theme: &Theme,
 ) {
@@ -41,11 +67,6 @@ pub fn draw_section_header(
         Style::default().fg(accent).add_modifier(Modifier::BOLD)
     };
     let title_style = Style::default().fg(theme.fg).add_modifier(Modifier::BOLD);
-    let metric_style = if theme.no_color {
-        Style::default()
-    } else {
-        Style::default().fg(accent)
-    };
     let rule_style = Style::default().fg(theme.rule);
 
     let mut x = area.x;
@@ -62,9 +83,16 @@ pub fn draw_section_header(
 
     put(buf, &mut x, "▎ ", bar_style);
     put(buf, &mut x, title, title_style);
-    if !metric.is_empty() {
+    if !metrics.is_empty() {
         put(buf, &mut x, "  ", Style::default());
-        put(buf, &mut x, metric, metric_style);
+        for &(text, color) in metrics {
+            let style = if theme.no_color {
+                Style::default()
+            } else {
+                Style::default().fg(color)
+            };
+            put(buf, &mut x, text, style);
+        }
     }
     if x + 1 < area.right() {
         put(buf, &mut x, " ", Style::default());

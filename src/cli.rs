@@ -30,6 +30,7 @@ pub enum TabArg {
     #[default]
     Overview,
     Cpu,
+    #[value(alias = "npu", alias = "gpu-npu")]
     Gpu,
     Io,
     Processes,

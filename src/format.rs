@@ -74,6 +74,44 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
+/// Computes the full visible graph time horizon in seconds from ring capacity and interval.
+pub fn graph_horizon_secs(capacity: usize, interval: std::time::Duration) -> u64 {
+    (capacity as f64 * interval.as_secs_f64()).round().max(1.0) as u64
+}
+
+/// Formats a graph X-axis horizon duration as a rounded, readable label (`2 min`, `1 min`, `30s`).
+pub fn format_horizon_label(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".to_string();
+    }
+    if secs >= 3_600 {
+        return format!("{}h", (secs + 1_800) / 3_600);
+    }
+    if secs >= 60 {
+        if secs.is_multiple_of(60) {
+            return format!("{} min", secs / 60);
+        }
+        if secs < 300 {
+            let half_mins = (secs + 15) / 30;
+            return if half_mins.is_multiple_of(2) {
+                format!("{} min", half_mins / 2)
+            } else if half_mins == 1 {
+                "30s".to_string()
+            } else {
+                format!("{}.5 min", half_mins / 2)
+            };
+        }
+        return format!("{} min", (secs + 30) / 60);
+    }
+    if secs >= 55 {
+        return "1 min".to_string();
+    }
+    if secs >= 15 {
+        return format!("{}s", ((secs + 2) / 5) * 5);
+    }
+    format!("{}s", secs.max(1))
+}
+
 /// Formats a clock frequency in MHz (`4.25 GHz` or `800 MHz`).
 pub fn format_freq_mhz(mhz: u64) -> String {
     if mhz >= 1_000 {
@@ -145,5 +183,17 @@ mod tests {
         assert_eq!(format_watts(12.34), "12.3 W");
         assert_eq!(format_temp(67.8), "68°C");
         assert_eq!(truncate_ellipsis("abcdef", 4), "abc…");
+        assert_eq!(
+            graph_horizon_secs(120, std::time::Duration::from_secs(1)),
+            120
+        );
+        assert_eq!(format_horizon_label(120), "2 min");
+        assert_eq!(format_horizon_label(117), "2 min");
+        assert_eq!(format_horizon_label(60), "1 min");
+        assert_eq!(format_horizon_label(58), "1 min");
+        assert_eq!(format_horizon_label(30), "30s");
+        assert_eq!(format_horizon_label(90), "1.5 min");
+        assert_eq!(format_horizon_label(240), "4 min");
+        assert_eq!(format_horizon_label(3_600), "1h");
     }
 }

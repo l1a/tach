@@ -13,7 +13,7 @@ use crate::ui::theme::Theme;
 const SHORTCUTS: &[(&str, &str)] = &[
     (
         "1 – 6 / Click",
-        "Switch tabs (Overview, CPU, GPU, Disk/Net, Processes, Sensors)",
+        "Switch tabs (Overview, CPU, GPU/NPU, Disk/Net, Processes, Sensors)",
     ),
     ("Tab / Shift+Tab", "Next / previous tab"),
     ("Space", "Pause / resume live telemetry sampling"),

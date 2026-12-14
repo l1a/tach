@@ -123,6 +123,7 @@ pub struct Theme {
     pub mem_slab: Color,
     pub mem_zram: Color,
     pub gpu: Color,
+    pub vram: Color,
     pub net_rx: Color,
     pub net_tx: Color,
     pub disk_r: Color,
@@ -132,13 +133,21 @@ pub struct Theme {
     pub crit: Color,
     pub selection_bg: Color,
     pub selection_fg: Color,
+    pub accent_ramp: GradientRamp,
     pub cpu_ramp: GradientRamp,
+    pub cpu_sys_ramp: GradientRamp,
+    pub cpu_iowait_ramp: GradientRamp,
+    pub mem_zram_ramp: GradientRamp,
     pub gpu_ramp: GradientRamp,
+    pub vram_ramp: GradientRamp,
     pub net_rx_ramp: GradientRamp,
     pub net_tx_ramp: GradientRamp,
     pub disk_r_ramp: GradientRamp,
     pub disk_w_ramp: GradientRamp,
     pub mem_ramp: GradientRamp,
+    pub good_ramp: GradientRamp,
+    pub warn_ramp: GradientRamp,
+    pub crit_ramp: GradientRamp,
     pub temp_ramp: GradientRamp,
 }
 
@@ -369,6 +378,7 @@ impl Theme {
             mem_slab,
             mem_zram,
             gpu,
+            vram: accent,
             net_rx,
             net_tx,
             disk_r,
@@ -378,19 +388,27 @@ impl Theme {
             crit,
             selection_bg,
             selection_fg,
+            accent_ramp: derive_glow_ramp(accent, bg),
             cpu_ramp: derive_glow_ramp(cpu, bg),
+            cpu_sys_ramp: derive_glow_ramp(cpu_sys, bg),
+            cpu_iowait_ramp: derive_glow_ramp(cpu_iowait, bg),
+            mem_zram_ramp: derive_glow_ramp(mem_zram, bg),
             gpu_ramp: derive_glow_ramp(gpu, bg),
+            vram_ramp: derive_glow_ramp(accent, bg),
             net_rx_ramp: derive_glow_ramp(net_rx, bg),
             net_tx_ramp: derive_glow_ramp(net_tx, bg),
             disk_r_ramp: derive_glow_ramp(disk_r, bg),
             disk_w_ramp: derive_glow_ramp(disk_w, bg),
             mem_ramp: derive_glow_ramp(mem_active, bg),
+            good_ramp: derive_glow_ramp(good, bg),
+            warn_ramp: derive_glow_ramp(warn, bg),
+            crit_ramp: derive_glow_ramp(crit, bg),
             temp_ramp: GradientRamp([good, good, warn, cpu_iowait, crit]),
         }
     }
 
     fn ansi() -> Self {
-        let ramp = |c: Color| GradientRamp([Color::DarkGray, c, c, c, Color::White]);
+        let ramp = |c: Color| GradientRamp([c, c, c, c, Color::White]);
         Self {
             id: ThemeId::Ansi,
             no_color: false,
@@ -410,6 +428,7 @@ impl Theme {
             mem_slab: Color::Magenta,
             mem_zram: Color::Cyan,
             gpu: Color::Magenta,
+            vram: Color::Cyan,
             net_rx: Color::Cyan,
             net_tx: Color::Yellow,
             disk_r: Color::Blue,
@@ -419,13 +438,21 @@ impl Theme {
             crit: Color::Red,
             selection_bg: Color::DarkGray,
             selection_fg: Color::White,
+            accent_ramp: ramp(Color::Cyan),
             cpu_ramp: ramp(Color::Blue),
+            cpu_sys_ramp: ramp(Color::Red),
+            cpu_iowait_ramp: ramp(Color::Yellow),
+            mem_zram_ramp: ramp(Color::Cyan),
             gpu_ramp: ramp(Color::Magenta),
+            vram_ramp: ramp(Color::Cyan),
             net_rx_ramp: ramp(Color::Cyan),
             net_tx_ramp: ramp(Color::Yellow),
             disk_r_ramp: ramp(Color::Blue),
             disk_w_ramp: ramp(Color::Magenta),
             mem_ramp: ramp(Color::Green),
+            good_ramp: ramp(Color::Green),
+            warn_ramp: ramp(Color::Yellow),
+            crit_ramp: ramp(Color::Red),
             temp_ramp: GradientRamp([
                 Color::Green,
                 Color::Green,
@@ -458,6 +485,7 @@ impl Theme {
             mem_slab: r,
             mem_zram: r,
             gpu: r,
+            vram: r,
             net_rx: r,
             net_tx: r,
             disk_r: r,
@@ -467,13 +495,21 @@ impl Theme {
             crit: r,
             selection_bg: r,
             selection_fg: r,
+            accent_ramp: ramp,
             cpu_ramp: ramp,
+            cpu_sys_ramp: ramp,
+            cpu_iowait_ramp: ramp,
+            mem_zram_ramp: ramp,
             gpu_ramp: ramp,
+            vram_ramp: ramp,
             net_rx_ramp: ramp,
             net_tx_ramp: ramp,
             disk_r_ramp: ramp,
             disk_w_ramp: ramp,
             mem_ramp: ramp,
+            good_ramp: ramp,
+            warn_ramp: ramp,
+            crit_ramp: ramp,
             temp_ramp: ramp,
         }
     }
@@ -493,23 +529,19 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Derives a 5-stop vertical glow ramp from `accent` over `bg` using HSL luminance modulation.
-pub fn derive_glow_ramp(accent: Color, bg: Color) -> GradientRamp {
-    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg_g, bb)) = (accent, bg) else {
+/// Derives a 5-stop vertical glow ramp starting at the exact `accent` seed and walking up
+/// in HSL lightness to a white-hot crest.
+pub fn derive_glow_ramp(accent: Color, _bg: Color) -> GradientRamp {
+    let Color::Rgb(ar, ag, ab) = accent else {
         return GradientRamp([accent, accent, accent, accent, accent]);
     };
     let (ah, asat, al) = rgb_to_hsl(ar, ag, ab);
-    let (_, _, bl) = rgb_to_hsl(br, bg_g, bb);
-    // Low stop sits cleanly above bg; top stop lifts lightness into a bright glowing crest.
-    let s0 = hsl_to_rgb(
-        ah,
-        (asat * 0.72).clamp(0.0, 1.0),
-        (bl + 0.14).min(al * 0.65),
-    );
-    let s1 = hsl_to_rgb(ah, (asat * 0.85).clamp(0.0, 1.0), bl + (al - bl) * 0.58);
-    let s2 = accent;
-    let s3 = hsl_to_rgb(ah, (asat * 0.96).clamp(0.0, 1.0), (al + 0.10).min(0.86));
-    let s4 = hsl_to_rgb(ah, (asat * 0.82).clamp(0.0, 1.0), (al + 0.22).min(0.94));
+    let cap = (al + 0.24).min(0.85).max(al);
+    let s0 = accent;
+    let s1 = hsl_to_rgb(ah, asat, al + (cap - al) / 3.0);
+    let s2 = hsl_to_rgb(ah, asat, al + (cap - al) * (2.0 / 3.0));
+    let s3 = hsl_to_rgb(ah, asat, cap);
+    let s4 = Color::Rgb(0xFF, 0xFF, 0xFF);
     GradientRamp([s0, s1, s2, s3, s4])
 }
 
@@ -612,5 +644,27 @@ mod tests {
             cur = cur.next();
         }
         assert_eq!(cur, ThemeId::CatppuccinMocha);
+    }
+
+    #[test]
+    fn all_themes_match_ramp_seed_to_semantic_color() {
+        for id in ThemeId::ALL {
+            let t = Theme::from_id(id, false);
+            assert_eq!(t.accent_ramp.at(0.0), t.accent, "{id:?} accent");
+            assert_eq!(t.cpu_ramp.at(0.0), t.cpu, "{id:?} cpu");
+            assert_eq!(t.cpu_sys_ramp.at(0.0), t.cpu_sys, "{id:?} cpu_sys");
+            assert_eq!(t.cpu_iowait_ramp.at(0.0), t.cpu_iowait, "{id:?} cpu_iowait");
+            assert_eq!(t.mem_ramp.at(0.0), t.mem_active, "{id:?} mem");
+            assert_eq!(t.mem_zram_ramp.at(0.0), t.mem_zram, "{id:?} mem_zram");
+            assert_eq!(t.gpu_ramp.at(0.0), t.gpu, "{id:?} gpu");
+            assert_eq!(t.vram_ramp.at(0.0), t.vram, "{id:?} vram");
+            assert_eq!(t.net_rx_ramp.at(0.0), t.net_rx, "{id:?} net_rx");
+            assert_eq!(t.net_tx_ramp.at(0.0), t.net_tx, "{id:?} net_tx");
+            assert_eq!(t.disk_r_ramp.at(0.0), t.disk_r, "{id:?} disk_r");
+            assert_eq!(t.disk_w_ramp.at(0.0), t.disk_w, "{id:?} disk_w");
+            assert_eq!(t.good_ramp.at(0.0), t.good, "{id:?} good");
+            assert_eq!(t.warn_ramp.at(0.0), t.warn, "{id:?} warn");
+            assert_eq!(t.crit_ramp.at(0.0), t.crit, "{id:?} crit");
+        }
     }
 }

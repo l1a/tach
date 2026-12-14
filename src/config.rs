@@ -91,7 +91,7 @@ fn parse_tab_name(s: &str) -> Option<TabArg> {
     match s.trim().to_ascii_lowercase().as_str() {
         "overview" | "1" => Some(TabArg::Overview),
         "cpu" | "2" => Some(TabArg::Cpu),
-        "gpu" | "3" => Some(TabArg::Gpu),
+        "gpu" | "npu" | "gpu/npu" | "gpu-npu" | "3" => Some(TabArg::Gpu),
         "io" | "disk" | "net" | "disk/net" | "4" => Some(TabArg::Io),
         "processes" | "procs" | "proc" | "5" => Some(TabArg::Processes),
         "sensors" | "temps" | "6" => Some(TabArg::Sensors),
