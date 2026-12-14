@@ -1,0 +1,231 @@
+.TH "TACH" "1" "" "tach 0.1.0" "System Monitor"
+
+.SH "NAME"
+.PP
+tach \- pure\-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars
+
+.SH "SYNOPSIS"
+.PP
+\fBtach\fP [\fIOPTIONS\fP]
+.PP
+\fBtach\fP \fB\-\-completions\fP \fISHELL\fP
+
+.SH "DESCRIPTION"
+.PP
+\fBtach\fP is a pure\-Rust terminal system monitor combining `\f[CR]btop\fP`\-class system depth with smooth\-scrolling 2x4 braille area waves, mirrored dual\-horizon disk and network I/O charts, animated 1/8th\-block glow bars, and borderless chrome\.
+.PP
+All live system telemetry and PID\-reuse\-safe process signaling are provided by `\f[CR]retch\-sysinfo\fP` (`\f[CR]default\-features = false, features = ["live"]\fP`)\.
+
+.SH "OPTIONS"
+\fB`\f[CR]\-\-theme\fP` \fITHEME\fP
+.RS
+Color theme preset\. One of `\f[CR]catppuccin\-mocha\fP` (default), `\f[CR]tokyo\-night\fP`, `\f[CR]nord\fP`, `\f[CR]gruvbox\fP`, `\f[CR]rose\-pine\fP`, `\f[CR]everforest\fP`, or `\f[CR]ansi\fP`\.
+.RE
+\fB`\f[CR]\-i\fP`, `\f[CR]\-\-interval\fP` \fIMS\fP
+.RS
+Sampling interval in milliseconds (clamped to `\f[CR]200\.\.=10000\fP`; default `\f[CR]1000\fP`)\.
+.RE
+\fB`\f[CR]\-t\fP`, `\f[CR]\-\-tab\fP` \fITAB\fP
+.RS
+Initial tab to display\. One of `\f[CR]overview\fP`, `\f[CR]cpu\fP`, `\f[CR]gpu\fP`, `\f[CR]io\fP`, `\f[CR]processes\fP`, or `\f[CR]sensors\fP`\.
+.RE
+\fB`\f[CR]\-\-json\fP`\fP
+.RS
+Emit a single warmed JSON telemetry snapshot (`\f[CR]hardware\fP` and `\f[CR]snapshot\fP` keys) to stdout and exit without entering raw terminal mode\. Conflicts with `\f[CR]\-\-jsonl\fP`\.
+.RE
+\fB`\f[CR]\-\-jsonl\fP`\fP
+.RS
+Stream newline\-delimited JSON snapshots continuously to stdout without entering raw terminal mode\.
+.RE
+\fB`\f[CR]\-\-count\fP` \fIN\fP
+.RS
+Maximum number of snapshots to emit in `\f[CR]\-\-jsonl\fP` mode\. Requires `\f[CR]\-\-jsonl\fP`\.
+.RE
+\fB`\f[CR]\-\-no\-color\fP`\fP
+.RS
+Disable ANSI colors\. Also enabled automatically when `\f[CR]NO_COLOR\fP` is set and non\-empty\.
+.RE
+\fB`\f[CR]\-\-stacked\fP`\fP
+.RS
+Render Network and Disk I/O waves stacked rather than mirrored dual\-horizon\. Conflicts with `\f[CR]\-\-mirrored\fP`\.
+.RE
+\fB`\f[CR]\-\-mirrored\fP`\fP
+.RS
+Render Network and Disk I/O waves as mirrored dual\-horizon panels (default)\.
+.RE
+\fB`\f[CR]\-\-include\-fuse\fP`\fP
+.RS
+Include `\f[CR]fuse\.*\fP` filesystems in disk usage telemetry\.
+.RE
+\fB`\f[CR]\-\-include\-loopback\fP`\fP
+.RS
+Include loopback (`\f[CR]lo\fP` / `\f[CR]lo0\fP`) interfaces in network telemetry\.
+.RE
+\fB`\f[CR]\-\-config\fP` \fIPATH\fP
+.RS
+Path to an alternate TOML configuration file\.
+.RE
+\fB`\f[CR]\-\-completions\fP` \fISHELL\fP
+.RS
+Generate shell completion scripts for \fISHELL\fP to stdout and exit\. Supported values: `\f[CR]bash\fP`, `\f[CR]elvish\fP`, `\f[CR]fish\fP`, `\f[CR]power\-shell\fP` (alias `\f[CR]powershell\fP`), `\f[CR]zsh\fP`, `\f[CR]nushell\fP`\.
+.RE
+\fB`\f[CR]\-h\fP`, `\f[CR]\-\-help\fP`\fP
+.RS
+Print help information and exit\.
+.RE
+\fB`\f[CR]\-V\fP`, `\f[CR]\-\-version\fP`\fP
+.RS
+Print version information and exit\.
+.RE
+
+.SH "INTERACTIVE CONTROLS"
+
+.SS "Global"
+\fB`\f[CR]1\fP`\-`\f[CR]6\fP`, `\f[CR]Tab\fP`, `\f[CR]Shift\-Tab\fP`\fP
+.RS
+Switch tabs (`\f[CR]Overview\fP`, `\f[CR]CPU\fP`, `\f[CR]GPU\fP`, `\f[CR]Disk/Net\fP`, `\f[CR]Processes\fP`, `\f[CR]Sensors\fP`)\.
+.RE
+\fB`\f[CR]Space\fP`\fP
+.RS
+Pause or resume telemetry sampling\.
+.RE
+\fB`\f[CR]+\fP` / `\f[CR]=\fP`, `\f[CR]\-\fP`\fP
+.RS
+Decrease or increase sampling interval by 200 ms (clamped to `\f[CR]200\.\.=10000\fP` ms)\.
+.RE
+\fB`\f[CR]T\fP`\fP
+.RS
+Cycle through built\-in color theme presets\.
+.RE
+\fB`\f[CR]m\fP`\fP
+.RS
+Toggle between mirrored dual\-horizon and stacked I/O wave layouts\.
+.RE
+\fB`\f[CR]r\fP`\fP
+.RS
+Force an immediate refresh (outside the `\f[CR]Processes\fP` tab)\.
+.RE
+\fB`\f[CR]?\fP`, `\f[CR]h\fP`\fP
+.RS
+Toggle the help overlay\.
+.RE
+\fB`\f[CR]q\fP`, `\f[CR]Ctrl\-C\fP`\fP
+.RS
+Quit \fBtach\fP\.
+.RE
+
+.SS "Processes Tab (5)"
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`\fP
+.RS
+Move row selection down or up (mouse click and scroll wheel are also supported)\.
+.RE
+\fB`\f[CR]/\fP`\fP
+.RS
+Enter live filter mode (`\f[CR]Enter\fP` keeps filter, `\f[CR]Esc\fP` clears and exits)\.
+.RE
+\fB`\f[CR]t\fP`\fP
+.RS
+Toggle between process tree view and flat table view\.
+.RE
+\fB`\f[CR]s\fP`\fP
+.RS
+Cycle sort column\.
+.RE
+\fB`\f[CR]c\fP`, `\f[CR]M\fP`, `\f[CR]p\fP`, `\f[CR]n\fP`, `\f[CR]d\fP`\fP
+.RS
+Sort directly by CPU, Memory, PID, Name, or Disk I/O\.
+.RE
+\fB`\f[CR]r\fP`\fP
+.RS
+Reverse sort direction\.
+.RE
+\fB`\f[CR]i\fP`, `\f[CR]Enter\fP`\fP
+.RS
+Toggle the process detail inspector panel\.
+.RE
+\fB`\f[CR]K\fP`, `\f[CR]x\fP`\fP
+.RS
+Open the PID\-reuse\-safe signal confirmation modal (`\f[CR]j\fP`/`\f[CR]k\fP` or `\f[CR]Up\fP`/`\f[CR]Down\fP` to choose signal, `\f[CR]Enter\fP` to send, `\f[CR]Esc\fP`/`\f[CR]q\fP` to cancel)\.
+.RE
+
+.SS "Sensors Tab (6)"
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`\fP
+.RS
+Scroll sensor groups (mouse scroll wheel is also supported)\.
+.RE
+
+.SH "CONFIGURATION"
+.PP
+By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typically `\f[CR]~/\.config/tach/config\.toml\fP`)\. A missing default config file is ignored and built\-in defaults are used\. All keys are optional:
+.RS
+.IP \(bu 4
+`\f[CR]theme\fP` \-\- string theme preset name
+.IP \(bu 4
+`\f[CR]interval_ms\fP` \-\- integer milliseconds (clamped to `\f[CR]200\.\.=10000\fP`)
+.IP \(bu 4
+`\f[CR]tab\fP` \-\- initial tab name or index (`\f[CR]1\fP`\-`\f[CR]6\fP`)
+.IP \(bu 4
+`\f[CR]mirrored\fP` \-\- boolean (`\f[CR]true\fP` for dual\-horizon I/O waves)
+.IP \(bu 4
+`\f[CR]no_color\fP` \-\- boolean
+.IP \(bu 4
+`\f[CR]include_fuse\fP` \-\- boolean
+.IP \(bu 4
+`\f[CR]include_loopback\fP` \-\- boolean
+.IP \(bu 4
+`\f[CR]history_len\fP` \-\- integer sample buffer length (clamped to `\f[CR]30\.\.=600\fP`, default `\f[CR]120\fP`)
+.RE
+.PP
+CLI flags override configuration file values\.
+
+.SH "ENVIRONMENT"
+\fB`\f[CR]NO_COLOR\fP`\fP
+.RS
+When set and non\-empty, disables ANSI color output\.
+.RE
+\fB`\f[CR]XDG_CONFIG_HOME\fP`\fP
+.RS
+Overrides the base directory used to locate `\f[CR]tach/config\.toml\fP`\.
+.RE
+
+.SH "EXAMPLES"
+.PP
+Launch with the Tokyo Night theme at a 500 ms interval:
+.RS
+.PP
+.nf
+tach \-\-theme tokyo\-night \-\-interval 500
+.fi
+.RE
+.PP
+Emit a single warmed JSON snapshot:
+.RS
+.PP
+.nf
+tach \-\-json
+.fi
+.RE
+.PP
+Stream five NDJSON snapshots:
+.RS
+.PP
+.nf
+tach \-\-jsonl \-\-count 5
+.fi
+.RE
+.PP
+Install bash completions:
+.RS
+.PP
+.nf
+tach \-\-completions bash > ~/\.local/share/bash\-completion/completions/tach
+.fi
+.RE
+
+.SH "SEE ALSO"
+.PP
+`\f[CR]btop(1)\fP`, `\f[CR]htop(1)\fP`, `\f[CR]retch(1)\fP`
+
+.SH "LICENSE"
+.PP
+GPL\-3\.0\-or\-later\. Source code: https://github\.com/l1a/tach

@@ -1,0 +1,355 @@
+name: Release
+
+# Pushing a `v*` tag builds, tests, packages, and publishes a release.
+# `workflow_dispatch` runs everything except publish and prune.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag and lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          tag="${GITHUB_REF_NAME#v}"
+          base="${tag%%-*}"
+          if [ "$base" != "$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+
+      - name: Cargo.lock and man page are up to date
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo install --locked mandown
+          python3 scripts/man_pages.py --check
+
+  ci:
+    name: CI
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+
+  build:
+    name: Build (${{ matrix.suffix }})
+    needs: ci
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    container: "fedora:latest", suffix: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, container: "fedora:latest", suffix: linux-aarch64 }
+          - { os: macos-latest,     suffix: macos-aarch64 }
+          - { os: windows-latest,   suffix: windows-x86_64 }
+          - { os: windows-11-arm,   suffix: windows-aarch64 }
+    steps:
+      - name: Install system dependencies (Fedora)
+        if: matrix.container
+        run: dnf install -y git curl gcc make tar gzip
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory (Fedora)
+        if: matrix.container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Rust toolchain (Fedora)
+        if: matrix.container
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+          rm -f /tmp/rustup-init.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" --version
+          "$HOME/.cargo/bin/rustc" --version
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: ${{ !matrix.container }}
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ !matrix.container }}
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="tach-${GITHUB_REF_NAME}-${{ matrix.suffix }}"
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || name="tach-dev-${{ matrix.suffix }}"
+          mkdir -p "dist/$name"/{bin,man,completions}
+          cp target/release/tach "dist/$name/bin/"
+          cp man/tach.1 "dist/$name/man/"
+          cp LICENSE README.md "dist/$name/"
+          bin=target/release/tach
+          "$bin" --completions bash       > "dist/$name/completions/tach.bash"
+          "$bin" --completions zsh        > "dist/$name/completions/_tach"
+          "$bin" --completions fish       > "dist/$name/completions/tach.fish"
+          "$bin" --completions powershell > "dist/$name/completions/_tach.ps1"
+          "$bin" --completions elvish     > "dist/$name/completions/tach.elv"
+          "$bin" --completions nushell    > "dist/$name/completions/tach.nu"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          rm -rf "dist/$name"
+          ls -l dist
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "tach-$env:GITHUB_REF_NAME-${{ matrix.suffix }}"
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { $name = "tach-dev-${{ matrix.suffix }}" }
+          $d = "dist/$name"
+          New-Item -ItemType Directory -Force -Path "$d/bin", "$d/man", "$d/completions" | Out-Null
+          Copy-Item target/release/tach.exe "$d/bin/"
+          Copy-Item man/tach.1 "$d/man/"
+          Copy-Item LICENSE, README.md $d
+          $bin = 'target/release/tach.exe'
+          foreach ($pair in @(@('powershell', '_tach.ps1'), @('bash', 'tach.bash'), @('zsh', '_tach'),
+                              @('fish', 'tach.fish'), @('elvish', 'tach.elv'), @('nushell', 'tach.nu'))) {
+            & $bin --completions $pair[0] | Out-File -Encoding utf8 "$d/completions/$($pair[1])"
+            if ($LASTEXITCODE -ne 0) { throw "completions for $($pair[0]) failed" }
+          }
+          Compress-Archive -Path $d -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse -Force $d
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.suffix }}
+          path: dist/*
+
+  package-rpm:
+    name: Package RPM (${{ matrix.arch }})
+    needs: ci
+    runs-on: ${{ matrix.os }}
+    container: almalinux:9
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Install system dependencies (AlmaLinux 9)
+        run: |
+          set -euo pipefail
+          dnf -y install git make rpm-build python3 rust cargo gcc binutils
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build SRPM
+        run: make -f .copr/Makefile srpm outdir=/tmp/srpm
+
+      - name: Rebuild distro-agnostic RPM
+        run: rpmbuild --rebuild --define 'dist %{nil}' /tmp/srpm/*.src.rpm
+
+      - name: Verify and stage binary RPM
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          arch="${{ matrix.arch }}"
+          top=$(rpm --eval '%{_topdir}')
+          rpm=$(find "$top/RPMS" -name "tach-${ver}-1.${arch}.rpm" -print -quit)
+          [ -n "$rpm" ] || { echo "::error::expected tach-${ver}-1.${arch}.rpm under $top/RPMS"; find "$top/RPMS" -type f; exit 1; }
+
+          rpm -qlp "$rpm" > /tmp/rpm-files.txt
+          cat /tmp/rpm-files.txt
+          for f in \
+            /usr/bin/tach \
+            /usr/share/man/man1/tach.1.gz \
+            /usr/share/bash-completion/completions/tach \
+            /usr/share/zsh/site-functions/_tach \
+            /usr/share/fish/vendor_completions.d/tach.fish \
+            /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/licenses/tach/LICENSE \
+            /usr/share/doc/tach/README.md; do
+            grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::RPM missing $f"; exit 1; }
+          done
+
+          mkdir -p /tmp/check-elf dist
+          (cd /tmp/check-elf && rpm2cpio "$rpm" | cpio -idmu --quiet)
+          readelf -lW /tmp/check-elf/usr/bin/tach > /tmp/elf.txt
+          if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+            echo "::error::/usr/bin/tach has executable GNU_STACK"
+            exit 1
+          fi
+          cp "$rpm" dist/
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-rpm-linux-${{ matrix.arch }}
+          path: dist/*.rpm
+
+  package-deb:
+    name: Package DEB (${{ matrix.arch }})
+    needs: ci
+    runs-on: ${{ matrix.os }}
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Install system dependencies (Ubuntu 22.04)
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential dpkg-dev python3 binutils lintian
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Rust toolchain (Ubuntu 22.04)
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+          rm -f /tmp/rustup-init.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" --version
+          "$HOME/.cargo/bin/rustc" --version
+
+      - name: Build and test release binary
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+
+      - name: Build DEB package
+        run: python3 scripts/build_deb.py --arch "${{ matrix.arch }}" --out-dir dist
+
+      - name: Verify DEB package
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          deb="dist/tach_${ver}-1_${{ matrix.arch }}.deb"
+          [ -f "$deb" ] || { echo "::error::missing $deb"; ls -la dist; exit 1; }
+          lintian --fail-on error,warning --suppress-tags initial-upload-closes-no-bugs "$deb"
+          dpkg-deb -c "$deb" > /tmp/deb-files.txt
+          cat /tmp/deb-files.txt
+          for f in \
+            ./usr/bin/tach \
+            ./usr/share/man/man1/tach.1.gz \
+            ./usr/share/bash-completion/completions/tach \
+            ./usr/share/zsh/vendor-completions/_tach \
+            ./usr/share/fish/vendor_completions.d/tach.fish \
+            ./usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            ./usr/share/doc/tach/copyright \
+            ./usr/share/doc/tach/README.md \
+            ./usr/share/doc/tach/changelog.Debian.gz; do
+            grep -qE "[[:space:]]${f//./\\.}\$" /tmp/deb-files.txt || { echo "::error::DEB missing $f"; exit 1; }
+          done
+          deps=$(dpkg-deb -f "$deb" Depends)
+          echo "Depends: $deps"
+          case "$deps" in
+            *libc6*) ;;
+            *) echo "::error::DEB Depends missing libc6"; exit 1 ;;
+          esac
+          mkdir -p /tmp/check-deb-elf
+          dpkg-deb -x "$deb" /tmp/check-deb-elf
+          readelf -lW /tmp/check-deb-elf/usr/bin/tach > /tmp/elf.txt
+          if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+            echo "::error::/usr/bin/tach has executable GNU_STACK"
+            exit 1
+          fi
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-deb-linux-${{ matrix.arch }}
+          path: dist/*.deb
+
+  release:
+    name: Publish release
+    if: github.ref_type == 'tag'
+    needs: [build, package-rpm, package-deb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  prune:
+    name: Prune old releases
+    if: github.ref_type == 'tag'
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete releases beyond the 20 most recent
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release list --limit 1000 --json tagName --jq '.[20:][].tagName' \
+            | while IFS= read -r tag; do
+                [ -n "$tag" ] && gh release delete --yes --cleanup-tag -- "$tag"
+              done

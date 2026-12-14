@@ -1,2 +1,6 @@
 /target
 WIP.md
+.claude/settings.local.json
+.copr-build/
+scripts/__pycache__/
+*.pyc

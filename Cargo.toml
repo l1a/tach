@@ -2,14 +2,24 @@
 name = "tach"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
 authors = ["Ken Tobias"]
-description = "Pure-Rust terminal system monitor with braille wave graphs and glow bars"
+description = "Pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/l1a/tach"
 readme = "README.md"
 keywords = ["monitor", "tui", "system", "telemetry", "processes"]
 categories = ["command-line-utilities"]
+exclude = [
+    ".claude/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "NOTES.md",
+    "Justfile",
+    "scripts/",
+    "packaging/",
+    ".github/",
+    ".copr/",
+]
 
 [lib]
 name = "tach"
@@ -23,6 +33,8 @@ test = false
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4.5"
+clap_complete_nushell = "4.6"
 crossterm = "0.29"
 dirs = "7.0"
 ratatui = { version = "0.30", default-features = true }
@@ -30,3 +42,33 @@ retch-sysinfo = { version = "0.3.1", default-features = false, features = ["live
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.2"
+
+[package.metadata.binstall]
+pkg-fmt = "tgz"
+bin-dir = "{ name }-v{ version }-{ target-family }/bin/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/tach-v{ version }-linux-x86_64.tar.gz"
+bin-dir = "tach-v{ version }-linux-x86_64/bin/tach"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/tach-v{ version }-linux-aarch64.tar.gz"
+bin-dir = "tach-v{ version }-linux-aarch64/bin/tach"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/tach-v{ version }-macos-aarch64.tar.gz"
+bin-dir = "tach-v{ version }-macos-aarch64/bin/tach"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+pkg-url = "{ repo }/releases/download/v{ version }/tach-v{ version }-windows-x86_64.zip"
+bin-dir = "tach-v{ version }-windows-x86_64/bin/tach.exe"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+pkg-url = "{ repo }/releases/download/v{ version }/tach-v{ version }-windows-aarch64.zip"
+bin-dir = "tach-v{ version }-windows-aarch64/bin/tach.exe"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
