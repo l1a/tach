@@ -1,0 +1,7 @@
+# NOTES
+
+## Current State (v0.1.0)
+
+- Initial implementation of `tach` ([`l1a/tach`](https://github.com/l1a/tach)), a pure-Rust terminal system monitor built on `retch-sysinfo = "0.3.1"` (`default-features = false, features = ["live"]`), `ratatui 0.30`, and `crossterm 0.29`.
+- Visual widgets: 2×4 filled braille wave panels with sub-sample continuous horizontal scrolling and vertical HSL glow ramps, mirrored dual-horizon Net/Disk waves, 1/8th-block animated glow bars, borderless section chrome, width-adaptive 2-row tab strip (fitting all 6 tabs at 80 cols), segmented memory bar with ZRAM badge, and P/E-aware core grid.
+- Architecture note: `LiveCollector` is constructed inside the dedicated `tach-collector` thread because `retch-sysinfo`'s internal `DlGuard` holds a raw NVML library handle and is `!Send`.

@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 Ken Tobias
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Background live-telemetry collector thread publishing immutable snapshots to the UI.
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use retch_sysinfo::{LiveCollector, LiveMask, LiveOptions, LiveSnapshot, StaticHardware};
+
+use crate::history::TelemetryHistory;
+
+/// Immutable telemetry state published atomically to the UI thread on each sample tick.
+#[derive(Debug)]
+pub struct TelemetryState {
+    pub static_hw: StaticHardware,
+    pub snapshot: LiveSnapshot,
+    pub history: TelemetryHistory,
+    pub last_sample_at: Instant,
+    pub sample_interval: Duration,
+    pub sample_count: u64,
+    pub paused: bool,
+}
+
+/// Control messages sent from the UI thread to the background collector.
+#[derive(Debug, Clone, Copy)]
+pub enum CollectorCommand {
+    SetInterval(Duration),
+    SetPaused(bool),
+    ForceRefresh,
+    SetActiveTab(usize),
+    Shutdown,
+}
+
+/// Handle to the background collector thread.
+pub struct CollectorHandle {
+    shared: Arc<Mutex<Arc<TelemetryState>>>,
+    tx: Sender<CollectorCommand>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl CollectorHandle {
+    /// Spawns the background collector thread and warms an initial baseline snapshot.
+    pub fn spawn(
+        interval: Duration,
+        history_len: usize,
+        include_fuse: bool,
+        include_loopback: bool,
+    ) -> Self {
+        let static_hw = StaticHardware::detect();
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let static_hw_bg = static_hw;
+
+        let join = thread::Builder::new()
+            .name("tach-collector".to_string())
+            .spawn(move || {
+                // Construct `LiveCollector` inside the collector thread so OS handles
+                // (e.g. dynamic NVML library handles) never need to cross thread boundaries.
+                let options = LiveOptions::new()
+                    .with_include_fuse(include_fuse)
+                    .with_include_loopback(include_loopback);
+                let mut collector = LiveCollector::with_options(options);
+                let first = collector.sample_masked(LiveMask::ALL);
+                let mut history = TelemetryHistory::new(history_len);
+                record_history(&mut history, &first);
+
+                let initial_state = Arc::new(TelemetryState {
+                    static_hw: static_hw_bg,
+                    snapshot: first,
+                    history,
+                    last_sample_at: Instant::now(),
+                    sample_interval: interval,
+                    sample_count: 1,
+                    paused: false,
+                });
+                let shared = Arc::new(Mutex::new(Arc::clone(&initial_state)));
+                let _ = ready_tx.send(Arc::clone(&shared));
+
+                collector_loop(collector, initial_state, shared, rx, interval);
+            })
+            .expect("failed to spawn tach-collector thread");
+
+        let shared = ready_rx
+            .recv()
+            .expect("collector failed to initialize state");
+        Self {
+            shared,
+            tx,
+            join: Some(join),
+        }
+    }
+
+    /// Returns a cheap cloned `Arc` to the latest published [`TelemetryState`].
+    pub fn latest(&self) -> Arc<TelemetryState> {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard)
+    }
+
+    /// Sends a non-blocking control command to the background thread.
+    pub fn send(&self, cmd: CollectorCommand) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+impl Drop for CollectorHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(CollectorCommand::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn collector_loop(
+    mut collector: LiveCollector,
+    initial: Arc<TelemetryState>,
+    shared: Arc<Mutex<Arc<TelemetryState>>>,
+    rx: Receiver<CollectorCommand>,
+    mut interval: Duration,
+) {
+    let static_hw = initial.static_hw.clone();
+    let mut history = initial.history.clone();
+    let mut last_snapshot = initial.snapshot.clone();
+    let mut sample_count = initial.sample_count;
+    let mut paused = false;
+    let mut active_tab = 0usize;
+    let mut last_slow_at = Instant::now();
+    let mut last_sample_at = initial.last_sample_at;
+
+    loop {
+        let wait = if paused {
+            Duration::from_millis(120)
+        } else {
+            let elapsed = last_sample_at.elapsed();
+            interval.saturating_sub(elapsed)
+        };
+
+        let mut force = false;
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => {
+                if handle_cmd(cmd, &mut interval, &mut paused, &mut active_tab, &mut force) {
+                    return;
+                }
+                while let Ok(extra) = rx.try_recv() {
+                    if handle_cmd(
+                        extra,
+                        &mut interval,
+                        &mut paused,
+                        &mut active_tab,
+                        &mut force,
+                    ) {
+                        return;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+
+        if paused && !force {
+            publish_paused(
+                &shared,
+                &static_hw,
+                &last_snapshot,
+                &history,
+                last_sample_at,
+                interval,
+                sample_count,
+                true,
+            );
+            continue;
+        }
+        if !force && last_sample_at.elapsed() < interval {
+            continue;
+        }
+
+        let now = Instant::now();
+        let slow_due = force
+            || matches!(active_tab, 3 | 5)
+            || now.saturating_duration_since(last_slow_at) >= Duration::from_secs(3);
+        let mut mask = LiveMask::CPU
+            | LiveMask::MEMORY
+            | LiveMask::GPU
+            | LiveMask::DISK_IO
+            | LiveMask::NET_IO
+            | LiveMask::PROCESSES;
+        if slow_due {
+            mask = mask | LiveMask::FILESYSTEMS | LiveMask::SENSORS | LiveMask::BATTERY;
+            last_slow_at = now;
+        }
+
+        let fresh = collector.sample_masked(mask);
+        let merged = merge_snapshot(&last_snapshot, fresh);
+        record_history(&mut history, &merged);
+        last_snapshot = merged.clone();
+        last_sample_at = Instant::now();
+        sample_count = sample_count.saturating_add(1);
+
+        let next = Arc::new(TelemetryState {
+            static_hw: static_hw.clone(),
+            snapshot: merged,
+            history: history.clone(),
+            last_sample_at,
+            sample_interval: interval,
+            sample_count,
+            paused,
+        });
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+    }
+}
+
+fn handle_cmd(
+    cmd: CollectorCommand,
+    interval: &mut Duration,
+    paused: &mut bool,
+    active_tab: &mut usize,
+    force: &mut bool,
+) -> bool {
+    match cmd {
+        CollectorCommand::SetInterval(d) => *interval = d,
+        CollectorCommand::SetPaused(p) => *paused = p,
+        CollectorCommand::ForceRefresh => *force = true,
+        CollectorCommand::SetActiveTab(tab) => *active_tab = tab,
+        CollectorCommand::Shutdown => return true,
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_paused(
+    shared: &Arc<Mutex<Arc<TelemetryState>>>,
+    static_hw: &StaticHardware,
+    snapshot: &LiveSnapshot,
+    history: &TelemetryHistory,
+    last_sample_at: Instant,
+    sample_interval: Duration,
+    sample_count: u64,
+    paused: bool,
+) {
+    let cur_paused = shared.lock().unwrap_or_else(|e| e.into_inner()).paused;
+    if cur_paused == paused {
+        return;
+    }
+    let next = Arc::new(TelemetryState {
+        static_hw: static_hw.clone(),
+        snapshot: snapshot.clone(),
+        history: history.clone(),
+        last_sample_at,
+        sample_interval,
+        sample_count,
+        paused,
+    });
+    *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot {
+    if fresh.cpu.is_none() {
+        fresh.cpu = prev.cpu.clone();
+    }
+    if fresh.memory.is_none() {
+        fresh.memory = prev.memory.clone();
+    }
+    if fresh.gpus.is_none() {
+        fresh.gpus = prev.gpus.clone();
+    }
+    if fresh.disk_io.is_none() {
+        fresh.disk_io = prev.disk_io.clone();
+    }
+    if fresh.filesystems.is_none() {
+        fresh.filesystems = prev.filesystems.clone();
+    }
+    if fresh.net_io.is_none() {
+        fresh.net_io = prev.net_io.clone();
+    }
+    if fresh.sensors.is_none() {
+        fresh.sensors = prev.sensors.clone();
+    }
+    if fresh.battery.is_none() {
+        fresh.battery = prev.battery.clone();
+    }
+    if fresh.processes.is_none() {
+        fresh.processes = prev.processes.clone();
+    }
+    fresh
+}
+
+pub fn record_history(history: &mut TelemetryHistory, snap: &LiveSnapshot) {
+    if let Some(ref cpu) = snap.cpu {
+        history.push_cpu(cpu);
+    }
+    if let Some(ref mem) = snap.memory {
+        history.push_memory(mem);
+    }
+    if let Some(ref gpus) = snap.gpus {
+        history.push_gpus(gpus);
+    }
+    if let Some(ref net) = snap.net_io {
+        history.push_net(net);
+    }
+    if let Some(ref disk) = snap.disk_io {
+        history.push_disk(disk);
+    }
+    if let Some(ref sensors) = snap.sensors {
+        history.push_sensors(sensors);
+    }
+}

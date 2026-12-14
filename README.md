@@ -1,0 +1,42 @@
+# tach
+
+A pure-Rust, visually rich terminal system monitor combining `btop`-class system depth with smooth-scrolling 2×4 braille area waves, mirrored dual-horizon I/O charts, animated 1/8th-block glow bars, and borderless chrome.
+
+Powered by `retch-sysinfo` (live telemetry engine, `default-features = false, features = ["live"]`).
+
+## Status
+
+Initial `v0.1.0` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.1`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+
+## Features
+
+- **Unified Overview (`1`)**: CPU wave + P/E-aware core grid, segmented Memory + ZRAM/Swap bar, GPU wave + VRAM/clocks/D3cold status, side-by-side mirrored Net RX/TX and Disk R/W waves, and top processes table.
+- **CPU (`2`)**: Breakdown waves (user/sys/iowait), per-core matrix with MHz and P/E badges, load average, uptime, and RAPL power.
+- **GPU (`3`)**: Per-GPU utilization and VRAM waves, clocks, temp, power, memory bus busy %, D3cold indicator, NPU and battery telemetry.
+- **Disk/Net (`4`)**: Per-device mirrored Disk R/W with IOPS and `busy%`, filesystem glow bars, per-interface mirrored Net RX/TX with packet rates, errors, and link speed.
+- **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), column sorting (`s`/`c`/`m`/`p`/`n`/`d`/`r`), detail inspector (`i`/`Enter`), and PID-reuse-safe signaling (`k`).
+- **Sensors (`6`)**: Grouped thermal readings with sparklines and thresholds, fan RPM glow bars, RAPL/hwmon power draw, and battery telemetry.
+- **Headless modes**: `--json` (single warmed snapshot) and `--jsonl` (streaming NDJSON).
+- **Themes**: `catppuccin-mocha` (default), `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi` (plus `NO_COLOR` / `--no-color`).
+
+## Build & Run
+
+```sh
+cargo run --release
+cargo run --release -- --theme tokyo-night --interval 500
+cargo run --release -- --json
+```
+
+## Controls
+
+- `1`–`6`: Switch tabs (`Overview`, `CPU`, `GPU`, `Disk/Net`, `Processes`, `Sensors`)
+- `Space`: Pause / resume sampling
+- `+` / `-`: Faster / slower sampling interval (`200 ms`–`10 s`)
+- `T`: Cycle theme
+- `m`: Toggle mirrored dual-horizon / stacked I/O wave layout
+- `?` / `h`: Toggle help overlay
+- `q` / `Ctrl-C`: Quit
+
+## License
+
+GPL-3.0-or-later

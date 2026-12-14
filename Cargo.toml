@@ -1,0 +1,32 @@
+[package]
+name = "tach"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Ken Tobias"]
+description = "Pure-Rust terminal system monitor with braille wave graphs and glow bars"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/l1a/tach"
+readme = "README.md"
+keywords = ["monitor", "tui", "system", "telemetry", "processes"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "tach"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tach"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+dirs = "7.0"
+ratatui = { version = "0.30", default-features = true }
+retch-sysinfo = { version = "0.3.1", default-features = false, features = ["live"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"

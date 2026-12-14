@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: 2026 Ken Tobias
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Centered keyboard and mouse shortcut overlay modal (`?` or `h`).
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, Borders, Clear, Widget};
+
+use crate::ui::theme::Theme;
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    (
+        "1 – 6 / Click",
+        "Switch tabs (Overview, CPU, GPU, Disk/Net, Processes, Sensors)",
+    ),
+    ("Tab / Shift+Tab", "Next / previous tab"),
+    ("Space", "Pause / resume live telemetry sampling"),
+    (
+        "+ / -",
+        "Speed up / slow down sampling interval (200 ms – 10 s)",
+    ),
+    (
+        "r",
+        "Force immediate refresh (or reverse sort in Processes)",
+    ),
+    ("T", "Cycle color theme preset"),
+    (
+        "m",
+        "Toggle mirrored dual-horizon / stacked I/O wave layout",
+    ),
+    (
+        "↑/↓  j/k  Wheel",
+        "Scroll / move selection in tables & lists",
+    ),
+    ("/", "Live filter processes (Esc clears)"),
+    ("t", "Toggle process tree / flat view"),
+    (
+        "s/c/M/p/n/d",
+        "Sort processes (cycle, CPU, Mem, PID, name, disk I/O)",
+    ),
+    (
+        "i / Enter",
+        "Toggle process detail inspector (or jump from Overview)",
+    ),
+    (
+        "K / x",
+        "Open PID-reuse-safe signal dialog for selected process",
+    ),
+    ("? / h / Esc", "Toggle or close this help overlay"),
+    ("q / Ctrl-C", "Quit tach cleanly"),
+];
+
+/// Draws the centered help overlay modal.
+pub fn render_help_modal(buf: &mut Buffer, area: Rect, theme: &Theme) {
+    let w = area.width.min(76).max(32.min(area.width));
+    let h = area
+        .height
+        .min((SHORTCUTS.len() as u16) + 5)
+        .max(10.min(area.height));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let modal = Rect::new(x, y, w, h);
+
+    Clear.render(modal, buf);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(if theme.no_color {
+            Style::default()
+        } else {
+            Style::default().bg(theme.surface).fg(theme.fg)
+        })
+        .title(" tach — Controls (? / Esc to close) ");
+    let inner = block.inner(modal);
+    block.render(modal, buf);
+
+    let key_w = 19u16.min(inner.width / 2);
+    for (row, (key, desc)) in SHORTCUTS.iter().enumerate() {
+        let ry = inner.y + row as u16 + 1;
+        if ry >= inner.bottom() {
+            break;
+        }
+        buf.set_string(
+            inner.x + 1,
+            ry,
+            format!("{key:<width$}", width = key_w as usize),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        let desc_x = inner.x + 1 + key_w;
+        let desc_w = inner.right().saturating_sub(desc_x + 1) as usize;
+        let clipped: String = desc.chars().take(desc_w).collect();
+        buf.set_string(desc_x, ry, &clipped, Style::default().fg(theme.fg));
+    }
+}
