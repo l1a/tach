@@ -63,16 +63,19 @@ pub fn render(
     draw_section_header(buf, chunks[0], "CPU", &metric, theme.cpu, theme);
 
     let cpu_samples = state.history.cpu_total.to_vec();
-    let horizon = Some(
-        (state.history.capacity() as f64 * state.sample_interval.as_secs_f64()).round() as u64,
-    );
+    let horizon = Some(crate::format::graph_horizon_secs(
+        state.history.capacity(),
+        state.sample_interval,
+    ));
     BrailleWavePanel {
         samples: &cpu_samples,
+        window: state.history.capacity(),
         max_val: 100.0,
         scroll_frac,
         ramp: theme.cpu_ramp,
         label_max: "100%".to_string(),
         label_mid: "50%".to_string(),
+        label_mid_style: None,
         label_min: "0%".to_string(),
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
@@ -110,11 +113,14 @@ pub fn render(
         .procs_running
         .map(|r| format!("  run {r}"))
         .unwrap_or_default();
-    let bd_header = format!(
-        "load {load_str}  pwr {cpu_power}  topo P:{} E:{}{sched_str}{run_str}",
-        state.static_hw.cpu_topology.p_cores.unwrap_or(0),
-        state.static_hw.cpu_topology.e_cores.unwrap_or(0)
-    );
+    let topo_str = match (
+        state.static_hw.cpu_topology.p_cores,
+        state.static_hw.cpu_topology.e_cores,
+    ) {
+        (Some(p), Some(e)) if p > 0 && e > 0 => format!("  topo P:{p} E:{e}"),
+        _ => String::new(),
+    };
+    let bd_header = format!("load {load_str}  pwr {cpu_power}{topo_str}{sched_str}{run_str}");
     draw_section_header(buf, chunks[2], "Breakdown", &bd_header, theme.accent, theme);
 
     let cols = Layout::default()
@@ -122,33 +128,49 @@ pub fn render(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[3]);
     let left_items = [
-        ("User  ", "cpu.bd.user", cpu.total.user_pct, theme.cpu_ramp),
+        (
+            "User  ",
+            "cpu.bd.user",
+            cpu.total.user_pct,
+            theme.cpu,
+            theme.cpu_ramp,
+        ),
         (
             "System",
             "cpu.bd.sys",
             cpu.total.system_pct,
-            theme.temp_ramp,
+            theme.cpu_sys,
+            theme.cpu_sys_ramp,
         ),
         (
             "IOWait",
             "cpu.bd.io",
             cpu.total.iowait_pct,
-            theme.net_tx_ramp,
+            theme.cpu_iowait,
+            theme.cpu_iowait_ramp,
         ),
     ];
     let right_items = [
-        ("IRQ   ", "cpu.bd.irq", cpu.total.irq_pct, theme.gpu_ramp),
+        (
+            "IRQ   ",
+            "cpu.bd.irq",
+            cpu.total.irq_pct,
+            theme.gpu,
+            theme.gpu_ramp,
+        ),
         (
             "Steal ",
             "cpu.bd.steal",
             cpu.total.steal_pct,
-            theme.temp_ramp,
+            theme.crit,
+            theme.crit_ramp,
         ),
         (
             "Idle  ",
             "cpu.bd.idle",
             cpu.total.idle_pct,
-            theme.net_rx_ramp,
+            theme.good,
+            theme.good_ramp,
         ),
     ];
     draw_breakdown_col(buf, cols[0], &left_items, anims, now, theme);
@@ -166,7 +188,13 @@ pub fn render(
 fn draw_breakdown_col(
     buf: &mut Buffer,
     area: Rect,
-    items: &[(&str, &str, f32, crate::ui::theme::GradientRamp)],
+    items: &[(
+        &str,
+        &str,
+        f32,
+        ratatui::style::Color,
+        crate::ui::theme::GradientRamp,
+    )],
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -174,7 +202,7 @@ fn draw_breakdown_col(
     if area.width < 16 {
         return;
     }
-    for (row, (label, key, val, ramp)) in items.iter().enumerate() {
+    for (row, (label, key, val, color, ramp)) in items.iter().enumerate() {
         let y = area.y + row as u16;
         if y >= area.bottom() {
             break;
@@ -184,9 +212,7 @@ fn draw_breakdown_col(
             area.x + 1,
             y,
             label,
-            Style::default()
-                .fg(theme.fg_muted)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(*color).add_modifier(Modifier::BOLD),
         );
         let pct_str = format!("{:>5.1}%", anim_v);
         let bar_x = area.x + 8;

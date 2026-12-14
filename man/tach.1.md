@@ -10,7 +10,7 @@ tach - pure-Rust terminal system monitor with braille wave graphs, mirrored I/O 
 
 # DESCRIPTION
 
-**tach** is a pure-Rust terminal system monitor combining `btop`-class system depth with smooth-scrolling 2x4 braille area waves, mirrored dual-horizon disk and network I/O charts, animated 1/8th-block glow bars, and borderless chrome.
+**tach** is a pure-Rust terminal system monitor combining `btop`-class system depth with smooth-scrolling 2x4 braille area waves, mirrored dual-horizon disk and network I/O charts, animated 3/8-height slim glow bars, and borderless chrome.
 
 All live system telemetry and PID-reuse-safe process signaling are provided by `retch-sysinfo` (`default-features = false, features = ["live"]`).
 
@@ -23,7 +23,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Sampling interval in milliseconds (clamped to `200..=10000`; default `1000`).
 
 `-t`, `--tab` *TAB*
-: Initial tab to display. One of `overview`, `cpu`, `gpu`, `io`, `processes`, or `sensors`.
+: Initial tab to display. One of `overview`, `cpu`, `gpu` (aliases `npu`, `gpu-npu`), `io`, `processes`, or `sensors`.
 
 `--json`
 : Emit a single warmed JSON telemetry snapshot (`hardware` and `snapshot` keys) to stdout and exit without entering raw terminal mode. Conflicts with `--jsonl`.
@@ -66,7 +66,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 ## Global
 
 `1`–`6`, `Tab`, `Shift-Tab`
-: Switch tabs (`Overview`, `CPU`, `GPU`, `Disk/Net`, `Processes`, `Sensors`).
+: Switch tabs (`Overview`, `CPU`, `GPU/NPU`, `Disk/Net`, `Processes`, `Sensors`).
 
 `Space`
 : Pause or resume telemetry sampling.

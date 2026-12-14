@@ -12,7 +12,7 @@ tach \- pure\-Rust terminal system monitor with braille wave graphs, mirrored I/
 
 .SH "DESCRIPTION"
 .PP
-\fBtach\fP is a pure\-Rust terminal system monitor combining `\f[CR]btop\fP`\-class system depth with smooth\-scrolling 2x4 braille area waves, mirrored dual\-horizon disk and network I/O charts, animated 1/8th\-block glow bars, and borderless chrome\.
+\fBtach\fP is a pure\-Rust terminal system monitor combining `\f[CR]btop\fP`\-class system depth with smooth\-scrolling 2x4 braille area waves, mirrored dual\-horizon disk and network I/O charts, animated 3/8\-height slim glow bars, and borderless chrome\.
 .PP
 All live system telemetry and PID\-reuse\-safe process signaling are provided by `\f[CR]retch\-sysinfo\fP` (`\f[CR]default\-features = false, features = ["live"]\fP`)\.
 
@@ -27,7 +27,7 @@ Sampling interval in milliseconds (clamped to `\f[CR]200\.\.=10000\fP`; default 
 .RE
 \fB`\f[CR]\-t\fP`, `\f[CR]\-\-tab\fP` \fITAB\fP
 .RS
-Initial tab to display\. One of `\f[CR]overview\fP`, `\f[CR]cpu\fP`, `\f[CR]gpu\fP`, `\f[CR]io\fP`, `\f[CR]processes\fP`, or `\f[CR]sensors\fP`\.
+Initial tab to display\. One of `\f[CR]overview\fP`, `\f[CR]cpu\fP`, `\f[CR]gpu\fP` (aliases `\f[CR]npu\fP`, `\f[CR]gpu\-npu\fP`), `\f[CR]io\fP`, `\f[CR]processes\fP`, or `\f[CR]sensors\fP`\.
 .RE
 \fB`\f[CR]\-\-json\fP`\fP
 .RS
@@ -83,7 +83,7 @@ Print version information and exit\.
 .SS "Global"
 \fB`\f[CR]1\fP`\-`\f[CR]6\fP`, `\f[CR]Tab\fP`, `\f[CR]Shift\-Tab\fP`\fP
 .RS
-Switch tabs (`\f[CR]Overview\fP`, `\f[CR]CPU\fP`, `\f[CR]GPU\fP`, `\f[CR]Disk/Net\fP`, `\f[CR]Processes\fP`, `\f[CR]Sensors\fP`)\.
+Switch tabs (`\f[CR]Overview\fP`, `\f[CR]CPU\fP`, `\f[CR]GPU/NPU\fP`, `\f[CR]Disk/Net\fP`, `\f[CR]Processes\fP`, `\f[CR]Sensors\fP`)\.
 .RE
 \fB`\f[CR]Space\fP`\fP
 .RS

@@ -8,13 +8,14 @@ use std::time::Instant;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{format_bytes, format_pct, format_rate, truncate_ellipsis};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::braille_wave::DualWavePanel;
-use crate::ui::widgets::chrome::draw_section_header;
+use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
 /// Renders the `4 Disk/Net` deep-dive view.
@@ -47,7 +48,7 @@ pub fn render(
         now,
         theme,
     );
-    render_net_side(buf, halves[1], state, scroll_frac, mirrored, theme);
+    render_net_side(buf, halves[1], state, scroll_frac, mirrored, now, theme);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -75,26 +76,44 @@ fn render_disk_side(
 
     let r_now = state.history.disk_read_total.latest().unwrap_or(0.0);
     let w_now = state.history.disk_write_total.latest().unwrap_or(0.0);
-    draw_section_header(
+    let r_str = format!("R {}", format_rate(r_now));
+    let w_str = format!("W {}", format_rate(w_now));
+    draw_section_header_spans(
         buf,
         chunks[0],
         "Disk I/O",
-        &format!("R {}  W {}", format_rate(r_now), format_rate(w_now)),
+        &[
+            (&r_str, theme.disk_r),
+            ("  ", theme.fg_muted),
+            (&w_str, theme.disk_w),
+        ],
         theme.disk_r,
         theme,
     );
 
+    let horizon = Some(crate::format::graph_horizon_secs(
+        state.history.capacity(),
+        state.sample_interval,
+    ));
     DualWavePanel {
         upper: &state.history.disk_read_total.to_vec(),
         lower: &state.history.disk_write_total.to_vec(),
-        upper_max: state.history.disk_read_ceil.value(),
-        lower_max: state.history.disk_write_ceil.value(),
+        window: state.history.capacity(),
+        upper_max: state
+            .history
+            .disk_read_ceil
+            .ceiling_with_peak_at(state.history.disk_read_total.max(), now),
+        lower_max: state
+            .history
+            .disk_write_ceil
+            .ceiling_with_peak_at(state.history.disk_write_total.max(), now),
         upper_tag: "READ",
         lower_tag: "WRITE",
         upper_ramp: theme.disk_r_ramp,
         lower_ramp: theme.disk_w_ramp,
         scroll_frac,
         mirrored,
+        horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         divider_style: Style::default().fg(theme.rule),
         no_color: theme.no_color,
@@ -118,21 +137,34 @@ fn render_disk_side(
             };
             let busy = d.busy_pct.unwrap_or(0.0);
             let busy_anim = anims.sample(&format!("disk.{}.busy", d.device), busy, now);
-            let prefix = format!(
-                " {:<10} R {:>8} W {:>8} {iops}",
-                truncate_ellipsis(&d.device, 10),
-                format_rate(d.read_bytes_per_sec),
-                format_rate(d.write_bytes_per_sec)
-            );
-            let avail = chunks[3].width as usize;
-            let clipped = truncate_ellipsis(&prefix, avail);
-            buf.set_string(chunks[3].x, y, &clipped, Style::default().fg(theme.fg));
+            let avail = if chunks[3].width > 54 {
+                chunks[3].width.saturating_sub(14)
+            } else {
+                chunks[3].width
+            };
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" {:<10} ", truncate_ellipsis(&d.device, 10)),
+                    Style::default().fg(theme.fg),
+                ),
+                Span::styled(
+                    format!("R {:>8}", format_rate(d.read_bytes_per_sec)),
+                    Style::default().fg(theme.disk_r),
+                ),
+                Span::styled(" ", Style::default().fg(theme.fg_muted)),
+                Span::styled(
+                    format!("W {:>8}", format_rate(d.write_bytes_per_sec)),
+                    Style::default().fg(theme.disk_w),
+                ),
+                Span::styled(format!(" {iops}"), Style::default().fg(theme.fg_muted)),
+            ]);
+            buf.set_line(chunks[3].x, y, &line, avail);
             if chunks[3].width > 54 {
                 let bx = chunks[3].right().saturating_sub(13);
                 GlowBar {
                     pct: busy_anim,
                     ramp: if busy_anim > 80.0 {
-                        theme.temp_ramp
+                        theme.crit_ramp
                     } else {
                         theme.disk_r_ramp
                     },
@@ -172,7 +204,9 @@ fn render_disk_side(
                 GlowBar {
                     pct: pct_anim,
                     ramp: if pct_anim >= 90.0 {
-                        theme.temp_ramp
+                        theme.crit_ramp
+                    } else if pct_anim >= 75.0 {
+                        theme.warn_ramp
                     } else {
                         theme.mem_ramp
                     },
@@ -199,6 +233,7 @@ fn render_net_side(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    now: Instant,
     theme: &Theme,
 ) {
     let chunks = Layout::default()
@@ -211,28 +246,46 @@ fn render_net_side(
         ])
         .split(area);
 
+    let horizon = Some(crate::format::graph_horizon_secs(
+        state.history.capacity(),
+        state.sample_interval,
+    ));
     let rx_now = state.history.net_rx_total.latest().unwrap_or(0.0);
     let tx_now = state.history.net_tx_total.latest().unwrap_or(0.0);
-    draw_section_header(
+    let tx_str = format!("↑ {}", format_rate(tx_now));
+    let rx_str = format!("↓ {}", format_rate(rx_now));
+    draw_section_header_spans(
         buf,
         chunks[0],
         "Network",
-        &format!("↓ {}  ↑ {}", format_rate(rx_now), format_rate(tx_now)),
-        theme.net_rx,
+        &[
+            (&tx_str, theme.net_tx),
+            ("  ", theme.fg_muted),
+            (&rx_str, theme.net_rx),
+        ],
+        theme.net_tx,
         theme,
     );
 
     DualWavePanel {
-        upper: &state.history.net_rx_total.to_vec(),
-        lower: &state.history.net_tx_total.to_vec(),
-        upper_max: state.history.net_rx_ceil.value(),
-        lower_max: state.history.net_tx_ceil.value(),
-        upper_tag: "RX",
-        lower_tag: "TX",
-        upper_ramp: theme.net_rx_ramp,
-        lower_ramp: theme.net_tx_ramp,
+        upper: &state.history.net_tx_total.to_vec(),
+        lower: &state.history.net_rx_total.to_vec(),
+        window: state.history.capacity(),
+        upper_max: state
+            .history
+            .net_tx_ceil
+            .ceiling_with_peak_at(state.history.net_tx_total.max(), now),
+        lower_max: state
+            .history
+            .net_rx_ceil
+            .ceiling_with_peak_at(state.history.net_rx_total.max(), now),
+        upper_tag: "TX",
+        lower_tag: "RX",
+        upper_ramp: theme.net_tx_ramp,
+        lower_ramp: theme.net_rx_ramp,
         scroll_frac,
         mirrored,
+        horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         divider_style: Style::default().fg(theme.rule),
         no_color: theme.no_color,
@@ -273,19 +326,26 @@ fn render_net_side(
                 .map(|m| format!("{m}M"))
                 .unwrap_or_else(|| "--".to_string());
             buf.set_string(chunks[3].x + 1, y, badge, badge_style);
-            let line = format!(
-                " {:<12} {:>6}  ↓ {:>9}  ↑ {:>9}",
-                truncate_ellipsis(&iface.interface, 12),
-                speed,
-                format_rate(iface.rx_bytes_per_sec),
-                format_rate(iface.tx_bytes_per_sec)
-            );
-            buf.set_string(
-                chunks[3].x + 5,
-                y,
-                truncate_ellipsis(&line, chunks[3].width.saturating_sub(6) as usize),
-                Style::default().fg(theme.fg),
-            );
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(
+                        " {:<12} {:>6}  ",
+                        truncate_ellipsis(&iface.interface, 12),
+                        speed
+                    ),
+                    Style::default().fg(theme.fg),
+                ),
+                Span::styled(
+                    format!("↓ {:>9}", format_rate(iface.rx_bytes_per_sec)),
+                    Style::default().fg(theme.net_rx),
+                ),
+                Span::styled("  ", Style::default().fg(theme.fg_muted)),
+                Span::styled(
+                    format!("↑ {:>9}", format_rate(iface.tx_bytes_per_sec)),
+                    Style::default().fg(theme.net_tx),
+                ),
+            ]);
+            buf.set_line(chunks[3].x + 5, y, &line, chunks[3].width.saturating_sub(6));
             y += 1;
             if y < chunks[3].bottom() {
                 let pps = match (iface.rx_packets_per_sec, iface.tx_packets_per_sec) {

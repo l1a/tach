@@ -72,52 +72,103 @@ impl RingSeries {
     }
 }
 
-/// Smoothly decaying graph ceiling so transient spikes expand headroom immediately
-/// and settle back gently instead of snapping erratically.
+const GRAPH_SCALE_UP_TRANSITION: Duration = Duration::from_millis(1200);
+const GRAPH_SCALE_DOWN_HOLD: Duration = Duration::from_secs(5);
+const GRAPH_SCALE_DOWN_TRANSITION: Duration = Duration::from_secs(6);
+
+/// Stable power-of-two graph ceiling with eased transitions and a downward hold period
+/// so brief peaks do not collapse the Y-axis scale erratically as they leave the window.
 #[derive(Debug, Clone)]
-pub struct DecayingCeiling {
-    current: f64,
-    floor: f64,
-    headroom: f64,
-    decay: f64,
+pub struct GraphScale {
+    minimum: u64,
+    transition_from: f64,
+    target: u64,
+    transition_started: Instant,
+    transition_duration: Duration,
+    lower_since: Option<Instant>,
 }
 
-impl DecayingCeiling {
-    /// Creates a ceiling starting at `floor` with peak headroom factor and per-tick decay.
-    pub fn new(floor: f64, headroom: f64, decay: f64) -> Self {
-        let floor = floor.max(1.0);
+impl GraphScale {
+    /// Creates a scale floored at `minimum` (clamped to at least `1`).
+    pub fn new(minimum: u64) -> Self {
+        let minimum = minimum.max(1);
         Self {
-            current: floor,
-            floor,
-            headroom: headroom.max(1.0),
-            decay: decay.clamp(0.01, 0.99),
+            minimum,
+            transition_from: minimum as f64,
+            target: minimum,
+            transition_started: Instant::now(),
+            transition_duration: GRAPH_SCALE_UP_TRANSITION,
+            lower_since: None,
         }
     }
 
-    /// Updates the ceiling using the latest observed value and current window peak.
-    pub fn update(&mut self, latest: f64, window_peak: f64) -> f64 {
-        let sample = if latest.is_finite() {
-            latest.max(0.0)
-        } else {
-            0.0
-        };
+    fn target_for_peak(&self, peak: u64) -> u64 {
+        peak.max(self.minimum)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Evaluates the eased ceiling at instant `now`.
+    pub fn ceiling_at(&self, now: Instant) -> f64 {
+        let progress = now
+            .saturating_duration_since(self.transition_started)
+            .as_secs_f64()
+            / self.transition_duration.as_secs_f64();
+        let progress = progress.clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        self.transition_from + (self.target as f64 - self.transition_from) * eased
+    }
+
+    /// Returns the eased ceiling clamped so visible `window_peak` values are never clipped.
+    pub fn ceiling_with_peak_at(&self, window_peak: f64, now: Instant) -> f64 {
         let peak = if window_peak.is_finite() {
             window_peak.max(0.0)
         } else {
             0.0
         };
-        let target = (peak.max(sample) * self.headroom).max(self.floor);
-        if target >= self.current {
-            self.current = target;
-        } else {
-            self.current = (self.current * self.decay + target * (1.0 - self.decay)).max(target);
-        }
-        self.current
+        self.ceiling_at(now).max(peak).max(self.minimum as f64)
     }
 
-    /// Current ceiling value (always positive and finite).
-    pub fn value(&self) -> f64 {
-        self.current
+    /// Updates the target scale from `window_peak` at instant `now`.
+    pub fn update_peak_at(&mut self, window_peak: f64, now: Instant) {
+        let peak = if window_peak.is_finite() && window_peak > 0.0 {
+            window_peak.ceil() as u64
+        } else {
+            0
+        };
+        let target = self.target_for_peak(peak);
+        if target >= self.target {
+            self.lower_since = None;
+            if target == self.target {
+                return;
+            }
+        } else {
+            let since = *self.lower_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < GRAPH_SCALE_DOWN_HOLD {
+                return;
+            }
+            self.lower_since = None;
+        }
+        let current = self.ceiling_at(now);
+        self.transition_from = current;
+        self.target = target;
+        self.transition_started = now;
+        self.transition_duration = if target as f64 >= current {
+            GRAPH_SCALE_UP_TRANSITION
+        } else {
+            GRAPH_SCALE_DOWN_TRANSITION
+        };
+    }
+
+    /// Updates the target scale from `window_peak` using `Instant::now()`.
+    pub fn update_peak(&mut self, window_peak: f64) {
+        self.update_peak_at(window_peak, Instant::now());
+    }
+
+    /// Returns `true` while the scale is actively easing between power-of-two targets.
+    pub fn is_transitioning(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.transition_started) < self.transition_duration
+            && (self.target as f64 - self.transition_from).abs() > 0.5
     }
 }
 
@@ -134,16 +185,17 @@ pub struct TelemetryHistory {
     pub mem_swap_pct: RingSeries,
     pub gpu_util: HashMap<String, RingSeries>,
     pub gpu_vram_pct: HashMap<String, RingSeries>,
+    pub npu_util: HashMap<String, RingSeries>,
     pub net_rx_total: RingSeries,
     pub net_tx_total: RingSeries,
-    pub net_rx_ceil: DecayingCeiling,
-    pub net_tx_ceil: DecayingCeiling,
+    pub net_rx_ceil: GraphScale,
+    pub net_tx_ceil: GraphScale,
     pub net_iface_rx: HashMap<String, RingSeries>,
     pub net_iface_tx: HashMap<String, RingSeries>,
     pub disk_read_total: RingSeries,
     pub disk_write_total: RingSeries,
-    pub disk_read_ceil: DecayingCeiling,
-    pub disk_write_ceil: DecayingCeiling,
+    pub disk_read_ceil: GraphScale,
+    pub disk_write_ceil: GraphScale,
     pub disk_dev_read: HashMap<String, RingSeries>,
     pub disk_dev_write: HashMap<String, RingSeries>,
     pub sensor_temps: HashMap<String, RingSeries>,
@@ -164,16 +216,17 @@ impl TelemetryHistory {
             mem_swap_pct: RingSeries::new(cap),
             gpu_util: HashMap::new(),
             gpu_vram_pct: HashMap::new(),
+            npu_util: HashMap::new(),
             net_rx_total: RingSeries::new(cap),
             net_tx_total: RingSeries::new(cap),
-            net_rx_ceil: DecayingCeiling::new(64.0 * 1024.0, 1.15, 0.88),
-            net_tx_ceil: DecayingCeiling::new(64.0 * 1024.0, 1.15, 0.88),
+            net_rx_ceil: GraphScale::new(1024),
+            net_tx_ceil: GraphScale::new(1024),
             net_iface_rx: HashMap::new(),
             net_iface_tx: HashMap::new(),
             disk_read_total: RingSeries::new(cap),
             disk_write_total: RingSeries::new(cap),
-            disk_read_ceil: DecayingCeiling::new(256.0 * 1024.0, 1.15, 0.88),
-            disk_write_ceil: DecayingCeiling::new(256.0 * 1024.0, 1.15, 0.88),
+            disk_read_ceil: GraphScale::new(4096),
+            disk_write_ceil: GraphScale::new(4096),
             disk_dev_read: HashMap::new(),
             disk_dev_write: HashMap::new(),
             sensor_temps: HashMap::new(),
@@ -234,6 +287,18 @@ impl TelemetryHistory {
         }
     }
 
+    /// Pushes per-NPU utilization readings.
+    pub fn push_npus(&mut self, npus: &[retch_sysinfo::NpuLiveSnapshot]) {
+        for (i, n) in npus.iter().enumerate() {
+            let key = format!("{i}:{}", n.name);
+            let util = n.util_pct.map(f64::from).unwrap_or(0.0);
+            self.npu_util
+                .entry(key)
+                .or_insert_with(|| RingSeries::new(self.cap))
+                .push(util);
+        }
+    }
+
     /// Pushes aggregate and per-interface network RX/TX rates and updates ceilings.
     pub fn push_net(&mut self, nets: &[retch_sysinfo::NetIoSnapshot]) {
         let mut rx_sum = 0.0;
@@ -252,8 +317,8 @@ impl TelemetryHistory {
         }
         self.net_rx_total.push(rx_sum);
         self.net_tx_total.push(tx_sum);
-        self.net_rx_ceil.update(rx_sum, self.net_rx_total.max());
-        self.net_tx_ceil.update(tx_sum, self.net_tx_total.max());
+        self.net_rx_ceil.update_peak(self.net_rx_total.max());
+        self.net_tx_ceil.update_peak(self.net_tx_total.max());
     }
 
     /// Pushes aggregate and per-device disk read/write rates and updates ceilings.
@@ -274,10 +339,17 @@ impl TelemetryHistory {
         }
         self.disk_read_total.push(r_sum);
         self.disk_write_total.push(w_sum);
-        self.disk_read_ceil
-            .update(r_sum, self.disk_read_total.max());
+        self.disk_read_ceil.update_peak(self.disk_read_total.max());
         self.disk_write_ceil
-            .update(w_sum, self.disk_write_total.max());
+            .update_peak(self.disk_write_total.max());
+    }
+
+    /// Returns `true` when any auto-scaled I/O ceiling is mid-transition at `now`.
+    pub fn is_scale_transitioning(&self, now: Instant) -> bool {
+        self.net_rx_ceil.is_transitioning(now)
+            || self.net_tx_ceil.is_transitioning(now)
+            || self.disk_read_ceil.is_transitioning(now)
+            || self.disk_write_ceil.is_transitioning(now)
     }
 
     /// Pushes sensor temperature readings keyed by `"{chip}:{label}"`.
@@ -292,17 +364,99 @@ impl TelemetryHistory {
     }
 }
 
-/// Computes continuous sub-sample horizontal scroll phase in `[0.0, 1.0)`.
-pub fn scroll_frac(now: Instant, last_sample_at: Instant, interval: Duration, paused: bool) -> f64 {
-    if paused || interval.is_zero() {
-        return 0.0;
+/// Phase-continuous horizontal scroll tracker for time-series braille waves.
+///
+/// The returned phase lives in `[-2.0, 0.0]` (normally gliding monotonically from `-1.0` to `0.0`
+/// over one sampling interval). On every new sample after the first, `phase` steps back by `1.0`
+/// from the current visual phase so `(samples.len() - 1) + phase` is strictly continuous across
+/// sample arrivals and ring evictions without ever extrapolating past the newest sample.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphScroll {
+    newest_at: Option<Instant>,
+    pace: Duration,
+    phase: f64,
+    paused_at: Option<Instant>,
+}
+
+impl GraphScroll {
+    /// Creates a new scroll tracker seeded with the configured sampling `interval`.
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            newest_at: None,
+            pace: interval.max(Duration::from_millis(1)),
+            phase: 0.0,
+            paused_at: None,
+        }
     }
-    let elapsed = now.saturating_duration_since(last_sample_at).as_secs_f64();
-    let step = interval.as_secs_f64();
-    if !step.is_finite() || step <= 0.0 {
-        return 0.0;
+
+    /// Records a newly appended sample at `now`, stepping phase back by `1.0` after the first.
+    pub fn record_sample(&mut self, now: Instant, configured_interval: Duration) {
+        let cfg = configured_interval.max(Duration::from_millis(1));
+        if self.paused_at.is_some() {
+            self.newest_at = Some(now);
+            self.pace = cfg;
+            self.phase = 0.0;
+            self.paused_at = Some(now);
+            return;
+        }
+        if let Some(prev) = self.newest_at {
+            let cur = self.fraction_at(now);
+            let measured = now.saturating_duration_since(prev);
+            let min_p = cfg.mul_f64(0.5).max(Duration::from_millis(50));
+            let max_p = cfg.mul_f64(2.0).max(min_p);
+            self.pace = measured.clamp(min_p, max_p);
+            self.phase = (cur - 1.0).clamp(-2.0, 0.0);
+            self.newest_at = Some(now);
+        } else {
+            self.newest_at = Some(now);
+            self.pace = cfg;
+            self.phase = 0.0;
+        }
     }
-    (elapsed / step).clamp(0.0, 0.999)
+
+    /// Freezes or resumes horizontal scrolling without jumping the visual phase.
+    pub fn set_paused(&mut self, paused: bool, now: Instant, configured_interval: Duration) {
+        if paused && self.paused_at.is_none() {
+            self.paused_at = Some(now);
+        } else if !paused && self.paused_at.is_some() {
+            let frozen = self.fraction_at(now);
+            self.paused_at = None;
+            self.phase = frozen;
+            self.pace = configured_interval.max(Duration::from_millis(1));
+            if self.newest_at.is_some() {
+                self.newest_at = Some(now);
+            }
+        }
+    }
+
+    /// Updates the pacing interval while preserving the current visual phase.
+    pub fn set_interval(&mut self, configured_interval: Duration, now: Instant) {
+        if self.newest_at.is_some() && self.paused_at.is_none() {
+            self.phase = self.fraction_at(now);
+            self.newest_at = Some(now);
+        }
+        self.pace = configured_interval.max(Duration::from_millis(1));
+    }
+
+    /// Returns the continuous scroll phase in `[-2.0, 0.0]` at instant `now`.
+    pub fn fraction_at(&self, now: Instant) -> f64 {
+        let Some(newest_at) = self.newest_at else {
+            return 0.0;
+        };
+        let t = self.paused_at.unwrap_or(now);
+        let elapsed = t.saturating_duration_since(newest_at).as_secs_f64();
+        let step = self.pace.as_secs_f64();
+        if !step.is_finite() || step <= 0.0 {
+            return 0.0;
+        }
+        let speed = (-self.phase).max(1.0);
+        (self.phase + (elapsed / step) * speed).min(0.0)
+    }
+
+    /// Returns `true` while the wave is actively gliding toward `0.0`.
+    pub fn is_scrolling(&self, now: Instant) -> bool {
+        self.paused_at.is_none() && self.newest_at.is_some() && self.fraction_at(now) < -1e-6
+    }
 }
 
 #[cfg(test)]
@@ -324,25 +478,150 @@ mod tests {
     }
 
     #[test]
-    fn decaying_ceiling_jumps_up_and_decays_smoothly() {
-        let mut c = DecayingCeiling::new(100.0, 1.15, 0.5);
-        assert_eq!(c.update(500.0, 500.0), 575.0);
-        let next = c.update(10.0, 10.0);
-        assert!(next < 575.0 && next > 100.0);
-        for _ in 0..30 {
-            c.update(0.0, 0.0);
-        }
-        assert!((c.value() - 100.0).abs() < 1.0);
+    fn graph_scale_uses_power_of_two_steps_holds_and_eases() {
+        let t0 = Instant::now();
+        let mut s = GraphScale::new(100);
+        assert!(!s.is_transitioning(t0));
+
+        // 500 rounds up to the next power of two (512) and eases upward over 1.2s.
+        s.update_peak_at(500.0, t0);
+        assert!(s.is_transitioning(t0 + Duration::from_millis(600)));
+        let mid_up = s.ceiling_at(t0 + Duration::from_millis(600));
+        assert!(mid_up > 100.0 && mid_up < 512.0, "got {mid_up}");
+        assert_eq!(
+            s.ceiling_with_peak_at(500.0, t0 + Duration::from_millis(100)),
+            500.0
+        );
+        let settled_up = t0 + Duration::from_millis(1300);
+        assert_eq!(s.ceiling_at(settled_up), 512.0);
+        assert!(!s.is_transitioning(settled_up));
+
+        // Downward drop holds for 5s before easing downward over 6s.
+        s.update_peak_at(0.0, settled_up);
+        let during_hold = settled_up + Duration::from_secs(4);
+        s.update_peak_at(0.0, during_hold);
+        assert_eq!(s.ceiling_at(during_hold), 512.0);
+        assert!(!s.is_transitioning(during_hold));
+
+        let start_down = settled_up + Duration::from_secs(5);
+        s.update_peak_at(0.0, start_down);
+        assert!(s.is_transitioning(start_down + Duration::from_secs(3)));
+        let mid_down = s.ceiling_at(start_down + Duration::from_secs(3));
+        assert!(mid_down < 512.0 && mid_down > 100.0, "got {mid_down}");
+        let settled_down = start_down + Duration::from_secs(6);
+        assert_eq!(s.ceiling_at(settled_down), 128.0);
+        assert!(!s.is_transitioning(settled_down));
     }
 
     #[test]
-    fn scroll_frac_stays_bounded_and_zero_when_paused() {
+    fn graph_scroll_first_sample_is_static() {
+        let interval = Duration::from_secs(1);
         let t0 = Instant::now();
-        let t1 = t0 + Duration::from_millis(500);
-        let frac = scroll_frac(t1, t0, Duration::from_secs(1), false);
-        assert!((frac - 0.5).abs() < 0.01);
-        assert_eq!(scroll_frac(t1, t0, Duration::from_secs(1), true), 0.0);
-        let t_late = t0 + Duration::from_secs(5);
-        assert!(scroll_frac(t_late, t0, Duration::from_secs(1), false) < 1.0);
+        let mut scroll = GraphScroll::new(interval);
+        assert_eq!(scroll.fraction_at(t0), 0.0);
+        assert!(!scroll.is_scrolling(t0));
+        scroll.record_sample(t0, interval);
+        assert_eq!(scroll.fraction_at(t0), 0.0);
+        assert_eq!(scroll.fraction_at(t0 + Duration::from_millis(500)), 0.0);
+        assert!(!scroll.is_scrolling(t0));
+    }
+
+    #[test]
+    fn graph_scroll_glides_monotonically_and_settles_at_zero() {
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let mut scroll = GraphScroll::new(interval);
+        scroll.record_sample(t0, interval);
+        let t1 = t0 + interval;
+        scroll.record_sample(t1, interval);
+
+        let f_start = scroll.fraction_at(t1);
+        let f_mid = scroll.fraction_at(t1 + Duration::from_millis(500));
+        let f_end = scroll.fraction_at(t1 + interval);
+        let f_late = scroll.fraction_at(t1 + Duration::from_secs(5));
+
+        assert!((f_start - (-1.0)).abs() < 1e-12);
+        assert!((f_mid - (-0.5)).abs() < 1e-12);
+        assert!((f_end - 0.0).abs() < 1e-12);
+        assert_eq!(f_late, 0.0);
+        assert!(scroll.is_scrolling(t1 + Duration::from_millis(100)));
+        assert!(!scroll.is_scrolling(t1 + interval));
+    }
+
+    #[test]
+    fn graph_scroll_early_arrival_preserves_coordinate_continuity() {
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let mut scroll = GraphScroll::new(interval);
+        scroll.record_sample(t0, interval);
+        let t1 = t0 + interval;
+        scroll.record_sample(t1, interval);
+
+        let n_before = 2usize;
+        let t2 = t1 + Duration::from_millis(600);
+        let frac_before = scroll.fraction_at(t2);
+        let coord_before = (n_before - 1) as f64 + frac_before;
+
+        scroll.record_sample(t2, interval);
+        let n_after = 3usize;
+        let frac_after = scroll.fraction_at(t2);
+        let coord_after = (n_after - 1) as f64 + frac_after;
+
+        assert!(
+            (coord_before - coord_after).abs() < 1e-12,
+            "before={coord_before} after={coord_after}"
+        );
+        // Catches up monotonically to 0.0.
+        let mut prev = frac_after;
+        for ms in [100u64, 200, 300, 400, 600, 1000] {
+            let cur = scroll.fraction_at(t2 + Duration::from_millis(ms));
+            assert!(cur >= prev - 1e-12, "phase moved backward: {prev} -> {cur}");
+            prev = cur;
+        }
+        assert_eq!(prev, 0.0);
+    }
+
+    #[test]
+    fn graph_scroll_pause_freezes_and_resumes_without_jumping() {
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let mut scroll = GraphScroll::new(interval);
+        scroll.record_sample(t0, interval);
+        let t1 = t0 + interval;
+        scroll.record_sample(t1, interval);
+
+        let t_pause = t1 + Duration::from_millis(400);
+        let expected_frozen = scroll.fraction_at(t_pause);
+        scroll.set_paused(true, t_pause, interval);
+        assert!(!scroll.is_scrolling(t_pause));
+        assert_eq!(
+            scroll.fraction_at(t_pause + Duration::from_secs(5)),
+            expected_frozen
+        );
+
+        let t_resume = t_pause + Duration::from_secs(5);
+        scroll.set_paused(false, t_resume, interval);
+        assert!(
+            (scroll.fraction_at(t_resume) - expected_frozen).abs() < 1e-12,
+            "resume jumped from {expected_frozen}"
+        );
+        assert!(scroll.is_scrolling(t_resume));
+        let later = scroll.fraction_at(t_resume + Duration::from_millis(200));
+        assert!(later > expected_frozen);
+        assert_eq!(scroll.fraction_at(t_resume + Duration::from_secs(2)), 0.0);
+    }
+
+    #[test]
+    fn push_npus_records_per_device_series() {
+        let mut hist = TelemetryHistory::new(10);
+        let mut n0 = retch_sysinfo::NpuLiveSnapshot::default();
+        n0.name = "AMD NPU".to_string();
+        n0.util_pct = Some(37);
+        let mut n1 = retch_sysinfo::NpuLiveSnapshot::default();
+        n1.name = "Idle NPU".to_string();
+        n1.util_pct = None;
+        hist.push_npus(&[n0, n1]);
+        assert_eq!(hist.npu_util.get("0:AMD NPU").unwrap().latest(), Some(37.0));
+        assert_eq!(hist.npu_util.get("1:Idle NPU").unwrap().latest(), Some(0.0));
     }
 }

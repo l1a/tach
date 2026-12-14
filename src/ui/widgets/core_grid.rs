@@ -55,9 +55,9 @@ pub fn render_core_grid(
             CoreKind::Efficiency => ("E", theme.good),
             _ => ("C", theme.fg_muted),
         };
-        let id_str = format!("{prefix}{:<2}", core.id);
+        let id_str = format!("{prefix}{:<2} ", core.id);
         let pct_anim = anims.sample(&format!("cpu.core.{}", core.id), core.usage.total_pct, now);
-        let pct_str = format!("{:>4.0}%", pct_anim);
+        let pct_str = format!(" {:>3.0}%", pct_anim);
         let freq_str = if show_freq {
             core.freq_mhz
                 .map(|m| format!(" {:>3.1}G", m as f64 / 1000.0))
@@ -68,7 +68,7 @@ pub fn render_core_grid(
 
         let id_w = id_str.len() as u16;
         let tail_w = (pct_str.len() + freq_str.len()) as u16;
-        let bar_w = inner_w.saturating_sub(id_w + tail_w + 1);
+        let bar_w = inner_w.saturating_sub(id_w + tail_w);
 
         let id_style = if theme.no_color {
             Style::default().add_modifier(Modifier::BOLD)

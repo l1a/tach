@@ -8,6 +8,7 @@ use std::time::Instant;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
@@ -16,8 +17,9 @@ use crate::format::{
     format_temp, format_watts, truncate_ellipsis,
 };
 use crate::ui::theme::Theme;
+use crate::ui::views::gpu::{EngineRow, engine_ramp};
 use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel};
-use crate::ui::widgets::chrome::draw_section_header;
+use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 use crate::ui::widgets::mem_bar::SegmentedMemBar;
@@ -56,7 +58,7 @@ pub fn render(
 
     render_cpu_band(buf, rows[0], state, scroll_frac, anims, now, theme);
     render_mem_gpu_band(buf, rows[1], state, scroll_frac, anims, now, theme);
-    render_io_band(buf, rows[2], state, scroll_frac, mirrored, theme);
+    render_io_band(buf, rows[2], state, scroll_frac, mirrored, now, theme);
     render_top_procs_band(buf, rows[3], state, theme);
 }
 
@@ -88,15 +90,27 @@ fn render_cpu_band(
         Some([a, b, c]) => format!("{a:.2} {b:.2} {c:.2}"),
         None => "--".to_string(),
     };
-    let metric = format!(
-        "{}  {}  usr {:.0}% sys {:.0}% io {:.0}%  load {load_str}",
-        format_pct(cpu.total.total_pct),
-        freq,
-        cpu.total.user_pct,
-        cpu.total.system_pct,
-        cpu.total.iowait_pct
+    let cpu_lead = format!("{}  {}  ", format_pct(cpu.total.total_pct), freq);
+    let cpu_usr = format!("usr {:.0}%", cpu.total.user_pct);
+    let cpu_sys = format!("sys {:.0}%", cpu.total.system_pct);
+    let cpu_io = format!("io {:.0}%", cpu.total.iowait_pct);
+    let cpu_load = format!("  load {load_str}");
+    draw_section_header_spans(
+        buf,
+        header_area,
+        "CPU",
+        &[
+            (&cpu_lead, theme.cpu),
+            (&cpu_usr, theme.cpu),
+            (" ", theme.fg_muted),
+            (&cpu_sys, theme.cpu_sys),
+            (" ", theme.fg_muted),
+            (&cpu_io, theme.cpu_iowait),
+            (&cpu_load, theme.fg_muted),
+        ],
+        theme.cpu,
+        theme,
     );
-    draw_section_header(buf, header_area, "CPU", &metric, theme.cpu, theme);
 
     let cols = if body.width >= 68 {
         Layout::default()
@@ -111,16 +125,19 @@ fn render_cpu_band(
     };
 
     let cpu_hist = state.history.cpu_total.to_vec();
-    let horizon = Some(
-        (state.history.capacity() as f64 * state.sample_interval.as_secs_f64()).round() as u64,
-    );
+    let horizon = Some(crate::format::graph_horizon_secs(
+        state.history.capacity(),
+        state.sample_interval,
+    ));
     BrailleWavePanel {
         samples: &cpu_hist,
+        window: state.history.capacity(),
         max_val: 100.0,
         scroll_frac,
         ramp: theme.cpu_ramp,
         label_max: "100%".to_string(),
         label_mid: "50%".to_string(),
+        label_mid_style: None,
         label_min: "0%".to_string(),
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
@@ -175,33 +192,60 @@ fn render_mem_gpu_band(
             theme.mem_active,
             theme,
         );
-        if m_area.height >= 2 {
+        let bar_y = m_area.y + 1;
+        let legend_y = if m_area.height >= 5 {
+            m_area.y + 3
+        } else {
+            m_area.y + 2
+        };
+        let swap_y = if m_area.height >= 6 {
+            m_area.y + 5
+        } else if m_area.height >= 5 {
+            m_area.y + 4
+        } else {
+            m_area.y + 3
+        };
+        if bar_y < m_area.bottom() {
             SegmentedMemBar { mem, theme }.render(
-                Rect::new(
-                    m_area.x + 1,
-                    m_area.y + 1,
-                    m_area.width.saturating_sub(2),
-                    1,
-                ),
+                Rect::new(m_area.x + 1, bar_y, m_area.width.saturating_sub(2), 1),
                 buf,
             );
         }
-        if m_area.height >= 3 {
-            let legend = format!(
-                " ■ act {}  ■ buf {}  ▓ cache {}  ▒ slab {}",
-                format_bytes_compact(mem.used_bytes),
-                format_bytes_compact(mem.buffers_bytes),
-                format_bytes_compact(mem.cached_bytes),
-                format_bytes_compact(mem.slab_reclaimable_bytes)
-            );
-            buf.set_string(
-                m_area.x,
-                m_area.y + 2,
-                truncate_ellipsis(&legend, m_area.width as usize),
-                Style::default().fg(theme.fg_muted),
-            );
+        if legend_y < m_area.bottom() {
+            let muted = Style::default().fg(theme.fg_muted);
+            let swatch = |color| {
+                if theme.no_color {
+                    Style::default()
+                } else {
+                    Style::default().fg(color)
+                }
+            };
+            let line = Line::from(vec![
+                Span::styled(" ", muted),
+                Span::styled("■", swatch(theme.mem_active)),
+                Span::styled(
+                    format!(" act {}  ", format_bytes_compact(mem.used_bytes)),
+                    muted,
+                ),
+                Span::styled("■", swatch(theme.mem_buffers)),
+                Span::styled(
+                    format!(" buf {}  ", format_bytes_compact(mem.buffers_bytes)),
+                    muted,
+                ),
+                Span::styled("■", swatch(theme.mem_cached)),
+                Span::styled(
+                    format!(" cache {}  ", format_bytes_compact(mem.cached_bytes)),
+                    muted,
+                ),
+                Span::styled("■", swatch(theme.mem_slab)),
+                Span::styled(
+                    format!(" slab {}", format_bytes_compact(mem.slab_reclaimable_bytes)),
+                    muted,
+                ),
+            ]);
+            buf.set_line(m_area.x, legend_y, &line, m_area.width);
         }
-        if m_area.height >= 4 {
+        if swap_y < m_area.bottom() {
             let swap_pct = if mem.swap_total_bytes > 0 {
                 (mem.swap_used_bytes as f64 / mem.swap_total_bytes as f64 * 100.0) as f32
             } else {
@@ -222,7 +266,7 @@ fn render_mem_gpu_band(
             );
             buf.set_string(
                 m_area.x,
-                m_area.y + 3,
+                swap_y,
                 sw_lbl,
                 Style::default().fg(theme.fg_muted),
             );
@@ -233,21 +277,21 @@ fn render_mem_gpu_band(
             if bar_w >= 4 {
                 GlowBar {
                     pct: anim_sw,
-                    ramp: theme.net_rx_ramp,
+                    ramp: theme.mem_zram_ramp,
                     track_style: Style::default().fg(theme.rule),
                     no_color: theme.no_color,
                 }
-                .render(Rect::new(bar_x, m_area.y + 3, bar_w, 1), buf);
+                .render(Rect::new(bar_x, swap_y, bar_w, 1), buf);
                 buf.set_string(
                     bar_x + bar_w,
-                    m_area.y + 3,
+                    swap_y,
                     &sw_tail,
                     Style::default().fg(theme.mem_zram),
                 );
             } else {
                 buf.set_string(
                     bar_x,
-                    m_area.y + 3,
+                    swap_y,
                     truncate_ellipsis(&sw_tail, m_area.right().saturating_sub(bar_x) as usize),
                     Style::default().fg(theme.mem_zram),
                 );
@@ -302,23 +346,7 @@ fn render_mem_gpu_band(
             .get(&key)
             .map(|s| s.to_vec())
             .unwrap_or_default();
-        let wave_h = g_area.height.saturating_sub(2);
-        if wave_h >= 1 {
-            BrailleWavePanel {
-                samples: &util_hist,
-                max_val: 100.0,
-                scroll_frac,
-                ramp: theme.gpu_ramp,
-                label_max: "100%".to_string(),
-                label_mid: "".to_string(),
-                label_min: "0%".to_string(),
-                horizon_secs: None,
-                axis_style: Style::default().fg(theme.fg_dim),
-                no_color: theme.no_color,
-            }
-            .render(Rect::new(g_area.x, g_area.y + 1, g_area.width, wave_h), buf);
-        }
-        let vram_y = g_area.bottom().saturating_sub(1);
+        let vram_y = g_area.y + 1;
         let vram_pct = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
         let vram_anim = anims.sample("ov.gpu0.vram", vram_pct, now);
         let vram_lbl = " VRAM ";
@@ -328,12 +356,12 @@ fn render_mem_gpu_band(
             }
             _ => format!(" {}", format_pct(vram_anim)),
         };
-        buf.set_string(
-            g_area.x,
-            vram_y,
-            vram_lbl,
-            Style::default().fg(theme.fg_muted),
-        );
+        let vram_lbl_style = if theme.no_color {
+            Style::default()
+        } else {
+            Style::default().fg(theme.vram)
+        };
+        buf.set_string(g_area.x, vram_y, vram_lbl, vram_lbl_style);
         let bx = g_area.x + vram_lbl.len() as u16;
         let bw = g_area
             .right()
@@ -341,7 +369,7 @@ fn render_mem_gpu_band(
         if bw >= 4 {
             GlowBar {
                 pct: vram_anim,
-                ramp: theme.gpu_ramp,
+                ramp: theme.vram_ramp,
                 track_style: Style::default().fg(theme.rule),
                 no_color: theme.no_color,
             }
@@ -350,7 +378,45 @@ fn render_mem_gpu_band(
                 bx + bw,
                 vram_y,
                 &vram_tail,
-                Style::default().fg(theme.fg_muted),
+                Style::default().fg(theme.fg_dim),
+            );
+        }
+        let engine_rows: Vec<EngineRow<'_>> = gpu
+            .engines
+            .iter()
+            .map(|e| EngineRow {
+                name: e.name.as_str(),
+                kind: e.kind,
+                util_pct: e.util_pct,
+            })
+            .collect();
+        let show_engines = !engine_rows.is_empty() && g_area.height >= 5;
+        let engine_h = u16::from(show_engines);
+        let wave_h = g_area.height.saturating_sub(2 + engine_h);
+        if wave_h >= 1 {
+            BrailleWavePanel {
+                samples: &util_hist,
+                window: state.history.capacity(),
+                max_val: 100.0,
+                scroll_frac,
+                ramp: theme.gpu_ramp,
+                label_max: "100%".to_string(),
+                label_mid: "".to_string(),
+                label_mid_style: None,
+                label_min: "0%".to_string(),
+                horizon_secs: None,
+                axis_style: Style::default().fg(theme.fg_dim),
+                no_color: theme.no_color,
+            }
+            .render(Rect::new(g_area.x, g_area.y + 2, g_area.width, wave_h), buf);
+        }
+        if show_engines {
+            render_overview_gpu_engines(
+                buf,
+                Rect::new(g_area.x, g_area.bottom() - 1, g_area.width, 1),
+                &engine_rows,
+                gpu.suspended,
+                theme,
             );
         }
     } else {
@@ -365,12 +431,89 @@ fn render_mem_gpu_band(
     }
 }
 
+fn compact_engine_name(name: &str) -> String {
+    match name {
+        "Compute" => "Comp".to_string(),
+        "Graphics" => "GFX".to_string(),
+        "VideoEnhance" => "VEn".to_string(),
+        "VideoDecode" | "Decoder" => "Dec".to_string(),
+        "VideoEncode" | "Encoder" => "Enc".to_string(),
+        "Render/3D" => "3D".to_string(),
+        "Blitter" => "Blit".to_string(),
+        other => truncate_ellipsis(other, 6),
+    }
+}
+
+/// Renders a compact single-line GPU engine summary beneath the Overview GPU wave.
+pub(crate) fn render_overview_gpu_engines(
+    buf: &mut Buffer,
+    area: Rect,
+    engines: &[EngineRow<'_>],
+    suspended: bool,
+    theme: &Theme,
+) {
+    if area.width < 12 || area.height == 0 || engines.is_empty() {
+        return;
+    }
+    let dim = Style::default().fg(theme.fg_dim);
+    let lead = if area.width >= 44 { " Eng  " } else { " Eng " };
+    let mut x = area.x;
+    let y = area.y;
+    buf.set_string(x, y, lead, dim);
+    x = x.saturating_add(lead.chars().count() as u16);
+
+    for (i, eng) in engines.iter().enumerate() {
+        let sep = if i > 0 { " · " } else { "" };
+        let label = compact_engine_name(eng.name);
+        let pct = format!(" {:.0}%", eng.util_pct.clamp(0.0, 100.0));
+        let sep_w = sep.chars().count() as u16;
+        let lbl_w = label.chars().count() as u16;
+        let pct_w = pct.chars().count() as u16;
+        let total_w = sep_w + lbl_w + pct_w;
+        let avail = area.right().saturating_sub(x);
+        if i > 0 && total_w > avail {
+            break;
+        }
+        let lbl_style = if suspended {
+            dim
+        } else if theme.no_color {
+            Style::default()
+        } else {
+            Style::default().fg(engine_ramp(eng.kind, theme).at(0.0))
+        };
+        let pct_style = if !suspended && eng.util_pct >= 0.5 {
+            Style::default().fg(theme.fg)
+        } else {
+            dim
+        };
+        if i == 0 && total_w > avail {
+            let combined = format!("{label}{pct}");
+            buf.set_string(
+                x,
+                y,
+                truncate_ellipsis(&combined, usize::from(avail)),
+                lbl_style,
+            );
+            break;
+        }
+        if !sep.is_empty() {
+            buf.set_string(x, y, sep, dim);
+            x = x.saturating_add(sep_w);
+        }
+        buf.set_string(x, y, &label, lbl_style);
+        x = x.saturating_add(lbl_w);
+        buf.set_string(x, y, &pct, pct_style);
+        x = x.saturating_add(pct_w);
+    }
+}
+
 fn render_io_band(
     buf: &mut Buffer,
     area: Rect,
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    now: Instant,
     theme: &Theme,
 ) {
     let cols = Layout::default()
@@ -378,28 +521,46 @@ fn render_io_band(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
+    let horizon = Some(crate::format::graph_horizon_secs(
+        state.history.capacity(),
+        state.sample_interval,
+    ));
     let rx_now = state.history.net_rx_total.latest().unwrap_or(0.0);
     let tx_now = state.history.net_tx_total.latest().unwrap_or(0.0);
-    draw_section_header(
+    let tx_str = format!("↑ {}", format_rate(tx_now));
+    let rx_str = format!("↓ {}", format_rate(rx_now));
+    draw_section_header_spans(
         buf,
         Rect::new(cols[0].x, cols[0].y, cols[0].width, 1),
         "Net",
-        &format!("↓ {}  ↑ {}", format_rate(rx_now), format_rate(tx_now)),
-        theme.net_rx,
+        &[
+            (&tx_str, theme.net_tx),
+            ("  ", theme.fg_muted),
+            (&rx_str, theme.net_rx),
+        ],
+        theme.net_tx,
         theme,
     );
     if cols[0].height >= 2 {
         DualWavePanel {
-            upper: &state.history.net_rx_total.to_vec(),
-            lower: &state.history.net_tx_total.to_vec(),
-            upper_max: state.history.net_rx_ceil.value(),
-            lower_max: state.history.net_tx_ceil.value(),
-            upper_tag: "RX",
-            lower_tag: "TX",
-            upper_ramp: theme.net_rx_ramp,
-            lower_ramp: theme.net_tx_ramp,
+            upper: &state.history.net_tx_total.to_vec(),
+            lower: &state.history.net_rx_total.to_vec(),
+            window: state.history.capacity(),
+            upper_max: state
+                .history
+                .net_tx_ceil
+                .ceiling_with_peak_at(state.history.net_tx_total.max(), now),
+            lower_max: state
+                .history
+                .net_rx_ceil
+                .ceiling_with_peak_at(state.history.net_rx_total.max(), now),
+            upper_tag: "TX",
+            lower_tag: "RX",
+            upper_ramp: theme.net_tx_ramp,
+            lower_ramp: theme.net_rx_ramp,
             scroll_frac,
             mirrored,
+            horizon_secs: horizon,
             axis_style: Style::default().fg(theme.fg_dim),
             divider_style: Style::default().fg(theme.rule),
             no_color: theme.no_color,
@@ -418,11 +579,17 @@ fn render_io_band(
     );
     let r_now = state.history.disk_read_total.latest().unwrap_or(0.0);
     let w_now = state.history.disk_write_total.latest().unwrap_or(0.0);
-    draw_section_header(
+    let r_str = format!("R {}", format_rate(r_now));
+    let w_str = format!("W {}", format_rate(w_now));
+    draw_section_header_spans(
         buf,
         Rect::new(d_area.x, d_area.y, d_area.width, 1),
         "Disk",
-        &format!("R {}  W {}", format_rate(r_now), format_rate(w_now)),
+        &[
+            (&r_str, theme.disk_r),
+            ("  ", theme.fg_muted),
+            (&w_str, theme.disk_w),
+        ],
         theme.disk_r,
         theme,
     );
@@ -430,14 +597,22 @@ fn render_io_band(
         DualWavePanel {
             upper: &state.history.disk_read_total.to_vec(),
             lower: &state.history.disk_write_total.to_vec(),
-            upper_max: state.history.disk_read_ceil.value(),
-            lower_max: state.history.disk_write_ceil.value(),
+            window: state.history.capacity(),
+            upper_max: state
+                .history
+                .disk_read_ceil
+                .ceiling_with_peak_at(state.history.disk_read_total.max(), now),
+            lower_max: state
+                .history
+                .disk_write_ceil
+                .ceiling_with_peak_at(state.history.disk_write_total.max(), now),
             upper_tag: "READ",
             lower_tag: "WRITE",
             upper_ramp: theme.disk_r_ramp,
             lower_ramp: theme.disk_w_ramp,
             scroll_frac,
             mirrored,
+            horizon_secs: horizon,
             axis_style: Style::default().fg(theme.fg_dim),
             divider_style: Style::default().fg(theme.rule),
             no_color: theme.no_color,

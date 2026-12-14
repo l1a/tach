@@ -189,7 +189,7 @@ pub fn render(
             if bar_w > 0 {
                 GlowBar {
                     pct: anim_v,
-                    ramp: theme.net_rx_ramp,
+                    ramp: theme.accent_ramp,
                     track_style: Style::default().fg(theme.rule),
                     no_color: theme.no_color,
                 }
@@ -240,22 +240,25 @@ pub fn render(
     if let Some(ref bat) = state.snapshot.battery {
         let b_area = r_chunks[4];
         if b_area.height >= 4 {
+            let pct_anim = anims.sample("battery.pct", bat.percentage, now);
+            let (bat_accent, bat_ramp) = if pct_anim < 20.0 {
+                (theme.crit, theme.crit_ramp)
+            } else if pct_anim < 40.0 {
+                (theme.warn, theme.warn_ramp)
+            } else {
+                (theme.good, theme.good_ramp)
+            };
             draw_section_header(
                 buf,
                 Rect::new(b_area.x, b_area.y, b_area.width, 1),
                 "Battery",
                 &format!("{:?}", bat.state),
-                theme.good,
+                bat_accent,
                 theme,
             );
-            let pct_anim = anims.sample("battery.pct", bat.percentage, now);
             GlowBar {
                 pct: pct_anim,
-                ramp: if pct_anim < 20.0 {
-                    theme.temp_ramp
-                } else {
-                    theme.mem_ramp
-                },
+                ramp: bat_ramp,
                 track_style: Style::default().fg(theme.rule),
                 no_color: theme.no_color,
             }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use retch_sysinfo::{LiveCollector, LiveMask, LiveOptions, LiveSnapshot, StaticHardware};
 
-use crate::history::TelemetryHistory;
+use crate::history::{GraphScroll, TelemetryHistory};
 
 /// Immutable telemetry state published atomically to the UI thread on each sample tick.
 #[derive(Debug)]
@@ -18,6 +18,7 @@ pub struct TelemetryState {
     pub static_hw: StaticHardware,
     pub snapshot: LiveSnapshot,
     pub history: TelemetryHistory,
+    pub scroll: GraphScroll,
     pub last_sample_at: Instant,
     pub sample_interval: Duration,
     pub sample_count: u64,
@@ -64,16 +65,18 @@ impl CollectorHandle {
                     .with_include_loopback(include_loopback);
                 let mut collector = LiveCollector::with_options(options);
                 let first = collector.sample_masked(LiveMask::ALL);
-                let mut history = TelemetryHistory::new(history_len);
-                record_history(&mut history, &first);
+                // Leave history empty until the first warmed delta sample arrives so
+                // rate/CPU baselines of 0.0 never pollute the visible graphs.
+                let history = TelemetryHistory::new(history_len);
 
                 let initial_state = Arc::new(TelemetryState {
                     static_hw: static_hw_bg,
                     snapshot: first,
                     history,
+                    scroll: GraphScroll::new(interval),
                     last_sample_at: Instant::now(),
                     sample_interval: interval,
-                    sample_count: 1,
+                    sample_count: 0,
                     paused: false,
                 });
                 let shared = Arc::new(Mutex::new(Arc::clone(&initial_state)));
@@ -125,23 +128,38 @@ fn collector_loop(
     let mut history = initial.history.clone();
     let mut last_snapshot = initial.snapshot.clone();
     let mut sample_count = initial.sample_count;
+    let mut scroll = initial.scroll;
+    let mut first_warm_pending = true;
     let mut paused = false;
     let mut active_tab = 0usize;
     let mut last_slow_at = Instant::now();
     let mut last_sample_at = initial.last_sample_at;
 
     loop {
+        let target = if first_warm_pending {
+            interval.min(Duration::from_millis(200))
+        } else {
+            interval
+        };
         let wait = if paused {
             Duration::from_millis(120)
         } else {
-            let elapsed = last_sample_at.elapsed();
-            interval.saturating_sub(elapsed)
+            target.saturating_sub(last_sample_at.elapsed())
         };
 
         let mut force = false;
+        let mut state_changed = false;
         match rx.recv_timeout(wait) {
             Ok(cmd) => {
-                if handle_cmd(cmd, &mut interval, &mut paused, &mut active_tab, &mut force) {
+                if handle_cmd(
+                    cmd,
+                    &mut interval,
+                    &mut paused,
+                    &mut active_tab,
+                    &mut force,
+                    &mut scroll,
+                    &mut state_changed,
+                ) {
                     return;
                 }
                 while let Ok(extra) = rx.try_recv() {
@@ -151,6 +169,8 @@ fn collector_loop(
                         &mut paused,
                         &mut active_tab,
                         &mut force,
+                        &mut scroll,
+                        &mut state_changed,
                     ) {
                         return;
                     }
@@ -160,20 +180,29 @@ fn collector_loop(
             Err(RecvTimeoutError::Disconnected) => return,
         }
 
-        if paused && !force {
-            publish_paused(
+        if state_changed {
+            publish_state(
                 &shared,
                 &static_hw,
                 &last_snapshot,
                 &history,
+                scroll,
                 last_sample_at,
                 interval,
                 sample_count,
-                true,
+                paused,
             );
+        }
+
+        if paused && !force {
             continue;
         }
-        if !force && last_sample_at.elapsed() < interval {
+        let target = if first_warm_pending {
+            interval.min(Duration::from_millis(200))
+        } else {
+            interval
+        };
+        if !force && last_sample_at.elapsed() < target {
             continue;
         }
 
@@ -184,6 +213,7 @@ fn collector_loop(
         let mut mask = LiveMask::CPU
             | LiveMask::MEMORY
             | LiveMask::GPU
+            | LiveMask::NPU
             | LiveMask::DISK_IO
             | LiveMask::NET_IO
             | LiveMask::PROCESSES;
@@ -196,13 +226,17 @@ fn collector_loop(
         let merged = merge_snapshot(&last_snapshot, fresh);
         record_history(&mut history, &merged);
         last_snapshot = merged.clone();
-        last_sample_at = Instant::now();
+        let sample_time = Instant::now();
+        scroll.record_sample(sample_time, interval);
+        first_warm_pending = false;
+        last_sample_at = sample_time;
         sample_count = sample_count.saturating_add(1);
 
         let next = Arc::new(TelemetryState {
             static_hw: static_hw.clone(),
             snapshot: merged,
             history: history.clone(),
+            scroll,
             last_sample_at,
             sample_interval: interval,
             sample_count,
@@ -219,10 +253,24 @@ fn handle_cmd(
     paused: &mut bool,
     active_tab: &mut usize,
     force: &mut bool,
+    scroll: &mut GraphScroll,
+    state_changed: &mut bool,
 ) -> bool {
     match cmd {
-        CollectorCommand::SetInterval(d) => *interval = d,
-        CollectorCommand::SetPaused(p) => *paused = p,
+        CollectorCommand::SetInterval(d) => {
+            if d != *interval {
+                *interval = d;
+                scroll.set_interval(*interval, Instant::now());
+                *state_changed = true;
+            }
+        }
+        CollectorCommand::SetPaused(p) => {
+            if p != *paused {
+                *paused = p;
+                scroll.set_paused(*paused, Instant::now(), *interval);
+                *state_changed = true;
+            }
+        }
         CollectorCommand::ForceRefresh => *force = true,
         CollectorCommand::SetActiveTab(tab) => *active_tab = tab,
         CollectorCommand::Shutdown => return true,
@@ -231,24 +279,22 @@ fn handle_cmd(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_paused(
+fn publish_state(
     shared: &Arc<Mutex<Arc<TelemetryState>>>,
     static_hw: &StaticHardware,
     snapshot: &LiveSnapshot,
     history: &TelemetryHistory,
+    scroll: GraphScroll,
     last_sample_at: Instant,
     sample_interval: Duration,
     sample_count: u64,
     paused: bool,
 ) {
-    let cur_paused = shared.lock().unwrap_or_else(|e| e.into_inner()).paused;
-    if cur_paused == paused {
-        return;
-    }
     let next = Arc::new(TelemetryState {
         static_hw: static_hw.clone(),
         snapshot: snapshot.clone(),
         history: history.clone(),
+        scroll,
         last_sample_at,
         sample_interval,
         sample_count,
@@ -266,6 +312,9 @@ fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot 
     }
     if fresh.gpus.is_none() {
         fresh.gpus = prev.gpus.clone();
+    }
+    if fresh.npus.is_none() {
+        fresh.npus = prev.npus.clone();
     }
     if fresh.disk_io.is_none() {
         fresh.disk_io = prev.disk_io.clone();
@@ -297,6 +346,9 @@ pub fn record_history(history: &mut TelemetryHistory, snap: &LiveSnapshot) {
     }
     if let Some(ref gpus) = snap.gpus {
         history.push_gpus(gpus);
+    }
+    if let Some(ref npus) = snap.npus {
+        history.push_npus(npus);
     }
     if let Some(ref net) = snap.net_io {
         history.push_net(net);
