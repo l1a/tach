@@ -1,0 +1,59 @@
+# The one place tach's project description and channel metadata are written.
+#
+# Each channel still needs its own copy inside the artifact it publishes (crates.io reads
+# Cargo.toml, the AUR reads the PKGBUILD, COPR's RPM the spec, Homebrew the formula, Scoop
+# the manifest, and Debian the control/copyright files), so the copies stay where they are and
+# `scripts/metadata_check.py`, run by `just check` and CI, FAILS when any copy drifts.
+#
+# Two things live on the services instead and are PUSHED from here: the COPR project page (by
+# .github/workflows/copr.yml on a release tag) and the GitHub About box and topics (by
+# `just github-metadata`, which prints what it would change and asks before applying).
+
+# One-line summary. AUR `pkgdesc`, RPM `Summary:`, Debian `Description:`, and Scoop
+# `description` must EQUAL it. At most 80 characters, no trailing full stop, no leading article,
+# and not beginning with the package's own name.
+summary = "Pure-Rust terminal system monitor with braille wave graphs and glow bars"
+
+# Homebrew formula `desc`. `brew audit` enforces the same style rules as `summary`.
+brew_desc = "Pure-Rust terminal system monitor with braille wave graphs and glow bars"
+
+# SPDX identifier every channel must declare.
+license = "GPL-3.0-or-later"
+
+# First sentence of README.md, which must appear verbatim.
+tagline = "**tach** is a pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars."
+
+# RPM `%description`, compared with whitespace collapsed (the spec wraps lines).
+description = """
+tach is a pure-Rust terminal system monitor combining btop-class system depth with \
+smooth-scrolling 2x4 braille area waves, mirrored dual-horizon disk and network I/O \
+charts, animated 1/8th-block glow bars, and borderless chrome. It uses retch-sysinfo \
+for live telemetry across CPU, memory, GPU, storage, network, sensors, battery, and \
+PID-reuse-safe process signaling.
+"""
+
+[crates]
+# Cargo.toml's `description`, `keywords`, and `categories` must EQUAL these.
+description = "Pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars"
+keywords = ["monitor", "tui", "system", "telemetry", "processes"]
+categories = ["command-line-utilities"]
+
+[github]
+# Shown in the repository's About box (max 350 chars).
+description = "Pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars"
+# At most 20; lowercase letters, digits, and hyphens. Exact list.
+topics = [
+    "linux",
+    "macos",
+    "ratatui",
+    "rust",
+    "system-monitor",
+    "tui",
+    "windows",
+]
+
+[copr]
+# COPR project page Markdown. Every paragraph line at column zero: COPR renders lines
+# indented four or more spaces as code blocks.
+description = "packaging/copr/project-description.md"
+instructions = "packaging/copr/project-instructions.md"

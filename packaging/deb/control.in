@@ -1,0 +1,16 @@
+Package: tach
+Version: @VERSION@-1
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Maintainer: Ken Tobias <634380+l1a@users.noreply.github.com>
+Homepage: https://github.com/l1a/tach
+Installed-Size: @INSTALLED_SIZE@
+Depends: @SHLIBS_DEPENDS@
+Description: Pure-Rust terminal system monitor with braille wave graphs and glow bars
+ tach is a pure-Rust terminal system monitor combining btop-class system depth
+ with smooth-scrolling 2x4 braille area waves, mirrored dual-horizon disk and
+ network I/O charts, animated 1/8th-block glow bars, and borderless chrome.
+ .
+ It uses retch-sysinfo for live telemetry across CPU, memory, GPU, storage,
+ network, sensors, battery, and PID-reuse-safe process signaling.

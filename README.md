@@ -1,8 +1,8 @@
 # tach
 
-A pure-Rust, visually rich terminal system monitor combining `btop`-class system depth with smooth-scrolling 2×4 braille area waves, mirrored dual-horizon I/O charts, animated 1/8th-block glow bars, and borderless chrome.
+**tach** is a pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars.
 
-Powered by `retch-sysinfo` (live telemetry engine, `default-features = false, features = ["live"]`).
+Combining `btop`-class system depth with smooth-scrolling 2×4 braille area waves, mirrored dual-horizon I/O charts, animated 1/8th-block glow bars, and borderless chrome, `tach` is powered by `retch-sysinfo` (live telemetry engine, `default-features = false, features = ["live"]`).
 
 ## Status
 
@@ -14,9 +14,10 @@ Initial `v0.1.0` release of [tach](https://github.com/l1a/tach), built on publis
 - **CPU (`2`)**: Breakdown waves (user/sys/iowait), per-core matrix with MHz and P/E badges, load average, uptime, and RAPL power.
 - **GPU (`3`)**: Per-GPU utilization and VRAM waves, clocks, temp, power, memory bus busy %, D3cold indicator, NPU and battery telemetry.
 - **Disk/Net (`4`)**: Per-device mirrored Disk R/W with IOPS and `busy%`, filesystem glow bars, per-interface mirrored Net RX/TX with packet rates, errors, and link speed.
-- **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), column sorting (`s`/`c`/`m`/`p`/`n`/`d`/`r`), detail inspector (`i`/`Enter`), and PID-reuse-safe signaling (`k`).
+- **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), column sorting (`s`/`c`/`M`/`p`/`n`/`d`, `r` to reverse), detail inspector (`i`/`Enter`), and PID-reuse-safe signaling (`K`/`x`).
 - **Sensors (`6`)**: Grouped thermal readings with sparklines and thresholds, fan RPM glow bars, RAPL/hwmon power draw, and battery telemetry.
 - **Headless modes**: `--json` (single warmed snapshot) and `--jsonl` (streaming NDJSON).
+- **Shell completions & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted) and `man tach` (`man/tach.1`).
 - **Themes**: `catppuccin-mocha` (default), `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi` (plus `NO_COLOR` / `--no-color`).
 
 ## Build & Run
@@ -25,6 +26,8 @@ Initial `v0.1.0` release of [tach](https://github.com/l1a/tach), built on publis
 cargo run --release
 cargo run --release -- --theme tokyo-night --interval 500
 cargo run --release -- --json
+cargo run --release -- --completions bash
+man man/tach.1
 ```
 
 ## Controls

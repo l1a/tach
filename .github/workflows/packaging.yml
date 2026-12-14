@@ -1,0 +1,497 @@
+name: Packaging
+
+# Verifies all packaging templates. Not a required check, so it uses path filters.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'packaging/**'
+      - '.copr/**'
+      - 'scripts/*_check.py'
+      - 'scripts/render_packaging.py'
+      - 'scripts/build_deb.py'
+      - 'scripts/publish_packaging.py'
+      - 'man/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Justfile'
+      - '.github/workflows/packaging.yml'
+      - '.github/workflows/copr.yml'
+      - '.github/workflows/release.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'packaging/**'
+      - '.copr/**'
+      - 'scripts/*_check.py'
+      - 'scripts/render_packaging.py'
+      - 'scripts/build_deb.py'
+      - 'scripts/publish_packaging.py'
+      - 'man/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Justfile'
+      - '.github/workflows/packaging.yml'
+      - '.github/workflows/copr.yml'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  render:
+    name: Renderer self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: |
+          python3 scripts/render_packaging.py --self-test
+          python3 scripts/build_deb.py --self-test
+          python3 scripts/publish_packaging.py --self-test
+          python3 scripts/copr_check.py --self-test
+          python3 scripts/copr_check.py
+          python3 scripts/scoop_check.py --self-test
+          python3 scripts/scoop_check.py
+          python3 scripts/metadata_check.py --self-test
+          python3 scripts/metadata_check.py
+
+  copr:
+    name: COPR build (Fedora)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 45
+    steps:
+      - name: Install dependencies
+        run: dnf -y install make git rpm-build python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build the SRPM in a plain container
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/srpm-plain
+          make -f .copr/Makefile srpm outdir=/tmp/srpm-plain
+          ls -1 /tmp/srpm-plain
+
+      - name: Build the SRPM under mock's environment
+        run: |
+          set -euo pipefail
+          rm -rf .copr-build
+          mkdir -p /builddir /tmp/srpm
+          echo "%_topdir /builddir/build" > /builddir/.rpmmacros
+          export HOME=/builddir
+          make -f .copr/Makefile srpm outdir=/tmp/srpm
+          ls -1 /tmp/srpm
+
+      - name: Verify SRPM carries Cargo.toml version
+        run: |
+          set -euo pipefail
+          version=$(python3 scripts/render_packaging.py --print-version)
+          srpm=$(find /tmp/srpm -name '*.src.rpm' -print -quit)
+          [ -n "$srpm" ] || { echo "::error::no .src.rpm was produced"; exit 1; }
+          echo "Cargo.toml: $version   built: $(basename "$srpm")"
+          case "$(basename "$srpm")" in
+            tach-"$version"-*.src.rpm) ;;
+            *) echo "::error::SRPM name does not carry Cargo.toml's version ($version)"; exit 1 ;;
+          esac
+
+      - name: Install build dependencies
+        run: dnf -y builddep /tmp/srpm/*.src.rpm
+
+      - name: Rebuild the SRPM into an RPM
+        run: rpmbuild --rebuild /tmp/srpm/*.src.rpm
+
+      - name: Verify RPM payload and run
+        run: |
+          set -euo pipefail
+          top=$(rpm --eval '%{_topdir}')
+          rpm=$(find "$top/RPMS" -name 'tach-[0-9]*.rpm' -print -quit)
+          [ -n "$rpm" ] || { echo "::error::no binary RPM under $top/RPMS"; exit 1; }
+          rpm -qlp "$rpm" > /tmp/rpm-files.txt
+          cat /tmp/rpm-files.txt
+          for f in \
+            /usr/bin/tach \
+            /usr/share/man/man1/tach.1.gz \
+            /usr/share/bash-completion/completions/tach \
+            /usr/share/zsh/site-functions/_tach \
+            /usr/share/fish/vendor_completions.d/tach.fish \
+            /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/licenses/tach/LICENSE \
+            /usr/share/doc/tach/README.md; do
+            grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::the RPM is missing $f"; exit 1; }
+          done
+          rpm -ivh --nodeps --nosignature "$rpm"
+          version=$(python3 scripts/render_packaging.py --print-version)
+          tach --version | tee /dev/stderr | grep -q "$version"
+          tach --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "hardware" in d and "snapshot" in d'
+
+  rpm:
+    name: Binary RPM (AlmaLinux 9)
+    runs-on: ubuntu-latest
+    container: almalinux:9
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    steps:
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          dnf -y install git make rpm-build python3 rust cargo gcc binutils
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build SRPM and distro-agnostic RPM
+        run: |
+          set -euo pipefail
+          make -f .copr/Makefile srpm outdir=/tmp/srpm
+          rpmbuild --rebuild --define 'dist %{nil}' /tmp/srpm/*.src.rpm
+
+      - name: Verify payload, install, and run
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          top=$(rpm --eval '%{_topdir}')
+          rpm=$(find "$top/RPMS" -name "tach-${ver}-1.x86_64.rpm" -print -quit)
+          [ -n "$rpm" ] || { echo "::error::no tach-${ver}-1.x86_64.rpm under $top/RPMS"; exit 1; }
+          rpm -qlp "$rpm" > /tmp/rpm-files.txt
+          cat /tmp/rpm-files.txt
+          for f in \
+            /usr/bin/tach \
+            /usr/share/man/man1/tach.1.gz \
+            /usr/share/bash-completion/completions/tach \
+            /usr/share/zsh/site-functions/_tach \
+            /usr/share/fish/vendor_completions.d/tach.fish \
+            /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/licenses/tach/LICENSE \
+            /usr/share/doc/tach/README.md; do
+            grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::RPM missing $f"; exit 1; }
+          done
+
+          dnf -y install "$rpm"
+          ver_out=$(tach --version)
+          echo "$ver_out"
+          case "$ver_out" in *"$ver"*) ;; *) echo "::error::tach --version missing $ver"; exit 1 ;; esac
+
+          readelf -lW /usr/bin/tach > /tmp/elf.txt
+          if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+            echo "::error::/usr/bin/tach has executable GNU_STACK"
+            exit 1
+          fi
+          mkdir -p /tmp/rpm-out
+          cp "$rpm" /tmp/rpm-out/
+
+      - name: Upload built RPM for Fedora/SELinux check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verify-rpm-x86_64
+          path: /tmp/rpm-out/*.rpm
+
+  rpm-fedora-selinux:
+    name: RPM Cross-Distro & SELinux (Fedora)
+    needs: rpm
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 15
+    steps:
+      - name: Download built RPM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verify-rpm-x86_64
+          path: /tmp/rpm-in
+
+      - name: Install SELinux tools, rpmlint, and RPM
+        run: |
+          set -euo pipefail
+          rpm=$(find /tmp/rpm-in -name 'tach-*-1.x86_64.rpm' -print -quit)
+          [ -n "$rpm" ] || { echo "::error::missing verify RPM"; exit 1; }
+          ver=$(rpm -qp --qf '%{VERSION}' "$rpm")
+          [ -n "$ver" ] || { echo "::error::could not query version from $rpm"; exit 1; }
+          dnf -y --setopt=install_weak_deps=False install policycoreutils selinux-policy-targeted rpmlint
+          printf 'Filters = ["spelling-error"]\n' > /tmp/rpmlint.toml
+          rpmlint -c /tmp/rpmlint.toml "$rpm"
+          dnf -y --setopt=tsflags= install "$rpm"
+          ver_out=$(tach --version)
+          echo "$ver_out"
+          case "$ver_out" in *"$ver"*) ;; *) echo "::error::tach --version missing $ver"; exit 1 ;; esac
+
+          ctx=$(matchpathcon -n /usr/bin/tach)
+          echo "/usr/bin/tach -> $ctx"
+          case "$ctx" in *:bin_t:*) ;; *) echo "::error::unexpected SELinux context for /usr/bin/tach: $ctx"; exit 1 ;; esac
+
+          test -f /usr/share/man/man1/tach.1.gz
+          ctx=$(matchpathcon -n /usr/share/man/man1/tach.1.gz)
+          echo "/usr/share/man/man1/tach.1.gz -> $ctx"
+          case "$ctx" in *:man_t:*) ;; *) echo "::error::unexpected SELinux context for man page: $ctx"; exit 1 ;; esac
+
+          for p in \
+            /usr/share/bash-completion/completions/tach \
+            /usr/share/zsh/site-functions/_tach \
+            /usr/share/fish/vendor_completions.d/tach.fish \
+            /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/licenses/tach/LICENSE \
+            /usr/share/doc/tach/README.md; do
+            test -f "$p"
+            ctx=$(matchpathcon -n "$p")
+            echo "$p -> $ctx"
+            case "$ctx" in *:usr_t:*) ;; *) echo "::error::unexpected SELinux context for $p: $ctx"; exit 1 ;; esac
+          done
+
+  deb:
+    name: DEB Package (Ubuntu 22.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    steps:
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential dpkg-dev python3 binutils lintian zsh
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trust checkout directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+          rm -f /tmp/rustup-init.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" --version
+          "$HOME/.cargo/bin/rustc" --version
+
+      - name: Build release binary and DEB
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          python3 scripts/build_deb.py --arch amd64 --out-dir /tmp/deb
+
+      - name: Lint, install, and verify DEB payload
+        run: |
+          set -euo pipefail
+          ver=$(python3 scripts/render_packaging.py --print-version)
+          deb="/tmp/deb/tach_${ver}-1_amd64.deb"
+          [ -f "$deb" ] || { echo "::error::missing $deb"; exit 1; }
+          lintian --fail-on error,warning --suppress-tags initial-upload-closes-no-bugs "$deb"
+
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            -o Dpkg::Options::="--path-include=/usr/share/man/*" \
+            -o Dpkg::Options::="--path-include=/usr/share/doc/*" \
+            "$deb"
+          ver_out=$(tach --version)
+          echo "$ver_out"
+          case "$ver_out" in *"$ver"*) ;; *) echo "::error::tach --version missing $ver"; exit 1 ;; esac
+
+          readelf -lW /usr/bin/tach > /tmp/elf.txt
+          if grep -E 'GNU_STACK.*RWE' /tmp/elf.txt; then
+            echo "::error::/usr/bin/tach has executable GNU_STACK"
+            exit 1
+          fi
+
+          gunzip -c /usr/share/man/man1/tach.1.gz > /tmp/tach.1
+          th=$(grep -m1 '^\.TH' /tmp/tach.1)
+          echo "tach.1 TH: $th"
+          case "$th" in
+            *'$'*) echo "::error::tach.1 .TH contains literal \$"; exit 1 ;;
+          esac
+
+          for f in \
+            /usr/share/bash-completion/completions/tach \
+            /usr/share/zsh/vendor-completions/_tach \
+            /usr/share/fish/vendor_completions.d/tach.fish \
+            /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/doc/tach/copyright \
+            /usr/share/doc/tach/README.md \
+            /usr/share/doc/tach/changelog.Debian.gz; do
+            test -s "$f" || { echo "::error::missing or empty installed file: $f"; exit 1; }
+          done
+
+          zsh -c 'print -l $fpath' > /tmp/zsh-fpath.txt
+          grep -qx '/usr/share/zsh/vendor-completions' /tmp/zsh-fpath.txt \
+            || { echo "::error::Ubuntu zsh fpath missing /usr/share/zsh/vendor-completions"; cat /tmp/zsh-fpath.txt; exit 1; }
+
+  aur:
+    name: AUR (Arch)
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm git python
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Render PKGBUILD and .SRCINFO
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/aur
+          sha=$(python3 -c 'print("0" * 64)')
+          python3 scripts/render_packaging.py --target aur-pkgbuild --version 0.0.1 --sha256 "$sha" --out /tmp/aur/PKGBUILD
+          python3 scripts/render_packaging.py --target aur-srcinfo  --version 0.0.1 --sha256 "$sha" --out /tmp/aur/SRCINFO.rendered
+
+      - name: .SRCINFO matches what makepkg generates
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          chown -R builder /tmp/aur
+          su builder -c 'cd /tmp/aur && makepkg --printsrcinfo > SRCINFO.generated'
+          diff -u /tmp/aur/SRCINFO.rendered /tmp/aur/SRCINFO.generated
+          echo ".SRCINFO matches"
+
+  homebrew:
+    name: Homebrew formula
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Homebrew/actions/setup-homebrew@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # main
+
+      - name: Render the formula into a local tap
+        run: |
+          set -euo pipefail
+          brew tap-new l1a/test --no-git
+          sha=$(python3 -c 'print("0" * 64)')
+          python3 scripts/render_packaging.py --target brew --version 0.0.1 --sha256 "$sha" \
+            --out "$(brew --repository l1a/test)/Formula/tach.rb"
+
+      - name: Trust the throwaway formula
+        run: brew trust --formula l1a/test/tach
+
+      - name: Audit
+        run: brew audit --strict --formula l1a/test/tach
+
+      - name: Point --HEAD at this checkout for the build test
+        run: |
+          set -euo pipefail
+          git checkout -B main HEAD
+          formula="$(brew --repository l1a/test)/Formula/tach.rb"
+          python3 -c '
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          ws = sys.argv[2]
+          t = p.read_text()
+          new = t.replace(
+              "head \"https://github.com/l1a/tach.git\", branch: \"main\"",
+              f"head \"file://{ws}\", using: :git, branch: \"main\"",
+          )
+          assert new != t, "head line not found in rendered formula"
+          p.write_text(new)
+          ' "$formula" "$GITHUB_WORKSPACE"
+
+      - name: Install from source
+        run: brew install --HEAD --verbose l1a/test/tach
+
+      - name: Test
+        run: brew test l1a/test/tach
+
+  scoop:
+    name: Scoop manifest (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scoop manifest template is valid (offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/scoop_check.py --self-test
+          python scripts/scoop_check.py
+          python scripts/render_packaging.py --self-test
+
+      - name: Render the Scoop manifest for the last released tag
+        id: render
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -z "$TAG" ]; then
+            echo "::notice::no tags exist yet; skipping live Scoop release archive download and install"
+            echo "has_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          VER="${TAG#v}"
+          BASE_URL="https://github.com/l1a/tach/releases/download/${TAG}"
+          echo "last released tag: $TAG"
+          WORK="$(mktemp -d)"
+          curl -sfL --retry 3 -o "$WORK/tach-${TAG}-windows-x86_64.zip" "$BASE_URL/tach-${TAG}-windows-x86_64.zip" \
+            || { echo "::error::cannot fetch $BASE_URL/tach-${TAG}-windows-x86_64.zip"; exit 1; }
+          curl -sfL --retry 3 -o "$WORK/tach-${TAG}-windows-aarch64.zip" "$BASE_URL/tach-${TAG}-windows-aarch64.zip" \
+            || { echo "::error::cannot fetch $BASE_URL/tach-${TAG}-windows-aarch64.zip"; exit 1; }
+          SHA_X64=$(python -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(),end='')" "$WORK/tach-${TAG}-windows-x86_64.zip")
+          SHA_ARM=$(python -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(),end='')" "$WORK/tach-${TAG}-windows-aarch64.zip")
+          echo "computed x86_64 sha256: $SHA_X64"
+          echo "computed arm64  sha256: $SHA_ARM"
+          python scripts/render_packaging.py --target scoop --version "$VER" \
+            --sha256-x86-64 "$SHA_X64" --sha256-arm64 "$SHA_ARM" \
+            --out "$RUNNER_TEMP/tach.json"
+          python - "$RUNNER_TEMP/tach.json" "$VER" "$SHA_X64" "$SHA_ARM" <<'PY'
+          import json, pathlib, sys
+          path, ver, sha_x64, sha_arm = sys.argv[1:]
+          data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+          assert data["version"] == ver, f"version {data['version']!r} != {ver!r}"
+          assert data["architecture"]["64bit"]["hash"] == sha_x64
+          assert data["architecture"]["arm64"]["hash"] == sha_arm
+          assert data["architecture"]["64bit"]["url"].endswith(f"/v{ver}/tach-v{ver}-windows-x86_64.zip")
+          assert data["architecture"]["arm64"]["url"].endswith(f"/v{ver}/tach-v{ver}-windows-aarch64.zip")
+          assert data["architecture"]["64bit"]["extract_dir"] == f"tach-v{ver}-windows-x86_64"
+          assert data["architecture"]["arm64"]["extract_dir"] == f"tach-v{ver}-windows-aarch64"
+          PY
+          echo "RENDERED_VER=$VER" >> "$GITHUB_ENV"
+          echo "has_tag=true" >> "$GITHUB_OUTPUT"
+          rm -rf "$WORK"
+          echo "render verified against the real $TAG Windows release archives"
+
+      - name: Install via Scoop from a staged local bucket and verify binary
+        if: steps.render.outputs.has_tag == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process -Force
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+            Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+            $env:PATH = "$HOME\scoop\shims;$env:PATH"
+          }
+          $bucketDir = Join-Path $HOME "scoop\buckets\local-test\bucket"
+          New-Item -ItemType Directory -Force -Path $bucketDir | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\tach.json" (Join-Path $bucketDir "tach.json")
+          scoop install local-test/tach
+          if ($LASTEXITCODE -ne 0) {
+            throw "scoop install local-test/tach failed with exit code $LASTEXITCODE"
+          }
+          $verOut = (& tach --version) -join " "
+          if ($LASTEXITCODE -ne 0) {
+            throw "tach --version failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "tach --version: $verOut"
+          if ($verOut -notmatch [regex]::Escape($env:RENDERED_VER)) {
+            throw "Expected tach --version to contain $($env:RENDERED_VER), got: $verOut"
+          }

@@ -12,6 +12,10 @@ use tach::config::resolve_config;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(shell) = cli.completions {
+        tach::cli::print_completions(shell, &mut std::io::stdout());
+        return Ok(());
+    }
     let cfg = resolve_config(&cli)?;
     if cli.json || cli.jsonl {
         run_headless(&cfg, cli.jsonl, cli.count)

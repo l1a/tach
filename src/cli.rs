@@ -3,11 +3,26 @@
 
 //! Command-line argument parsing for `tach`.
 
+use std::io::Write;
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum};
+use clap_complete::Shell;
+use clap_complete_nushell::Nushell;
 
 use crate::ui::theme::ThemeId;
+
+/// Supported shells for `--completions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Elvish,
+    Fish,
+    #[value(alias = "powershell")]
+    PowerShell,
+    Zsh,
+    Nushell,
+}
 
 /// Initial tab selection passed via `--tab`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -86,4 +101,58 @@ pub struct Cli {
     /// Path to an alternate TOML configuration file.
     #[arg(long)]
     pub config: Option<PathBuf>,
+
+    /// Generate shell completions for the specified shell and exit.
+    #[arg(long, value_enum, value_name = "SHELL")]
+    pub completions: Option<CompletionShell>,
+}
+
+/// Write shell completions for `shell` to `out`.
+pub fn print_completions(shell: CompletionShell, out: &mut impl Write) {
+    let mut cmd = Cli::command();
+    match shell {
+        CompletionShell::Bash => clap_complete::generate(Shell::Bash, &mut cmd, "tach", out),
+        CompletionShell::Elvish => clap_complete::generate(Shell::Elvish, &mut cmd, "tach", out),
+        CompletionShell::Fish => clap_complete::generate(Shell::Fish, &mut cmd, "tach", out),
+        CompletionShell::PowerShell => {
+            clap_complete::generate(Shell::PowerShell, &mut cmd, "tach", out)
+        }
+        CompletionShell::Zsh => clap_complete::generate(Shell::Zsh, &mut cmd, "tach", out),
+        CompletionShell::Nushell => clap_complete::generate(Nushell, &mut cmd, "tach", out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completions_parse_and_generate_for_all_shells() {
+        for shell in [
+            "bash",
+            "elvish",
+            "fish",
+            "power-shell",
+            "powershell",
+            "zsh",
+            "nushell",
+        ] {
+            let cli = Cli::try_parse_from(["tach", "--completions", shell])
+                .unwrap_or_else(|e| panic!("failed to parse --completions {shell}: {e}"));
+            let parsed = cli.completions.expect("completions option should be Some");
+            let mut buf = Vec::new();
+            print_completions(parsed, &mut buf);
+            let text = String::from_utf8(buf).expect("completions output should be valid UTF-8");
+            assert!(
+                text.contains("tach"),
+                "completions for {shell} did not reference `tach`: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn completions_flag_present_in_help() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("--completions"));
+    }
 }
