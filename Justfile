@@ -367,10 +367,12 @@ merge-pr:
         echo "Error: You are already on main."
         exit 1
     fi
-    [ "$(gh pr view --repo l1a/tach --json headRefOid --jq .headRefOid)" = "$(git rev-parse HEAD)" ] \
+    PR_NUM=$(gh pr view "$BRANCH" --repo l1a/tach --json number --jq .number) \
+        || { echo "Error: no pull request found for branch $BRANCH in l1a/tach."; exit 1; }
+    [ "$(gh pr view "$PR_NUM" --repo l1a/tach --json headRefOid --jq .headRefOid)" = "$(git rev-parse HEAD)" ] \
         || { echo "Error: the PR head is not your local HEAD. Push first, then wait for CI on that commit."; exit 1; }
     echo "Checking CI on this branch..."
-    STATES=$(gh pr view --repo l1a/tach --json statusCheckRollup --jq '[.statusCheckRollup[]? | select((.conclusion // .state // "") != "SKIPPED") | (.conclusion // .state // "")]' 2>/dev/null || echo '[]')
+    STATES=$(gh pr view "$PR_NUM" --repo l1a/tach --json statusCheckRollup --jq '[.statusCheckRollup[]? | select((.conclusion // .state // "") != "SKIPPED") | (.conclusion // .state // "")]' 2>/dev/null || echo '[]')
 
     if [ "$(printf '%s' "$STATES" | tr -d '[:space:]')" = "[]" ]; then
         echo "Error: no checks have reported for this commit at all."
@@ -385,20 +387,19 @@ merge-pr:
 
     if echo "$STATES" | grep -qE 'FAILURE|TIMED_OUT|CANCELLED|ACTION_REQUIRED'; then
         echo "Error: CI is not green on this branch:"
-        gh pr view --repo l1a/tach --json statusCheckRollup --jq '.statusCheckRollup[]? | select((.conclusion // .state // "") != "SKIPPED" and (.conclusion // .state // "") != "SUCCESS") | "  \(.conclusion // .state // "UNKNOWN")  \(.name)"'
+        gh pr view "$PR_NUM" --repo l1a/tach --json statusCheckRollup --jq '.statusCheckRollup[]? | select((.conclusion // .state // "") != "SKIPPED" and (.conclusion // .state // "") != "SUCCESS") | "  \(.conclusion // .state // "UNKNOWN")  \(.name)"'
         echo "Fix it, or merge deliberately with gh if you have a reason."
         exit 1
     fi
 
     if ! printf '%s' "$STATES" | tr -d '[:space:]' | grep -qE '^\["(SUCCESS|NEUTRAL)"(,"(SUCCESS|NEUTRAL)")*\]$'; then
         echo "Error: Not all checks concluded SUCCESS or NEUTRAL on this branch:"
-        gh pr view --repo l1a/tach --json statusCheckRollup --jq '.statusCheckRollup[]? | select((.conclusion // .state // "") != "SKIPPED" and (.conclusion // .state // "") != "SUCCESS" and (.conclusion // .state // "") != "NEUTRAL") | "  \(.conclusion // .state // "UNKNOWN")  \(.name)"'
+        gh pr view "$PR_NUM" --repo l1a/tach --json statusCheckRollup --jq '.statusCheckRollup[]? | select((.conclusion // .state // "") != "SKIPPED" and (.conclusion // .state // "") != "SUCCESS" and (.conclusion // .state // "") != "NEUTRAL") | "  \(.conclusion // .state // "UNKNOWN")  \(.name)"'
         echo "Fix it, or merge deliberately with gh if you have a reason."
         exit 1
     fi
     echo "CI is green."
 
-    PR_NUM=$(gh pr view --repo l1a/tach --json number --jq .number)
     if ! UNRESOLVED=$(gh api graphql -F owner='l1a' -F name='tach' -F pr="$PR_NUM" \
         -f query='query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } latestReviews(first: 100) { pageInfo { hasNextPage } nodes { state } } comments(first: 100) { pageInfo { hasNextPage } nodes { author { login } } } } } }' \
         --jq 'if .data.repository.pullRequest == null then error("missing pullRequest") else ([.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length) + ([.data.repository.pullRequest.latestReviews.nodes[] | select(.state == "CHANGES_REQUESTED")] | length) + ([.data.repository.pullRequest.comments.nodes[] | select((.author.login // "") | test("^(claude|cursor|github-advanced-security|codeql)"; "i"))] | length) + (if .data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage or .data.repository.pullRequest.latestReviews.pageInfo.hasNextPage or .data.repository.pullRequest.comments.pageInfo.hasNextPage then 1 else 0 end) end') \
@@ -415,8 +416,8 @@ merge-pr:
         exit 1
     fi
 
-    echo "Merging PR for branch $BRANCH..."
-    gh pr merge --repo l1a/tach --squash --delete-branch
+    echo "Merging PR #${PR_NUM} for branch $BRANCH..."
+    gh pr merge "$PR_NUM" --repo l1a/tach --squash --delete-branch
     echo "Switching to main and pulling..."
     git checkout main
     git pull
