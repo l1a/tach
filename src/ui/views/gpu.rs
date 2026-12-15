@@ -17,6 +17,7 @@ use crate::format::{
     format_bytes, format_bytes_compact, format_duration, format_freq_mhz, format_pct, format_temp,
     format_watts, graph_horizon_secs, truncate_ellipsis,
 };
+use crate::history::{effective_gpu_util_pct, gpu_series_key};
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
 use crate::ui::widgets::chrome::draw_section_header;
@@ -167,26 +168,20 @@ pub fn render(
             bat_color,
             theme,
         );
-        let pwr = bat
-            .power_watts
-            .map(|w| format_watts(f64::from(w)))
-            .unwrap_or_else(|| "--".to_string());
-        let eta = bat
-            .time_remaining_secs
-            .map(format_duration)
-            .unwrap_or_else(|| "--".to_string());
-        let cyc = bat
-            .cycle_count
-            .map(|c| format!("{c} cycles"))
-            .unwrap_or_else(|| "--".to_string());
-        let health = bat
-            .health_pct
-            .map(format_pct)
-            .unwrap_or_else(|| "--".to_string());
-        let line = format!(
-            "BAT: {:>5.1}% ({:?})  {}  ETA {}  health {}  {}",
-            bat.percentage, bat.state, pwr, eta, health, cyc
-        );
+        let mut bat_parts = vec![format!("BAT: {:>5.1}% ({:?})", bat.percentage, bat.state)];
+        if let Some(w) = bat.power_watts {
+            bat_parts.push(format_watts(f64::from(w)));
+        }
+        if let Some(secs) = bat.time_remaining_secs {
+            bat_parts.push(format!("ETA {}", format_duration(secs)));
+        }
+        if let Some(h) = bat.health_pct {
+            bat_parts.push(format!("health {}", format_pct(h)));
+        }
+        if let Some(c) = bat.cycle_count {
+            bat_parts.push(format!("{c} cycles"));
+        }
+        let line = bat_parts.join("  ");
         let style = if theme.no_color {
             Style::default()
         } else {
@@ -201,6 +196,42 @@ pub fn render(
     }
 }
 
+/// Merges previously observed engines with the latest snapshot so the engines section keeps a
+/// stable layout across runtime-suspend and `fdinfo` warm-up ticks.
+pub(crate) fn resolve_gpu_engines<'a>(
+    gpu: &'a retch_sysinfo::GpuLiveSnapshot,
+    known: &'a [(String, GpuEngineKind)],
+) -> Vec<EngineRow<'a>> {
+    let mut rows: Vec<EngineRow<'a>> = Vec::with_capacity(known.len().max(gpu.engines.len()));
+    for (name, kind) in known {
+        let util_pct = if gpu.suspended {
+            0.0
+        } else {
+            gpu.engines
+                .iter()
+                .find(|e| e.kind == *kind && e.name == *name)
+                .map(|e| e.util_pct)
+                .unwrap_or(0.0)
+        };
+        rows.push(EngineRow {
+            name: name.as_str(),
+            kind: *kind,
+            util_pct,
+        });
+    }
+    for e in &gpu.engines {
+        if !rows.iter().any(|r| r.kind == e.kind && r.name == e.name) {
+            rows.push(EngineRow {
+                name: e.name.as_str(),
+                kind: e.kind,
+                util_pct: if gpu.suspended { 0.0 } else { e.util_pct },
+            });
+        }
+    }
+    rows.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(b.name)));
+    rows
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_gpu_card(
     buf: &mut Buffer,
@@ -213,25 +244,20 @@ fn render_gpu_card(
     now: Instant,
     theme: &Theme,
 ) {
-    let badge = if gpu.suspended {
-        "[D3cold] ".to_string()
-    } else {
-        String::new()
-    };
-    let temp = gpu
-        .temp_c
-        .map(format_temp)
-        .unwrap_or_else(|| "--".to_string());
-    let pwr = gpu
-        .power_watts
-        .map(|w| format_watts(f64::from(w)))
-        .unwrap_or_else(|| "--".to_string());
-    let right = format!(
-        "{badge}{}  {}  {}",
-        gpu.vendor.as_deref().unwrap_or(""),
-        temp,
-        pwr
-    );
+    let mut right_parts = Vec::new();
+    if gpu.suspended {
+        right_parts.push("[D3cold]".to_string());
+    }
+    if let Some(vendor) = gpu.vendor.as_deref().filter(|v| !v.is_empty()) {
+        right_parts.push(vendor.to_string());
+    }
+    if let Some(t) = gpu.temp_c {
+        right_parts.push(format_temp(t));
+    }
+    if let Some(w) = gpu.power_watts {
+        right_parts.push(format_watts(f64::from(w)));
+    }
+    let right = right_parts.join("  ");
     draw_section_header(
         buf,
         Rect::new(area.x, area.y, area.width, 1),
@@ -255,15 +281,14 @@ fn render_gpu_card(
         return;
     }
 
-    let engine_rows: Vec<EngineRow<'_>> = gpu
-        .engines
-        .iter()
-        .map(|e| EngineRow {
-            name: e.name.as_str(),
-            kind: e.kind,
-            util_pct: e.util_pct,
-        })
-        .collect();
+    let key = gpu_series_key(idx, &gpu.name);
+    let known = state
+        .history
+        .gpu_known_engines
+        .get(&key)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let engine_rows = resolve_gpu_engines(gpu, known);
     let (engine_h, inline_engines) = if engine_rows.is_empty() {
         (0u16, false)
     } else {
@@ -291,7 +316,6 @@ fn render_gpu_card(
         body.height.saturating_sub(engine_h),
     );
 
-    let key = format!("{idx}:{}", gpu.name);
     let util_hist = state
         .history
         .gpu_util
@@ -305,14 +329,26 @@ fn render_gpu_card(
         .map(|s| s.to_vec())
         .unwrap_or_default();
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(38),
-            Constraint::Percentage(38),
-            Constraint::Percentage(24),
-        ])
-        .split(top_body);
+    let has_vram_pct = gpu.mem_util_pct.is_some()
+        || (gpu.vram_used_bytes.is_some() && gpu.vram_total_bytes.is_some())
+        || state.history.gpu_has_vram_pct.contains(&key);
+    let (util_area, vram_area, info) = if has_vram_pct {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(38),
+                Constraint::Percentage(38),
+                Constraint::Percentage(24),
+            ])
+            .split(top_body);
+        (cols[0], Some(cols[1]), cols[2])
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(76), Constraint::Percentage(24)])
+            .split(top_body);
+        (cols[0], None, cols[1])
+    };
     let horizon = (top_body.height >= 5)
         .then(|| graph_horizon_secs(state.history.capacity(), state.sample_interval));
 
@@ -331,28 +367,29 @@ fn render_gpu_card(
         axis_style: Style::default().fg(theme.fg_dim),
         no_color: theme.no_color,
     }
-    .render(cols[0], buf);
+    .render(util_area, buf);
 
-    BrailleWavePanel {
-        samples: &vram_hist,
-        window: state.history.capacity(),
-        max_val: 100.0,
-        scroll_frac,
-        ramp: theme.vram_ramp,
-        label_max: "100%".to_string(),
-        label_mid: "VRAM".to_string(),
-        label_mid_style: (!theme.no_color)
-            .then(|| Style::default().fg(theme.vram).add_modifier(Modifier::BOLD)),
-        label_min: "0%".to_string(),
-        horizon_secs: horizon,
-        axis_style: Style::default().fg(theme.fg_dim),
-        no_color: theme.no_color,
+    if let Some(va) = vram_area {
+        BrailleWavePanel {
+            samples: &vram_hist,
+            window: state.history.capacity(),
+            max_val: 100.0,
+            scroll_frac,
+            ramp: theme.vram_ramp,
+            label_max: "100%".to_string(),
+            label_mid: "VRAM".to_string(),
+            label_mid_style: (!theme.no_color)
+                .then(|| Style::default().fg(theme.vram).add_modifier(Modifier::BOLD)),
+            label_min: "0%".to_string(),
+            horizon_secs: horizon,
+            axis_style: Style::default().fg(theme.fg_dim),
+            no_color: theme.no_color,
+        }
+        .render(va, buf);
     }
-    .render(cols[1], buf);
 
-    let info = cols[2];
     let mut y = info.y;
-    let util_v = gpu.util_pct.map(|v| v as f32).unwrap_or(0.0);
+    let util_v = effective_gpu_util_pct(gpu).unwrap_or(0.0);
     let util_anim = anims.sample(&format!("gpu.{idx}.util"), util_v, now);
     put_bar_row(
         buf,
@@ -366,7 +403,7 @@ fn render_gpu_card(
     );
     y += 1;
 
-    if y < info.bottom() {
+    if has_vram_pct && y < info.bottom() {
         let vram_v = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
         let vram_anim = anims.sample(&format!("gpu.{idx}.vram"), vram_v, now);
         put_bar_row(
@@ -383,38 +420,50 @@ fn render_gpu_card(
     }
 
     if y < info.bottom() {
+        let is_integrated = state
+            .static_hw
+            .gpus
+            .iter()
+            .find(|s| s.name == gpu.name)
+            .and_then(|s| s.gpu_type.as_deref())
+            == Some("Integrated");
         let mem_line = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
-            (Some(u), Some(t)) => format!("{} / {}", format_bytes(u), format_bytes(t)),
-            (None, Some(t)) => format!("total {}", format_bytes(t)),
-            _ => "VRAM: --".to_string(),
+            (Some(u), Some(t)) => Some(format!("{} / {}", format_bytes(u), format_bytes(t))),
+            (Some(u), None) => Some(format!("VRAM {}", format_bytes(u))),
+            (None, Some(t)) => Some(format!("total {}", format_bytes(t))),
+            (None, None) if is_integrated => Some("shared memory".to_string()),
+            (None, None) => None,
         };
-        buf.set_string(
-            info.x + 1,
-            y,
-            truncate_ellipsis(&mem_line, info.width.saturating_sub(2) as usize),
-            Style::default().fg(theme.fg_muted),
-        );
-        y += 1;
+        if let Some(text) = mem_line {
+            buf.set_string(
+                info.x + 1,
+                y,
+                truncate_ellipsis(&text, info.width.saturating_sub(2) as usize),
+                Style::default().fg(theme.fg_muted),
+            );
+            y += 1;
+        }
     }
     if y < info.bottom() {
-        let core_clk = gpu
-            .clock_mhz
-            .map(|m| format_freq_mhz(u64::from(m)))
-            .unwrap_or_else(|| "--".to_string());
-        let mem_clk = gpu
-            .mem_clock_mhz
-            .map(|m| format_freq_mhz(u64::from(m)))
-            .unwrap_or_else(|| "--".to_string());
-        buf.set_string(
-            info.x + 1,
-            y,
-            truncate_ellipsis(
-                &format!("clk {core_clk} / {mem_clk}"),
-                info.width.saturating_sub(2) as usize,
-            ),
-            Style::default().fg(theme.fg_dim),
-        );
-        y += 1;
+        let clk_line = match (gpu.clock_mhz, gpu.mem_clock_mhz) {
+            (Some(c), Some(m)) => Some(format!(
+                "clk {} / {}",
+                format_freq_mhz(u64::from(c)),
+                format_freq_mhz(u64::from(m))
+            )),
+            (Some(c), None) => Some(format!("clk {}", format_freq_mhz(u64::from(c)))),
+            (None, Some(m)) => Some(format!("mem clk {}", format_freq_mhz(u64::from(m)))),
+            (None, None) => None,
+        };
+        if let Some(text) = clk_line {
+            buf.set_string(
+                info.x + 1,
+                y,
+                truncate_ellipsis(&text, info.width.saturating_sub(2) as usize),
+                Style::default().fg(theme.fg_dim),
+            );
+            y += 1;
+        }
     }
     if y < info.bottom() {
         let extra = match (gpu.mem_bus_util_pct, gpu.fan_rpm) {
@@ -430,25 +479,45 @@ fn render_gpu_card(
                 truncate_ellipsis(&text, info.width.saturating_sub(2) as usize),
                 Style::default().fg(theme.fg_dim),
             );
+            y += 1;
         }
+    }
+    if gpu.suspended && y < info.bottom() {
+        buf.set_string(
+            info.x + 1,
+            y,
+            truncate_ellipsis("runtime-suspended", info.width.saturating_sub(2) as usize),
+            Style::default().fg(theme.fg_dim),
+        );
     }
 
     if engine_h > 0 {
         let engine_area = Rect::new(body.x, top_body.bottom(), body.width, engine_h);
         if inline_engines {
-            render_gpu_engines_inline(buf, engine_area, &engine_rows, theme);
+            render_gpu_engines_inline(buf, engine_area, &engine_rows, gpu.suspended, theme);
         } else {
-            render_gpu_engines(buf, engine_area, idx, &engine_rows, anims, now, theme);
+            render_gpu_engines(
+                buf,
+                engine_area,
+                idx,
+                &engine_rows,
+                gpu.suspended,
+                anims,
+                now,
+                theme,
+            );
         }
     }
 }
 
 /// Renders the multi-column animated GPU engine grid with a subtle divider row.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_gpu_engines(
     buf: &mut Buffer,
     area: Rect,
     gpu_idx: usize,
     engines: &[EngineRow<'_>],
+    suspended: bool,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -489,9 +558,10 @@ pub(crate) fn render_gpu_engines(
             continue;
         }
         let ramp = engine_ramp(eng.kind, theme);
-        let anim_v = anims.sample(&format!("gpu.{gpu_idx}.eng.{e_idx}"), eng.util_pct, now);
+        let target = if suspended { 0.0 } else { eng.util_pct };
+        let anim_v = anims.sample(&format!("gpu.{gpu_idx}.eng.{e_idx}"), target, now);
         let short = truncate_ellipsis(eng.name, 7);
-        put_engine_bar_row(buf, x, y, w, &short, anim_v, ramp, theme);
+        put_engine_bar_row(buf, x, y, w, &short, anim_v, ramp, suspended, theme);
     }
 }
 
@@ -499,6 +569,7 @@ fn render_gpu_engines_inline(
     buf: &mut Buffer,
     area: Rect,
     engines: &[EngineRow<'_>],
+    suspended: bool,
     theme: &Theme,
 ) {
     if area.width < 12 || area.height == 0 || engines.is_empty() {
@@ -506,8 +577,9 @@ fn render_gpu_engines_inline(
     }
     let y = area.y;
     let mut x = area.x;
+    let dim = Style::default().fg(theme.fg_dim);
     let lead = " Engines  ";
-    buf.set_string(x, y, lead, Style::default().fg(theme.fg_dim));
+    buf.set_string(x, y, lead, dim);
     x = x.saturating_add(lead.chars().count() as u16);
 
     for (i, eng) in engines.iter().enumerate() {
@@ -515,14 +587,20 @@ fn render_gpu_engines_inline(
             break;
         }
         if i > 0 {
-            buf.set_string(x, y, "  ", Style::default().fg(theme.fg_dim));
+            buf.set_string(x, y, "  ", dim);
             x = x.saturating_add(2);
         }
         let ramp = engine_ramp(eng.kind, theme);
-        let text = format!("{} {:.0}%", truncate_ellipsis(eng.name, 7), eng.util_pct);
+        let text = format!(
+            "{} {:.0}%",
+            truncate_ellipsis(eng.name, 7),
+            if suspended { 0.0 } else { eng.util_pct }
+        );
         let avail = area.right().saturating_sub(x) as usize;
         let clipped = truncate_ellipsis(&text, avail);
-        let style = if theme.no_color {
+        let style = if suspended {
+            dim
+        } else if theme.no_color {
             Style::default()
         } else {
             Style::default().fg(ramp.at(0.0))
@@ -766,6 +844,7 @@ fn put_engine_bar_row(
     label: &str,
     pct: f32,
     ramp: GradientRamp,
+    suspended: bool,
     theme: &Theme,
 ) {
     if w < 10 {
@@ -775,12 +854,19 @@ fn put_engine_bar_row(
     let lbl = format!("{label:<7} ");
     let lbl_w = lbl.chars().count() as u16;
     let bar_w = w.saturating_sub(lbl_w + val.len() as u16);
-    let lbl_style = if theme.no_color {
+    let lbl_style = if suspended {
+        Style::default().fg(theme.fg_dim)
+    } else if theme.no_color {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
             .fg(ramp.at(0.0))
             .add_modifier(Modifier::BOLD)
+    };
+    let val_style = if suspended {
+        Style::default().fg(theme.fg_dim)
+    } else {
+        Style::default().fg(theme.fg)
     };
     buf.set_string(x, y, &lbl, lbl_style);
     if bar_w > 0 {
@@ -792,5 +878,5 @@ fn put_engine_bar_row(
         }
         .render(Rect::new(x + lbl_w, y, bar_w, 1), buf);
     }
-    buf.set_string(x + lbl_w + bar_w, y, &val, Style::default().fg(theme.fg));
+    buf.set_string(x + lbl_w + bar_w, y, &val, val_style);
 }

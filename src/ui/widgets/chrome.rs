@@ -242,11 +242,27 @@ pub fn render_status_bar(
         buf[(x, area.y)].set_char(' ').set_style(bg_style);
     }
 
+    let base_chars: usize = hints
+        .iter()
+        .map(|(key, label)| key.chars().count() + 2 + label.chars().count())
+        .sum();
+    let count = hints.len();
+    let gaps = count.saturating_sub(1);
+    let wide_w = 1 + base_chars + count + gaps * 2;
+    let med_w = 1 + base_chars + count + gaps;
+    let (item_sep, key_sep) = if wide_w <= area.width as usize {
+        ("  ", " ")
+    } else if med_w <= area.width as usize {
+        (" ", " ")
+    } else {
+        (" ", "")
+    };
+
     let mut spans: Vec<Span<'_>> = Vec::new();
     spans.push(Span::styled(" ", bg_style));
     for (i, (key, label)) in hints.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled("  ", bg_style));
+            spans.push(Span::styled(item_sep, bg_style));
         }
         let key_style = if theme.no_color {
             Style::default().add_modifier(Modifier::BOLD)
@@ -257,7 +273,7 @@ pub fn render_status_bar(
                 .add_modifier(Modifier::BOLD)
         };
         spans.push(Span::styled(format!("[{key}]"), key_style));
-        spans.push(Span::styled(format!(" {label}"), bg_style));
+        spans.push(Span::styled(format!("{key_sep}{label}"), bg_style));
     }
 
     let line = Line::from(spans);

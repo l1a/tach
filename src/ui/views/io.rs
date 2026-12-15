@@ -133,11 +133,10 @@ fn render_disk_side(
             let y = chunks[3].y + i as u16;
             let iops = match (d.read_iops, d.write_iops) {
                 (Some(r), Some(w)) => format!("{:>4.0}/{:<4.0} ", r, w),
-                _ => "  --/--   ".to_string(),
+                _ => "          ".to_string(),
             };
-            let busy = d.busy_pct.unwrap_or(0.0);
-            let busy_anim = anims.sample(&format!("disk.{}.busy", d.device), busy, now);
-            let avail = if chunks[3].width > 54 {
+            let has_busy = d.busy_pct.is_some();
+            let avail = if has_busy && chunks[3].width > 54 {
                 chunks[3].width.saturating_sub(14)
             } else {
                 chunks[3].width
@@ -159,7 +158,10 @@ fn render_disk_side(
                 Span::styled(format!(" {iops}"), Style::default().fg(theme.fg_muted)),
             ]);
             buf.set_line(chunks[3].x, y, &line, avail);
-            if chunks[3].width > 54 {
+            if let Some(busy) = d.busy_pct
+                && chunks[3].width > 54
+            {
+                let busy_anim = anims.sample(&format!("disk.{}.busy", d.device), busy, now);
                 let bx = chunks[3].right().saturating_sub(13);
                 GlowBar {
                     pct: busy_anim,
@@ -324,7 +326,7 @@ fn render_net_side(
             let speed = iface
                 .link_speed_mbps
                 .map(|m| format!("{m}M"))
-                .unwrap_or_else(|| "--".to_string());
+                .unwrap_or_default();
             buf.set_string(chunks[3].x + 1, y, badge, badge_style);
             let line = Line::from(vec![
                 Span::styled(
@@ -348,20 +350,19 @@ fn render_net_side(
             buf.set_line(chunks[3].x + 5, y, &line, chunks[3].width.saturating_sub(6));
             y += 1;
             if y < chunks[3].bottom() {
-                let pps = match (iface.rx_packets_per_sec, iface.tx_packets_per_sec) {
-                    (Some(r), Some(t)) => format!("pkt {r:.0}/{t:.0} pps"),
-                    _ => "pkt --".to_string(),
-                };
-                let errs = match (iface.rx_errors, iface.tx_errors) {
-                    (Some(r), Some(t)) => format!("err {r}/{t}"),
-                    _ => "err --".to_string(),
-                };
-                let tot = format!(
+                let mut sub_parts = Vec::new();
+                if let (Some(r), Some(t)) = (iface.rx_packets_per_sec, iface.tx_packets_per_sec) {
+                    sub_parts.push(format!("pkt {r:.0}/{t:.0} pps"));
+                }
+                if let (Some(r), Some(t)) = (iface.rx_errors, iface.tx_errors) {
+                    sub_parts.push(format!("err {r}/{t}"));
+                }
+                sub_parts.push(format!(
                     "tot ↓{} ↑{}",
                     format_bytes(iface.rx_total_bytes),
                     format_bytes(iface.tx_total_bytes)
-                );
-                let sub = format!("      {pps}  {errs}  {tot}");
+                ));
+                let sub = format!("      {}", sub_parts.join("  "));
                 buf.set_string(
                     chunks[3].x + 1,
                     y,
