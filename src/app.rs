@@ -251,6 +251,16 @@ fn sleep_or_pipe_closed(duration: Duration, check_pipe: bool) -> bool {
     }
 }
 
+/// Returns the pre-sample sleep duration for headless frame `emitted`, capping the initial
+/// baseline warmup at 350 ms (matching `--json`) while subsequent frames wait the full `interval`.
+fn headless_frame_delay(interval: Duration, emitted: u64) -> Duration {
+    if emitted == 0 {
+        interval.min(Duration::from_millis(350))
+    } else {
+        interval
+    }
+}
+
 /// Emits one warmed JSON snapshot or streams NDJSON lines without touching terminal raw mode.
 pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<()> {
     let hw = StaticHardware::detect();
@@ -265,8 +275,15 @@ pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<
     let mut out = stdout.lock();
     let mut line_buf = Vec::with_capacity(4096);
 
+    #[cfg(unix)]
+    let stdout_is_pipe = is_fifo_fd(libc::STDOUT_FILENO);
+    #[cfg(not(unix))]
+    let stdout_is_pipe = false;
+
     if !jsonl {
-        std::thread::sleep(interval.min(Duration::from_millis(350)));
+        if sleep_or_pipe_closed(headless_frame_delay(interval, 0), stdout_is_pipe) {
+            return Ok(());
+        }
         let snap = collector.sample_masked(LiveMask::ALL);
         serde_json::to_writer(
             &mut line_buf,
@@ -280,14 +297,9 @@ pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<
         return Ok(());
     }
 
-    #[cfg(unix)]
-    let stdout_is_pipe = is_fifo_fd(libc::STDOUT_FILENO);
-    #[cfg(not(unix))]
-    let stdout_is_pipe = false;
-
     let mut emitted = 0u64;
     loop {
-        if sleep_or_pipe_closed(interval, stdout_is_pipe) {
+        if sleep_or_pipe_closed(headless_frame_delay(interval, emitted), stdout_is_pipe) {
             break;
         }
         let snap = collector.sample_masked(LiveMask::ALL);
@@ -919,5 +931,21 @@ mod tests {
         assert!(is_pipe_write_end_closed(write_fd));
         // SAFETY: closing our own freshly opened pipe write end.
         unsafe { libc::close(write_fd) };
+    }
+
+    #[test]
+    fn headless_frame_delay_caps_initial_warmup_and_keeps_interval() {
+        assert_eq!(
+            headless_frame_delay(Duration::from_millis(5000), 0),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            headless_frame_delay(Duration::from_millis(200), 0),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            headless_frame_delay(Duration::from_millis(5000), 1),
+            Duration::from_millis(5000)
+        );
     }
 }
