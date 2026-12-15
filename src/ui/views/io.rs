@@ -18,6 +18,51 @@ use crate::ui::widgets::braille_wave::DualWavePanel;
 use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
+/// Filters redundant APFS `/System/Volumes/Data` duplicate mounts when `/` mirrors the same volume.
+pub(crate) fn visible_filesystems(
+    fses: &[retch_sysinfo::FilesystemSnapshot],
+) -> Vec<&retch_sysinfo::FilesystemSnapshot> {
+    let root = fses.iter().find(|fs| fs.mount_point == "/");
+    fses.iter()
+        .filter(|fs| {
+            if fs.mount_point != "/System/Volumes/Data" {
+                return true;
+            }
+            let Some(r) = root else {
+                return true;
+            };
+            let same_apfs = r.fs_type.eq_ignore_ascii_case("apfs")
+                && fs.fs_type.eq_ignore_ascii_case("apfs")
+                && r.total_bytes == fs.total_bytes;
+            let same_dev = r.device.is_empty() || fs.device.is_empty() || r.device == fs.device;
+            !(same_apfs && same_dev)
+        })
+        .collect()
+}
+
+/// Orders network interfaces so active and traffic-bearing links appear before idle virtual ones.
+pub(crate) fn ordered_net_interfaces(
+    nets: &[retch_sysinfo::NetIoSnapshot],
+) -> Vec<&retch_sysinfo::NetIoSnapshot> {
+    fn sort_key(iface: &retch_sysinfo::NetIoSnapshot) -> (bool, bool, bool, bool, bool, &str) {
+        let has_rx = iface.rx_total_bytes > 0 || iface.rx_bytes_per_sec > 0.0;
+        let has_tx = iface.tx_total_bytes > 0 || iface.tx_bytes_per_sec > 0.0;
+        let has_both = has_rx && has_tx;
+        let has_any = has_rx || has_tx;
+        (
+            !iface.is_active,
+            !(iface.is_up && has_any),
+            !has_both,
+            iface.link_speed_mbps.is_none(),
+            !iface.is_up,
+            iface.interface.as_str(),
+        )
+    }
+    let mut ordered: Vec<&retch_sysinfo::NetIoSnapshot> = nets.iter().collect();
+    ordered.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    ordered
+}
+
 /// Renders the `4 Disk/Net` deep-dive view.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -186,7 +231,11 @@ fn render_disk_side(
 
     draw_section_header(buf, chunks[4], "Filesystems", "", theme.accent, theme);
     if let Some(ref fses) = state.snapshot.filesystems {
-        for (i, fs) in fses.iter().take(chunks[5].height as usize).enumerate() {
+        for (i, fs) in visible_filesystems(fses)
+            .into_iter()
+            .take(chunks[5].height as usize)
+            .enumerate()
+        {
             let y = chunks[5].y + i as u16;
             let pct_anim = anims.sample(&format!("fs.{}", fs.mount_point), fs.usage_pct, now);
             let mp = truncate_ellipsis(&fs.mount_point, 14);
@@ -305,7 +354,7 @@ fn render_net_side(
 
     if let Some(ref nets) = state.snapshot.net_io {
         let mut y = chunks[3].y;
-        for iface in nets {
+        for iface in ordered_net_interfaces(nets) {
             if y >= chunks[3].bottom() {
                 break;
             }
@@ -372,5 +421,89 @@ fn render_net_side(
                 y += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_fs(
+        mount: &str,
+        device: &str,
+        fs_type: &str,
+        total: u64,
+    ) -> retch_sysinfo::FilesystemSnapshot {
+        let mut fs = retch_sysinfo::FilesystemSnapshot::default();
+        fs.mount_point = mount.to_string();
+        fs.device = device.to_string();
+        fs.fs_type = fs_type.to_string();
+        fs.total_bytes = total;
+        fs
+    }
+
+    fn mk_net(
+        name: &str,
+        is_up: bool,
+        is_active: bool,
+        speed: Option<u64>,
+        rx_tot: u64,
+        tx_tot: u64,
+    ) -> retch_sysinfo::NetIoSnapshot {
+        let mut n = retch_sysinfo::NetIoSnapshot::default();
+        n.interface = name.to_string();
+        n.is_up = is_up;
+        n.is_active = is_active;
+        n.link_speed_mbps = speed;
+        n.rx_total_bytes = rx_tot;
+        n.tx_total_bytes = tx_tot;
+        n
+    }
+
+    #[test]
+    fn visible_filesystems_deduplicates_matching_apfs_data_volume() {
+        let fses = vec![
+            mk_fs("/", "Macintosh HD", "apfs", 1_000_000),
+            mk_fs("/System/Volumes/Data", "Macintosh HD", "apfs", 1_000_000),
+            mk_fs("/Volumes/External", "External", "apfs", 2_000_000),
+        ];
+        let mounts: Vec<&str> = visible_filesystems(&fses)
+            .into_iter()
+            .map(|f| f.mount_point.as_str())
+            .collect();
+        assert_eq!(mounts, vec!["/", "/Volumes/External"]);
+
+        // Non-matching device or size keeps `/System/Volumes/Data`.
+        let distinct = vec![
+            mk_fs("/", "Root", "apfs", 1_000_000),
+            mk_fs("/System/Volumes/Data", "Data", "apfs", 1_000_000),
+        ];
+        assert_eq!(visible_filesystems(&distinct).len(), 2);
+
+        let diff_size = vec![
+            mk_fs("/", "Disk", "apfs", 1_000_000),
+            mk_fs("/System/Volumes/Data", "Disk", "apfs", 2_000_000),
+        ];
+        assert_eq!(visible_filesystems(&diff_size).len(), 2);
+    }
+
+    #[test]
+    fn ordered_net_interfaces_prioritizes_active_and_traffic_links() {
+        let nets = vec![
+            mk_net("gif0", false, false, None, 0, 0),
+            mk_net("anpi0", true, false, None, 0, 0),
+            mk_net("awdl0", true, false, None, 0, 1_024),
+            mk_net("utun100", true, false, None, 5_000, 10_000),
+            mk_net("en0", true, false, Some(240), 100_000, 50_000),
+            mk_net("en9", true, true, Some(1000), 400_000, 300_000),
+        ];
+        let names: Vec<&str> = ordered_net_interfaces(&nets)
+            .into_iter()
+            .map(|n| n.interface.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["en9", "en0", "utun100", "awdl0", "anpi0", "gif0"]
+        );
     }
 }

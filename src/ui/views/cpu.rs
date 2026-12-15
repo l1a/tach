@@ -48,18 +48,23 @@ pub fn render(
         return;
     };
 
-    let freq_str = cpu
-        .avg_freq_mhz
-        .map(format_freq_mhz)
-        .unwrap_or_else(|| "--".to_string());
-    let metric = format!(
-        "{}  {}  {}c/{}t  up {}",
-        format_pct(cpu.total.total_pct),
-        freq_str,
-        state.static_hw.cpu_topology.physical_cores.unwrap_or(0),
-        cpu.cores.len(),
-        format_duration(state.snapshot.uptime_secs)
-    );
+    let metric = match cpu.avg_freq_mhz {
+        Some(mhz) => format!(
+            "{}  {}  {}c/{}t  up {}",
+            format_pct(cpu.total.total_pct),
+            format_freq_mhz(mhz),
+            state.static_hw.cpu_topology.physical_cores.unwrap_or(0),
+            cpu.cores.len(),
+            format_duration(state.snapshot.uptime_secs)
+        ),
+        None => format!(
+            "{}  {}c/{}t  up {}",
+            format_pct(cpu.total.total_pct),
+            state.static_hw.cpu_topology.physical_cores.unwrap_or(0),
+            cpu.cores.len(),
+            format_duration(state.snapshot.uptime_secs)
+        ),
+    };
     draw_section_header(buf, chunks[0], "CPU", &metric, theme.cpu, theme);
 
     let cpu_samples = state.history.cpu_total.to_vec();

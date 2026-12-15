@@ -149,6 +149,17 @@ pub fn format_pct(pct: f32) -> String {
     format!("{pct:.1}%")
 }
 
+/// Formats a battery charging state into a clean human-readable label.
+pub fn format_battery_state(state: retch_sysinfo::BatteryState) -> &'static str {
+    match state {
+        retch_sysinfo::BatteryState::Charging => "Charging",
+        retch_sysinfo::BatteryState::Discharging => "Discharging",
+        retch_sysinfo::BatteryState::Full => "Full",
+        retch_sysinfo::BatteryState::NotCharging => "Not charging",
+        _ => "Unknown",
+    }
+}
+
 /// Truncates `text` to at most `max_chars` Unicode scalar values, appending `…` if cut.
 pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -195,5 +206,21 @@ mod tests {
         assert_eq!(format_horizon_label(90), "1.5 min");
         assert_eq!(format_horizon_label(240), "4 min");
         assert_eq!(format_horizon_label(3_600), "1h");
+    }
+
+    #[test]
+    fn format_battery_state_covers_all_variants() {
+        use retch_sysinfo::BatteryState;
+        assert_eq!(format_battery_state(BatteryState::Charging), "Charging");
+        assert_eq!(
+            format_battery_state(BatteryState::Discharging),
+            "Discharging"
+        );
+        assert_eq!(format_battery_state(BatteryState::Full), "Full");
+        assert_eq!(
+            format_battery_state(BatteryState::NotCharging),
+            "Not charging"
+        );
+        assert_eq!(format_battery_state(BatteryState::Unknown), "Unknown");
     }
 }
