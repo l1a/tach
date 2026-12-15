@@ -1299,4 +1299,355 @@ mod tests {
         assert!(!io_txt.contains("err --"));
         assert!(!io_txt.contains("wlan0     --"));
     }
+
+    #[test]
+    fn macos_and_battery_not_charging_render_cleanly() {
+        let mut state = sample_state();
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+
+        // BatteryState::NotCharging renders human-readable label on GPU/NPU and Sensors tabs.
+        let mut bat = retch_sysinfo::BatteryLiveSnapshot::default();
+        bat.percentage = 80.0;
+        bat.state = retch_sysinfo::BatteryState::NotCharging;
+        bat.health_pct = Some(98.6);
+        bat.power_watts = Some(0.0);
+        bat.voltage_v = Some(12.45);
+        bat.cycle_count = Some(56);
+        state.snapshot.battery = Some(bat);
+
+        // Unified-memory GPU + idle NPU with static specs fallback.
+        let mut gpu_info = retch_sysinfo::GpuInfo::default();
+        gpu_info.name = "Apple M3 Pro".to_string();
+        gpu_info.cores = Some(18);
+        gpu_info.clock_mhz = Some(1380);
+        gpu_info.gpu_type = Some("Integrated".to_string());
+        state.static_hw.gpus = vec![gpu_info];
+
+        let mut eng_ren = retch_sysinfo::GpuEngineSnapshot::default();
+        eng_ren.name = "Renderer".to_string();
+        eng_ren.kind = retch_sysinfo::GpuEngineKind::Graphics;
+        eng_ren.util_pct = 0.0;
+        let mut eng_til = retch_sysinfo::GpuEngineSnapshot::default();
+        eng_til.name = "Tiler".to_string();
+        eng_til.kind = retch_sysinfo::GpuEngineKind::Tiler;
+        eng_til.util_pct = 0.0;
+
+        let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu.name = "Apple M3 Pro".to_string();
+        gpu.vendor = Some("Apple".to_string());
+        gpu.util_pct = Some(0);
+        gpu.vram_used_bytes = Some(16 * 1024 * 1024);
+        gpu.engines = vec![eng_ren, eng_til];
+        state.snapshot.gpus = Some(vec![gpu]);
+
+        let mut npu = retch_sysinfo::NpuLiveSnapshot::default();
+        npu.name = "Apple Neural Engine".to_string();
+        npu.device_id = Some("ane0".to_string());
+        npu.util_pct = Some(0);
+        state.snapshot.npus = Some(vec![npu]);
+
+        state
+            .history
+            .push_gpus(state.snapshot.gpus.as_deref().unwrap());
+        state
+            .history
+            .push_npus(state.snapshot.npus.as_deref().unwrap());
+
+        // Omit optional CPU freq/load and Process Inspector metadata cleanly.
+        if let Some(ref mut cpu) = state.snapshot.cpu {
+            cpu.avg_freq_mhz = None;
+        }
+        state.snapshot.load_avg = None;
+
+        // Sensors: macOS duplicate chip==label with session peak + Linux real threshold.
+        let mut sensors = retch_sysinfo::SensorsSnapshot::default();
+        let mut mac_t = retch_sysinfo::TempReading::default();
+        mac_t.chip = "gas gauge battery".to_string();
+        mac_t.label = "gas gauge battery".to_string();
+        mac_t.category = SensorCategory::Battery;
+        mac_t.temp_c = 23.8;
+        mac_t.high_c = Some(23.8);
+        let mut linux_t = retch_sysinfo::TempReading::default();
+        linux_t.chip = "coretemp".to_string();
+        linux_t.label = "Core 0".to_string();
+        linux_t.category = SensorCategory::Cpu;
+        linux_t.temp_c = 82.0;
+        linux_t.high_c = Some(80.0);
+        linux_t.crit_c = Some(100.0);
+        sensors.temperatures = vec![linux_t, mac_t];
+        state.snapshot.sensors = Some(sensors);
+
+        // Disk/Net: duplicate APFS Data mount + noisy idle virtual interfaces.
+        let mut fs_root = retch_sysinfo::FilesystemSnapshot::default();
+        fs_root.mount_point = "/".to_string();
+        fs_root.device = "Macintosh HD".to_string();
+        fs_root.fs_type = "apfs".to_string();
+        fs_root.total_bytes = 1_000_000_000;
+        let mut fs_data = fs_root.clone();
+        fs_data.mount_point = "/System/Volumes/Data".to_string();
+        let mut fs_ext = retch_sysinfo::FilesystemSnapshot::default();
+        fs_ext.mount_point = "/Volumes/Ext".to_string();
+        fs_ext.device = "Ext".to_string();
+        fs_ext.fs_type = "apfs".to_string();
+        fs_ext.total_bytes = 2_000_000_000;
+        state.snapshot.filesystems = Some(vec![fs_root, fs_data, fs_ext]);
+
+        let mk_net = |name: &str, act: bool, up: bool, spd: Option<u64>, rx: u64, tx: u64| {
+            let mut n = retch_sysinfo::NetIoSnapshot::default();
+            n.interface = name.to_string();
+            n.is_active = act;
+            n.is_up = up;
+            n.link_speed_mbps = spd;
+            n.rx_total_bytes = rx;
+            n.tx_total_bytes = tx;
+            n
+        };
+        state.snapshot.net_io = Some(vec![
+            mk_net("anpi0", false, true, None, 0, 0),
+            mk_net("anpi1", false, true, None, 0, 0),
+            mk_net("anpi2", false, true, None, 0, 0),
+            mk_net("ap1", false, true, None, 0, 0),
+            mk_net("bridge0", false, true, None, 0, 0),
+            mk_net("gif0", false, false, None, 0, 0),
+            mk_net("utun100", false, true, None, 31_000_000, 147_000_000),
+            mk_net("en0", false, true, Some(240), 186_000_000, 18_000_000),
+            mk_net("en9", true, true, Some(1000), 421_000_000, 325_000_000),
+        ]);
+
+        // Process with missing uid, nice, and disk I/O.
+        let proc_fixture: retch_sysinfo::ProcessSnapshot =
+            serde_json::from_value(serde_json::json!({
+                "pid": 4242,
+                "ppid": 1,
+                "uid": null,
+                "user": "alice",
+                "name": "worker",
+                "cmdline": "/usr/bin/worker",
+                "state": "Running",
+                "cpu_pct": 12.5,
+                "mem_rss_bytes": 1048576,
+                "mem_virt_bytes": 2097152,
+                "mem_pct": 0.5,
+                "disk_read_bytes_per_sec": null,
+                "disk_write_bytes_per_sec": null,
+                "threads": 4,
+                "nice": null,
+                "uptime_secs": 90,
+                "start_id": 123456,
+            }))
+            .expect("process fixture");
+        state.snapshot.processes = Some(vec![proc_fixture]);
+
+        // GPU/NPU tab at both 80x24 and 120x40.
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ui = UiState {
+                active_tab: 2,
+                ..Default::default()
+            };
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains("Not charging") && !text.contains("NotCharging"),
+                "battery state formatting wrong at {w}x{h}: {text}"
+            );
+            for token in [
+                "└",
+                "─",
+                "max clk 1.38 GHz",
+                "18 cores",
+                "Renderer",
+                "Tiler",
+            ] {
+                assert!(
+                    text.contains(token),
+                    "missing {token:?} on GPU/NPU tab at {w}x{h}: {text}"
+                );
+            }
+        }
+
+        // Overview tab: compact Renderer name and omitted CPU freq/load.
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        {
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+            let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+            assert!(full.contains("Render 0%"), "missing compact Render 0%");
+            let cpu_hdr = (0..40)
+                .map(row_text)
+                .find(|r| r.contains("▎ CPU "))
+                .expect("CPU header missing");
+            assert!(
+                !cpu_hdr.contains("--") && !cpu_hdr.contains("load"),
+                "unexpected placeholder in Overview CPU header: {cpu_hdr:?}"
+            );
+        }
+
+        // CPU tab omits missing avg_freq_mhz placeholder.
+        ui.active_tab = 1;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        {
+            let buf = terminal.backend().buffer();
+            let cpu_hdr = (0..40)
+                .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .find(|r| r.contains("▎ CPU "))
+                .expect("CPU tab header missing");
+            assert!(
+                !cpu_hdr.contains("--"),
+                "unexpected placeholder in CPU tab header: {cpu_hdr:?}"
+            );
+        }
+
+        // Disk/Net tab deduplicates APFS Data volume and orders active interfaces first.
+        ui.active_tab = 3;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        {
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+            let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+            assert!(!full.contains("/System/Volumes/Data"));
+            assert!(full.contains("/Volumes/Ext"));
+            let find_row = |needle: &str| {
+                (0..40)
+                    .find(|&y| row_text(y).contains(needle))
+                    .unwrap_or_else(|| panic!("missing {needle:?} in Disk/Net view"))
+            };
+            let r_en9 = find_row(" en9 ");
+            let r_en0 = find_row(" en0 ");
+            let r_utun = find_row(" utun100 ");
+            let r_anpi = find_row(" anpi0 ");
+            assert!(
+                r_en9 < r_en0 && r_en0 < r_utun && r_utun < r_anpi,
+                "unexpected interface row order: en9={r_en9} en0={r_en0} utun100={r_utun} anpi0={r_anpi}"
+            );
+        }
+
+        // Processes Inspector omits optional uid, nice, and disk I/O placeholders.
+        ui.active_tab = 4;
+        ui.proc_ui.show_inspector = true;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        {
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+            let insp_y = (0..40)
+                .find(|&y| row_text(y).contains("Inspector"))
+                .expect("Inspector header missing");
+            let insp_block: String = (insp_y..39).map(row_text).collect();
+            for forbidden in ["--", "UID ", "Nice ", "Disk R"] {
+                assert!(
+                    !insp_block.contains(forbidden),
+                    "unexpected {forbidden:?} in Process Inspector: {insp_block:?}"
+                );
+            }
+        }
+
+        // Sensors tab deduplicates macOS labels, filters session peaks, and keeps Linux limits.
+        ui.active_tab = 5;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+        let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(full.contains("Not charging") && !full.contains("NotCharging"));
+        assert_eq!(full.matches("gas gauge battery").count(), 1);
+        assert!(!full.contains("24°C/-"));
+        assert!(full.contains("80°C/100°C"));
+
+        let mac_y = (0..40)
+            .find(|&y| row_text(y).contains("gas gauge battery"))
+            .expect("macOS battery sensor row missing");
+        let mac_row = row_text(mac_y);
+        let mac_col = mac_row[..mac_row.find("24°C").unwrap()].chars().count() as u16;
+        assert_eq!(buf[(mac_col, mac_y)].fg, theme.good);
+
+        let linux_y = (0..40)
+            .find(|&y| row_text(y).contains("Core 0"))
+            .expect("Linux CPU sensor row missing");
+        let linux_row = row_text(linux_y);
+        let linux_col = linux_row[..linux_row.find("82°C").unwrap()].chars().count() as u16;
+        assert_eq!(buf[(linux_col, linux_y)].fg, theme.warn);
+    }
 }

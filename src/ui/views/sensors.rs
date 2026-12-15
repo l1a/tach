@@ -11,12 +11,43 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
-use crate::format::{format_duration, format_pct, format_temp, format_watts, truncate_ellipsis};
+use crate::format::{
+    format_battery_state, format_duration, format_pct, format_temp, format_watts, truncate_ellipsis,
+};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::chrome::draw_section_header;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Formats a temperature row label, avoiding duplicate `chip label` output when both match.
+pub(crate) fn format_sensor_label(chip: &str, label: &str) -> String {
+    if chip.is_empty() || chip.eq_ignore_ascii_case(label) {
+        format!("  {:<29}", truncate_ellipsis(label, 29))
+    } else if label.is_empty() {
+        format!("  {:<29}", truncate_ellipsis(chip, 29))
+    } else {
+        format!(
+            "  {:<12} {:<16}",
+            truncate_ellipsis(chip, 12),
+            truncate_ellipsis(label, 16)
+        )
+    }
+}
+
+/// Returns a meaningful high-temperature threshold, filtering out non-Linux session peaks.
+pub(crate) fn effective_high_limit(t: &retch_sysinfo::TempReading) -> Option<f32> {
+    let h = t.high_c?;
+    if !h.is_finite() || h < 55.0 {
+        return None;
+    }
+    // Non-Linux `sysinfo::Components` populates `chip == label` and maps session peak to `high_c`
+    // without a critical threshold; reject it so normal readings never appear overheated.
+    if t.crit_c.is_none() && !t.chip.is_empty() && t.chip.eq_ignore_ascii_case(&t.label) {
+        return None;
+    }
+    Some(h)
+}
 
 /// Renders the `6 Sensors` deep-dive view.
 pub fn render(
@@ -104,18 +135,15 @@ pub fn render(
             continue;
         }
         let Some(t) = reading else { continue };
+        let high_lim = effective_high_limit(t);
         let temp_color = if t.crit_c.is_some_and(|c| t.temp_c >= c) || t.temp_c >= 90.0 {
             theme.crit
-        } else if t.high_c.is_some_and(|h| t.temp_c >= h) || t.temp_c >= 75.0 {
+        } else if high_lim.is_some_and(|h| t.temp_c >= h) || t.temp_c >= 75.0 {
             theme.warn
         } else {
             theme.good
         };
-        let label = format!(
-            "  {:<12} {:<16}",
-            truncate_ellipsis(&t.chip, 12),
-            truncate_ellipsis(&t.label, 16)
-        );
+        let label = format_sensor_label(&t.chip, &t.label);
         buf.set_string(temp_area.x, y, &label, Style::default().fg(theme.fg_muted));
         let temp_s = format!("{:>5}", format_temp(t.temp_c));
         let tx = temp_area.x + 31;
@@ -138,10 +166,10 @@ pub fn render(
                 .unwrap_or_default();
             buf.set_string(sp_x, y, &spark, Style::default().fg(temp_color));
         }
-        if temp_area.width >= 54 && (t.high_c.is_some() || t.crit_c.is_some()) {
+        if temp_area.width >= 54 && (high_lim.is_some() || t.crit_c.is_some()) {
             let lim = format!(
                 "{}/{}",
-                t.high_c.map(format_temp).unwrap_or_else(|| "-".to_string()),
+                high_lim.map(format_temp).unwrap_or_else(|| "-".to_string()),
                 t.crit_c.map(format_temp).unwrap_or_else(|| "-".to_string())
             );
             let lx = temp_area
@@ -277,7 +305,7 @@ pub fn render(
                 buf,
                 Rect::new(b_area.x, b_area.y, b_area.width, 1),
                 "Battery",
-                &format!("{:?}", bat.state),
+                format_battery_state(bat.state),
                 bat_accent,
                 theme,
             );
@@ -357,4 +385,63 @@ fn render_sparkline(samples: &[f64], min: f64, max: f64, width: usize) -> String
             SPARK_CHARS[idx.min(7)]
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_sensor_label_deduplicates_matching_chip_and_label() {
+        let linux = format_sensor_label("coretemp", "Core 0");
+        assert_eq!(linux.chars().count(), 31);
+        assert!(linux.contains("coretemp") && linux.contains("Core 0"));
+
+        let mac = format_sensor_label("gas gauge battery", "gas gauge battery");
+        assert_eq!(mac.chars().count(), 31);
+        assert_eq!(mac.matches("gas gauge battery").count(), 1);
+
+        let empty_chip = format_sensor_label("", "PMU tdie1");
+        assert_eq!(empty_chip.matches("PMU tdie1").count(), 1);
+
+        let empty_label = format_sensor_label("acpitz", "");
+        assert_eq!(empty_label.matches("acpitz").count(), 1);
+    }
+
+    #[test]
+    fn effective_high_limit_filters_session_peaks_and_keeps_thresholds() {
+        let mut mac_cool = retch_sysinfo::TempReading::default();
+        mac_cool.chip = "gas gauge battery".to_string();
+        mac_cool.label = "gas gauge battery".to_string();
+        mac_cool.temp_c = 23.8;
+        mac_cool.high_c = Some(23.8);
+        assert_eq!(effective_high_limit(&mac_cool), None);
+
+        let mut mac_hot_peak = retch_sysinfo::TempReading::default();
+        mac_hot_peak.chip = "PMU tdie1".to_string();
+        mac_hot_peak.label = "PMU tdie1".to_string();
+        mac_hot_peak.temp_c = 68.0;
+        mac_hot_peak.high_c = Some(72.0);
+        assert_eq!(effective_high_limit(&mac_hot_peak), None);
+
+        let mut linux_cpu = retch_sysinfo::TempReading::default();
+        linux_cpu.chip = "coretemp".to_string();
+        linux_cpu.label = "Core 0".to_string();
+        linux_cpu.temp_c = 82.0;
+        linux_cpu.high_c = Some(80.0);
+        linux_cpu.crit_c = Some(100.0);
+        assert_eq!(effective_high_limit(&linux_cpu), Some(80.0));
+
+        let mut linux_no_crit = retch_sysinfo::TempReading::default();
+        linux_no_crit.chip = "k10temp".to_string();
+        linux_no_crit.label = "Tctl".to_string();
+        linux_no_crit.high_c = Some(95.0);
+        assert_eq!(effective_high_limit(&linux_no_crit), Some(95.0));
+
+        let mut low_threshold = retch_sysinfo::TempReading::default();
+        low_threshold.chip = "nvme".to_string();
+        low_threshold.label = "Composite".to_string();
+        low_threshold.high_c = Some(50.0);
+        assert_eq!(effective_high_limit(&low_threshold), None);
+    }
 }

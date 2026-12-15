@@ -533,36 +533,42 @@ fn render_inspector(buf: &mut Buffer, area: Rect, p: &ProcessSnapshot, theme: &T
         theme.accent,
         theme,
     );
-    let r_bps = p
-        .disk_read_bytes_per_sec
-        .map(format_rate_compact)
-        .unwrap_or_else(|| "--".to_string());
-    let w_bps = p
-        .disk_write_bytes_per_sec
-        .map(format_rate_compact)
-        .unwrap_or_else(|| "--".to_string());
-    let lines = [
+    let mut line1_parts = vec![format!("PPID {}", p.ppid)];
+    if let Some(u) = p.uid {
+        line1_parts.push(format!("UID {u} ({})", p.user));
+    } else if !p.user.is_empty() {
+        line1_parts.push(format!("User {}", p.user));
+    }
+    line1_parts.push(format!("State {:?}", p.state));
+    line1_parts.push(format!("Threads {}", p.threads));
+    if let Some(n) = p.nice {
+        line1_parts.push(format!("Nice {n}"));
+    }
+
+    let mut line2_parts = vec![
+        format!("CPU {:>5.1}%", p.cpu_pct),
+        format!("RSS {}", format_bytes_compact(p.mem_rss_bytes)),
         format!(
-            " PPID {}  UID {} ({})  State {:?}  Threads {}  Nice {}",
-            p.ppid,
-            p.uid
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| "--".to_string()),
-            p.user,
-            p.state,
-            p.threads,
-            p.nice
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "--".to_string())
-        ),
-        format!(
-            " CPU {:>5.1}%  RSS {}  Virt {} ({:.1}%)  Disk R {r_bps} / W {w_bps}  Up {}",
-            p.cpu_pct,
-            format_bytes_compact(p.mem_rss_bytes),
+            "Virt {} ({:.1}%)",
             format_bytes_compact(p.mem_virt_bytes),
-            p.mem_pct,
-            format_duration(p.uptime_secs)
+            p.mem_pct
         ),
+    ];
+    match (p.disk_read_bytes_per_sec, p.disk_write_bytes_per_sec) {
+        (Some(r), Some(w)) => line2_parts.push(format!(
+            "Disk R {} / W {}",
+            format_rate_compact(r),
+            format_rate_compact(w)
+        )),
+        (Some(r), None) => line2_parts.push(format!("Disk R {} / W 0B/s", format_rate_compact(r))),
+        (None, Some(w)) => line2_parts.push(format!("Disk R 0B/s / W {}", format_rate_compact(w))),
+        (None, None) => {}
+    }
+    line2_parts.push(format!("Up {}", format_duration(p.uptime_secs)));
+
+    let lines = [
+        format!(" {}", line1_parts.join("  ")),
+        format!(" {}", line2_parts.join("  ")),
         format!(
             " Cmd: {}",
             if p.cmdline.is_empty() {

@@ -83,19 +83,22 @@ fn render_cpu_band(
         return;
     };
 
-    let freq = cpu
-        .avg_freq_mhz
-        .map(format_freq_mhz)
-        .unwrap_or_else(|| "--".to_string());
-    let load_str = match state.snapshot.load_avg {
-        Some([a, b, c]) => format!("{a:.2} {b:.2} {c:.2}"),
-        None => "--".to_string(),
+    let cpu_lead = match cpu.avg_freq_mhz {
+        Some(mhz) => format!(
+            "{}  {}  ",
+            format_pct(cpu.total.total_pct),
+            format_freq_mhz(mhz)
+        ),
+        None => format!("{}  ", format_pct(cpu.total.total_pct)),
     };
-    let cpu_lead = format!("{}  {}  ", format_pct(cpu.total.total_pct), freq);
     let cpu_usr = format!("usr {:.0}%", cpu.total.user_pct);
     let cpu_sys = format!("sys {:.0}%", cpu.total.system_pct);
     let cpu_io = format!("io {:.0}%", cpu.total.iowait_pct);
-    let cpu_load = format!("  load {load_str}");
+    let cpu_load = state
+        .snapshot
+        .load_avg
+        .map(|[a, b, c]| format!("  load {a:.2} {b:.2} {c:.2}"))
+        .unwrap_or_default();
     draw_section_header_spans(
         buf,
         header_area,
@@ -473,6 +476,7 @@ fn compact_engine_name(name: &str) -> String {
         "VideoDecode" | "Decoder" => "Dec".to_string(),
         "VideoEncode" | "Encoder" => "Enc".to_string(),
         "Render/3D" => "3D".to_string(),
+        "Renderer" => "Render".to_string(),
         "Blitter" => "Blit".to_string(),
         other => truncate_ellipsis(other, 6),
     }

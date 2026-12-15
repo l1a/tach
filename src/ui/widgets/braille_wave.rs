@@ -302,15 +302,37 @@ impl Widget for BrailleWavePanel<'_> {
             let secs = self.horizon_secs.unwrap_or(60);
             let left = format_horizon_label(secs);
             let mid = format_horizon_label(secs / 2);
-            let right = "now";
-            buf.set_string(wave_area.x, y, &left, self.axis_style);
-            if wave_area.width >= 20 {
-                let mid_x = wave_area.x + wave_area.width / 2 - (mid.len() as u16 / 2);
-                buf.set_string(mid_x, y, &mid, self.axis_style);
+            let right = " now";
+            if label_w > 0 && y < area.bottom() {
+                let axis_x = area.x + label_w - 1;
+                if axis_x < area.right() {
+                    buf[(axis_x, y)].set_char('└').set_style(self.axis_style);
+                }
             }
-            if wave_area.width >= left.len() as u16 + 4 {
-                let rx = wave_area.right().saturating_sub(right.len() as u16);
-                buf.set_string(rx, y, right, self.axis_style);
+            let pw = wave_area.width as usize;
+            let mut cells = vec!['─'; pw];
+            let stamp = |cells: &mut [char], offset: usize, text: &str| {
+                for (slot, ch) in cells.iter_mut().skip(offset).zip(text.chars()) {
+                    *slot = ch;
+                }
+            };
+            if pw >= left.chars().count() + 8 {
+                stamp(&mut cells, 1, &format!(" {left} "));
+                stamp(&mut cells, pw - right.chars().count(), right);
+                if pw >= left.chars().count() + mid.chars().count() + 14 {
+                    let mid_lbl = format!(" {mid} ");
+                    let offset = (pw - mid_lbl.chars().count()) / 2;
+                    stamp(&mut cells, offset, &mid_lbl);
+                }
+            } else if pw >= left.chars().count() + 4 {
+                stamp(&mut cells, 0, &left);
+                stamp(&mut cells, pw - 3, "now");
+            }
+            for (i, ch) in cells.into_iter().enumerate() {
+                let x = wave_area.x + i as u16;
+                if x < area.right() && y < area.bottom() {
+                    buf[(x, y)].set_char(ch).set_style(self.axis_style);
+                }
             }
         }
     }
@@ -970,5 +992,34 @@ mod tests {
         assert!(tx_text.ends_with("TX"), "got {tx_text:?}");
         assert_eq!(tx_cells[5].fg, lower_ramp.at(0.0));
         assert_eq!(tx_cells[6].fg, lower_ramp.at(0.0));
+    }
+
+    #[test]
+    fn idle_braille_wave_panel_renders_crisp_x_axis_baseline() {
+        let area = Rect::new(0, 0, 48, 5);
+        let mut buf = Buffer::empty(area);
+        BrailleWavePanel {
+            samples: &[0.0, 0.0, 0.0],
+            window: 60,
+            max_val: 100.0,
+            scroll_frac: 0.0,
+            ramp: test_ramp(),
+            label_max: "100%".to_string(),
+            label_mid: "Util".to_string(),
+            label_mid_style: None,
+            label_min: "0%".to_string(),
+            horizon_secs: Some(120),
+            axis_style: Style::default(),
+            no_color: false,
+        }
+        .render(area, &mut buf);
+
+        let x_axis: String = (0..area.width).map(|x| buf[(x, 4)].symbol()).collect();
+        for token in ["└", "─", "2 min", "1 min", "now"] {
+            assert!(
+                x_axis.contains(token),
+                "missing {token:?} in idle X-axis row: {x_axis:?}"
+            );
+        }
     }
 }

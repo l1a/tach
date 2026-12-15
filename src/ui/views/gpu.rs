@@ -14,8 +14,8 @@ use retch_sysinfo::{GpuEngineKind, NpuLiveSnapshot};
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_bytes, format_bytes_compact, format_duration, format_freq_mhz, format_pct, format_temp,
-    format_watts, graph_horizon_secs, truncate_ellipsis,
+    format_battery_state, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
+    format_pct, format_temp, format_watts, graph_horizon_secs, truncate_ellipsis,
 };
 use crate::history::{effective_gpu_util_pct, gpu_series_key};
 use crate::ui::theme::{GradientRamp, Theme};
@@ -168,7 +168,11 @@ pub fn render(
             bat_color,
             theme,
         );
-        let mut bat_parts = vec![format!("BAT: {:>5.1}% ({:?})", bat.percentage, bat.state)];
+        let mut bat_parts = vec![format!(
+            "BAT: {:>5.1}% ({})",
+            bat.percentage,
+            format_battery_state(bat.state)
+        )];
         if let Some(w) = bat.power_watts {
             bat_parts.push(format_watts(f64::from(w)));
         }
@@ -349,7 +353,7 @@ fn render_gpu_card(
             .split(top_body);
         (cols[0], None, cols[1])
     };
-    let horizon = (top_body.height >= 5)
+    let horizon = (top_body.height >= 4)
         .then(|| graph_horizon_secs(state.history.capacity(), state.sample_interval));
 
     BrailleWavePanel {
@@ -419,14 +423,9 @@ fn render_gpu_card(
         y += 1;
     }
 
+    let static_gpu = state.static_hw.gpus.iter().find(|s| s.name == gpu.name);
     if y < info.bottom() {
-        let is_integrated = state
-            .static_hw
-            .gpus
-            .iter()
-            .find(|s| s.name == gpu.name)
-            .and_then(|s| s.gpu_type.as_deref())
-            == Some("Integrated");
+        let is_integrated = static_gpu.and_then(|s| s.gpu_type.as_deref()) == Some("Integrated");
         let mem_line = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
             (Some(u), Some(t)) => Some(format!("{} / {}", format_bytes(u), format_bytes(t))),
             (Some(u), None) => Some(format!("VRAM {}", format_bytes(u))),
@@ -453,7 +452,9 @@ fn render_gpu_card(
             )),
             (Some(c), None) => Some(format!("clk {}", format_freq_mhz(u64::from(c)))),
             (None, Some(m)) => Some(format!("mem clk {}", format_freq_mhz(u64::from(m)))),
-            (None, None) => None,
+            (None, None) => static_gpu
+                .and_then(|s| s.clock_mhz)
+                .map(|c| format!("max clk {}", format_freq_mhz(u64::from(c)))),
         };
         if let Some(text) = clk_line {
             buf.set_string(
@@ -464,6 +465,20 @@ fn render_gpu_card(
             );
             y += 1;
         }
+    }
+    if y < info.bottom()
+        && let Some(cores) = static_gpu.and_then(|s| s.cores)
+    {
+        buf.set_string(
+            info.x + 1,
+            y,
+            truncate_ellipsis(
+                &format!("{cores} cores"),
+                info.width.saturating_sub(2) as usize,
+            ),
+            Style::default().fg(theme.fg_dim),
+        );
+        y += 1;
     }
     if y < info.bottom() {
         let extra = match (gpu.mem_bus_util_pct, gpu.fan_rpm) {
@@ -560,7 +575,7 @@ pub(crate) fn render_gpu_engines(
         let ramp = engine_ramp(eng.kind, theme);
         let target = if suspended { 0.0 } else { eng.util_pct };
         let anim_v = anims.sample(&format!("gpu.{gpu_idx}.eng.{e_idx}"), target, now);
-        let short = truncate_ellipsis(eng.name, 7);
+        let short = truncate_ellipsis(eng.name, 8);
         put_engine_bar_row(buf, x, y, w, &short, anim_v, ramp, suspended, theme);
     }
 }
@@ -593,7 +608,7 @@ fn render_gpu_engines_inline(
         let ramp = engine_ramp(eng.kind, theme);
         let text = format!(
             "{} {:.0}%",
-            truncate_ellipsis(eng.name, 7),
+            truncate_ellipsis(eng.name, 8),
             if suspended { 0.0 } else { eng.util_pct }
         );
         let avail = area.right().saturating_sub(x) as usize;
@@ -705,7 +720,7 @@ fn render_npu_card(
         .get(&key)
         .map(|s| s.to_vec())
         .unwrap_or_default();
-    let horizon = (cols[0].height >= 5)
+    let horizon = (cols[0].height >= 4)
         .then(|| graph_horizon_secs(state.history.capacity(), state.sample_interval));
 
     BrailleWavePanel {
@@ -851,7 +866,7 @@ fn put_engine_bar_row(
         return;
     }
     let val = format!(" {pct:>3.0}%");
-    let lbl = format!("{label:<7} ");
+    let lbl = format!("{label:<8} ");
     let lbl_w = lbl.chars().count() as u16;
     let bar_w = w.saturating_sub(lbl_w + val.len() as u16);
     let lbl_style = if suspended {
