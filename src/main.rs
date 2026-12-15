@@ -13,7 +13,10 @@ use tach::config::resolve_config;
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(shell) = cli.completions {
-        tach::cli::print_completions(shell, &mut std::io::stdout());
+        let mut buf = Vec::new();
+        tach::cli::print_completions(shell, &mut buf);
+        let mut out = std::io::stdout().lock();
+        let _ = tach::app::write_checked(&mut out, &buf)?;
         return Ok(());
     }
     let cfg = resolve_config(&cli)?;

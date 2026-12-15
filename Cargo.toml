@@ -1,6 +1,6 @@
 [package]
 name = "tach"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 authors = ["Ken Tobias"]
 description = "Pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars"
@@ -42,6 +42,9 @@ retch-sysinfo = { version = "0.3.3", default-features = false, features = ["live
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [package.metadata.binstall]
 pkg-fmt = "tgz"
