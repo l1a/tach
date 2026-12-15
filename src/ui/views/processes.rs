@@ -366,6 +366,10 @@ pub fn render(
     ui.header_row = chunks[2].y;
     let hdr_style = if theme.no_color {
         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else if theme.surface == ratatui::style::Color::Reset {
+        Style::default()
+            .fg(theme.fg_muted)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else {
         Style::default()
             .bg(theme.surface)
@@ -377,6 +381,10 @@ pub fn render(
     }
     let active_hdr_style = if theme.no_color {
         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED)
+    } else if theme.surface == ratatui::style::Color::Reset {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else {
         Style::default()
             .bg(theme.surface)
@@ -447,6 +455,10 @@ pub fn render(
         let row_style = if is_sel {
             if theme.no_color {
                 Style::default().add_modifier(Modifier::REVERSED)
+            } else if theme.selection_bg == ratatui::style::Color::Reset {
+                Style::default()
+                    .fg(theme.selection_fg)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
                 Style::default()
                     .bg(theme.selection_bg)
@@ -633,6 +645,10 @@ fn render_signal_modal(
         let style = if selected {
             if theme.no_color {
                 Style::default().add_modifier(Modifier::REVERSED)
+            } else if theme.selection_bg == ratatui::style::Color::Reset {
+                Style::default()
+                    .fg(theme.crit)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
                 Style::default()
                     .bg(theme.selection_bg)

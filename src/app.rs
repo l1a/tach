@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, ThemeId};
 use crate::ui::views::processes::{SIGNALS, build_display_rows, header_click_sort};
 use crate::ui::{UiState, render_frame};
 
@@ -191,6 +191,66 @@ struct HeadlessPayload<'a> {
     snapshot: &'a retch_sysinfo::LiveSnapshot,
 }
 
+/// Writes `bytes` to `writer` and flushes, returning `Ok(false)` on [`io::ErrorKind::BrokenPipe`]
+/// so piped callers exit cleanly while all other I/O errors propagate.
+pub fn write_checked(writer: &mut impl Write, bytes: &[u8]) -> io::Result<bool> {
+    match writer.write_all(bytes).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn is_fifo_fd(fd: libc::c_int) -> bool {
+    // SAFETY: `st` is zeroed before `fstat` writes into it for open descriptor `fd`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` points to valid writable `libc::stat` storage.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return false;
+    }
+    (st.st_mode & libc::S_IFMT) == libc::S_IFIFO
+}
+
+#[cfg(unix)]
+fn is_pipe_write_end_closed(fd: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element stack struct referencing open `fd`.
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    // Check only POLLHUP | POLLERR (never POLLNVAL, which macOS reports for `/dev/null`).
+    ready > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0
+}
+
+fn sleep_or_pipe_closed(duration: Duration, check_pipe: bool) -> bool {
+    if !check_pipe {
+        std::thread::sleep(duration);
+        return false;
+    }
+    let slice = Duration::from_millis(50);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        #[cfg(unix)]
+        if is_pipe_write_end_closed(libc::STDOUT_FILENO) {
+            return true;
+        }
+        let step = remaining.min(slice);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    #[cfg(unix)]
+    {
+        is_pipe_write_end_closed(libc::STDOUT_FILENO)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Emits one warmed JSON snapshot or streams NDJSON lines without touching terminal raw mode.
 pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<()> {
     let hw = StaticHardware::detect();
@@ -203,35 +263,46 @@ pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<
     let interval = Duration::from_millis(cfg.interval_ms);
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut line_buf = Vec::with_capacity(4096);
 
     if !jsonl {
         std::thread::sleep(interval.min(Duration::from_millis(350)));
         let snap = collector.sample_masked(LiveMask::ALL);
         serde_json::to_writer(
-            &mut out,
+            &mut line_buf,
             &HeadlessPayload {
                 hardware: &hw,
                 snapshot: &snap,
             },
         )?;
-        writeln!(out)?;
-        out.flush()?;
+        line_buf.push(b'\n');
+        let _ = write_checked(&mut out, &line_buf)?;
         return Ok(());
     }
 
+    #[cfg(unix)]
+    let stdout_is_pipe = is_fifo_fd(libc::STDOUT_FILENO);
+    #[cfg(not(unix))]
+    let stdout_is_pipe = false;
+
     let mut emitted = 0u64;
     loop {
-        std::thread::sleep(interval);
+        if sleep_or_pipe_closed(interval, stdout_is_pipe) {
+            break;
+        }
         let snap = collector.sample_masked(LiveMask::ALL);
+        line_buf.clear();
         serde_json::to_writer(
-            &mut out,
+            &mut line_buf,
             &HeadlessPayload {
                 hardware: &hw,
                 snapshot: &snap,
             },
         )?;
-        writeln!(out)?;
-        out.flush()?;
+        line_buf.push(b'\n');
+        if !write_checked(&mut out, &line_buf)? {
+            break;
+        }
         emitted = emitted.saturating_add(1);
         if count.is_some_and(|max| emitted >= max) {
             break;
@@ -268,7 +339,9 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
 
     let mut interval_ms = cfg.interval_ms;
     let mut paused = false;
-    let mut theme = Theme::from_id(cfg.theme, cfg.no_color);
+    let mut theme = cfg.resolved_theme;
+    let custom_theme = cfg.custom_theme;
+    let mut active_custom = custom_theme.is_some();
     let mut ui = UiState {
         active_tab: cfg.initial_tab.min(5),
         mirrored: cfg.mirrored,
@@ -359,6 +432,8 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                         key,
                         &mut ui,
                         &mut theme,
+                        custom_theme.as_ref(),
+                        &mut active_custom,
                         &mut interval_ms,
                         &mut paused,
                         &collector,
@@ -385,10 +460,13 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_key(
     key: KeyEvent,
     ui: &mut UiState,
     theme: &mut Theme,
+    custom_theme: Option<&Theme>,
+    active_custom: &mut bool,
     interval_ms: &mut u64,
     paused: &mut bool,
     collector: &CollectorHandle,
@@ -493,10 +571,9 @@ fn handle_key(
             ));
         }
         KeyCode::Char('T') => {
-            let next = theme.id.next();
-            *theme = Theme::from_id(next, theme.no_color);
+            cycle_theme(theme, custom_theme, active_custom);
             ui.toast = Some((
-                format!("Theme: {}", next.name()),
+                format!("Theme: {}", theme.display_name()),
                 Instant::now() + Duration::from_secs(2),
             ));
         }
@@ -661,6 +738,28 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
     }
 }
 
+fn cycle_theme(theme: &mut Theme, custom_theme: Option<&Theme>, active_custom: &mut bool) {
+    let no_color = theme.no_color;
+    if *active_custom {
+        *active_custom = false;
+        *theme = Theme::from_id(ThemeId::CatppuccinMocha, no_color);
+    } else {
+        let next = theme.id.next();
+        if next == ThemeId::CatppuccinMocha
+            && let Some(custom) = custom_theme
+        {
+            *active_custom = true;
+            *theme = if no_color {
+                custom.clone().into_monochrome()
+            } else {
+                custom.clone()
+            };
+        } else {
+            *theme = Theme::from_id(next, no_color);
+        }
+    }
+}
+
 fn switch_tab(ui: &mut UiState, collector: &CollectorHandle, idx: usize) {
     ui.active_tab = idx.min(5);
     collector.send(CollectorCommand::SetActiveTab(ui.active_tab));
@@ -720,5 +819,105 @@ mod tests {
         backend.hide_cursor().unwrap();
         backend.flush().unwrap();
         assert_eq!(backend.into_inner().len(), before_noop);
+    }
+
+    #[test]
+    fn cycle_theme_visits_builtins_and_custom_theme() {
+        let mut theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut active_custom = false;
+        let mut seen = vec![theme.display_name().to_string()];
+        for _ in 0..ThemeId::ALL.len() {
+            cycle_theme(&mut theme, None, &mut active_custom);
+            seen.push(theme.display_name().to_string());
+        }
+        assert_eq!(seen.len(), ThemeId::ALL.len() + 1);
+        assert!(seen.contains(&"none".to_string()));
+        assert_eq!(seen.last().map(String::as_str), Some("catppuccin-mocha"));
+
+        let custom = Theme::with_overrides(
+            Theme::from_id(ThemeId::Nord, false),
+            &crate::ui::theme::ColorOverrides {
+                name: Some("noctalia".to_string()),
+                accent: Some("#123456".to_string()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let mut cur = custom.clone();
+        let mut in_custom = true;
+        cycle_theme(&mut cur, Some(&custom), &mut in_custom);
+        assert!(!in_custom);
+        assert_eq!(cur.display_name(), "catppuccin-mocha");
+        for _ in 0..ThemeId::ALL.len() {
+            cycle_theme(&mut cur, Some(&custom), &mut in_custom);
+        }
+        assert!(in_custom);
+        assert_eq!(cur.display_name(), "noctalia");
+    }
+
+    #[test]
+    fn write_checked_ignores_broken_pipe_and_propagates_other_errors() {
+        struct FailWriter {
+            write_err: Option<io::ErrorKind>,
+            flush_err: Option<io::ErrorKind>,
+        }
+        impl Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(kind) = self.write_err {
+                    return Err(io::Error::from(kind));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if let Some(kind) = self.flush_err {
+                    return Err(io::Error::from(kind));
+                }
+                Ok(())
+            }
+        }
+
+        let mut ok = Vec::new();
+        assert!(write_checked(&mut ok, b"hi\n").unwrap());
+        assert_eq!(ok, b"hi\n");
+
+        let mut bp_write = FailWriter {
+            write_err: Some(io::ErrorKind::BrokenPipe),
+            flush_err: None,
+        };
+        assert!(!write_checked(&mut bp_write, b"hi\n").unwrap());
+
+        let mut bp_flush = FailWriter {
+            write_err: None,
+            flush_err: Some(io::ErrorKind::BrokenPipe),
+        };
+        assert!(!write_checked(&mut bp_flush, b"hi\n").unwrap());
+
+        let mut perm = FailWriter {
+            write_err: Some(io::ErrorKind::PermissionDenied),
+            flush_err: None,
+        };
+        assert_eq!(
+            write_checked(&mut perm, b"hi\n").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pipe_helpers_detect_fifo_and_closed_reader() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        assert!(is_fifo_fd(write_fd));
+        assert!(!is_pipe_write_end_closed(write_fd));
+        // SAFETY: closing our own freshly opened pipe read end.
+        unsafe { libc::close(read_fd) };
+        assert!(is_pipe_write_end_closed(write_fd));
+        // SAFETY: closing our own freshly opened pipe write end.
+        unsafe { libc::close(write_fd) };
     }
 }

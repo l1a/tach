@@ -187,7 +187,7 @@ fn build_right_pill(state: &TelemetryState, theme: &Theme, width: u16) -> String
         parts.push(format!("{ms}ms"));
     }
     if width >= 112 {
-        parts.push(theme.id.name().to_string());
+        parts.push(theme.display_name().to_string());
     }
     parts.join(" · ")
 }
@@ -1649,5 +1649,124 @@ mod tests {
         let linux_row = row_text(linux_y);
         let linux_col = linux_row[..linux_row.find("82°C").unwrap()].chars().count() as u16;
         assert_eq!(buf[(linux_col, linux_y)].fg, theme.warn);
+    }
+
+    #[test]
+    fn none_theme_renders_all_tabs_and_process_styles_with_reset_surfaces() {
+        let state = sample_state();
+        let theme = Theme::from_id(ThemeId::None, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let mut ui = UiState {
+            mirrored: true,
+            ..Default::default()
+        };
+        for tab in 0..6 {
+            ui.active_tab = tab;
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+        }
+        // Overview pill includes `none` at width >= 112 and preserves Color::Reset surface.
+        ui.active_tab = 0;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let ov_buf = terminal.backend().buffer();
+        let top_row: String = (0..120).map(|x| ov_buf[(x, 0)].symbol()).collect();
+        assert!(
+            top_row.contains("none"),
+            "expected theme pill 'none': {top_row}"
+        );
+        assert_eq!(ov_buf[(0, 0)].bg, ratatui::style::Color::Reset);
+
+        // Processes tab uses UNDERLINED header and REVERSED selection when surface/selection_bg are Reset.
+        ui.active_tab = 4;
+        ui.proc_ui.selected = 0;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let proc_buf = terminal.backend().buffer();
+        let hdr_y = ui.proc_ui.header_row;
+        assert!(
+            proc_buf[(1, hdr_y)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED)
+        );
+        assert_eq!(proc_buf[(1, hdr_y)].bg, ratatui::style::Color::Reset);
+        if state
+            .snapshot
+            .processes
+            .as_ref()
+            .is_some_and(|p| !p.is_empty())
+        {
+            let sel_y = ui.proc_ui.table_area.y;
+            assert!(
+                proc_buf[(1, sel_y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+            );
+            assert_eq!(proc_buf[(1, sel_y)].bg, ratatui::style::Color::Reset);
+        }
+
+        // Help and signal modals also render cleanly under `none`.
+        ui.show_help = true;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        ui.show_help = false;
+        ui.proc_ui.signal_modal = Some((1234, 5678, "testproc".to_string(), 0));
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
     }
 }

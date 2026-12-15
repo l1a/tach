@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "tach"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1657,6 +1657,7 @@ dependencies = [
  "clap_complete_nushell",
  "crossterm",
  "dirs",
+ "libc",
  "ratatui",
  "retch-sysinfo",
  "serde",

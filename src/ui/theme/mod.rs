@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Ken Tobias
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Truecolor HSL glow-ramp theme system with 7 built-in palettes and `NO_COLOR` mode.
+//! Truecolor HSL glow-ramp theme system with 8 built-in presets, overrides, and `NO_COLOR` mode.
 
-use clap::ValueEnum;
+use anyhow::{Result, bail};
 use ratatui::style::Color;
+use serde::Deserialize;
 
 /// Built-in color theme identifiers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeId {
     #[default]
     CatppuccinMocha,
@@ -17,11 +18,12 @@ pub enum ThemeId {
     RosePine,
     Everforest,
     Ansi,
+    None,
 }
 
 impl ThemeId {
     /// Ordered list used for live cycling with `T`.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::CatppuccinMocha,
         Self::TokyoNight,
         Self::Nord,
@@ -29,6 +31,7 @@ impl ThemeId {
         Self::RosePine,
         Self::Everforest,
         Self::Ansi,
+        Self::None,
     ];
 
     /// Short display name for status bars and config files.
@@ -41,6 +44,7 @@ impl ThemeId {
             Self::RosePine => "rose-pine",
             Self::Everforest => "everforest",
             Self::Ansi => "ansi",
+            Self::None => "none",
         }
     }
 
@@ -54,6 +58,7 @@ impl ThemeId {
             "rose-pine" | "rosepine" | "rose" => Some(Self::RosePine),
             "everforest" => Some(Self::Everforest),
             "ansi" | "16" | "muted" => Some(Self::Ansi),
+            "none" | "terminal" | "default" => Some(Self::None),
             _ => None,
         }
     }
@@ -67,7 +72,8 @@ impl ThemeId {
             Self::Gruvbox => Self::RosePine,
             Self::RosePine => Self::Everforest,
             Self::Everforest => Self::Ansi,
-            Self::Ansi => Self::CatppuccinMocha,
+            Self::Ansi => Self::None,
+            Self::None => Self::CatppuccinMocha,
         }
     }
 }
@@ -102,10 +108,118 @@ impl GradientRamp {
     }
 }
 
+/// Optional semantic color overrides loaded from `[colors]` / `[custom_theme]` or external TOML theme files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ColorOverrides {
+    pub name: Option<String>,
+    pub base: Option<String>,
+    pub bg: Option<String>,
+    pub surface: Option<String>,
+    pub fg: Option<String>,
+    pub fg_muted: Option<String>,
+    pub fg_dim: Option<String>,
+    pub rule: Option<String>,
+    pub accent: Option<String>,
+    pub cpu: Option<String>,
+    pub cpu_sys: Option<String>,
+    pub cpu_iowait: Option<String>,
+    pub mem_active: Option<String>,
+    pub mem_cached: Option<String>,
+    pub mem_buffers: Option<String>,
+    pub mem_slab: Option<String>,
+    pub mem_zram: Option<String>,
+    pub gpu: Option<String>,
+    pub vram: Option<String>,
+    pub net_rx: Option<String>,
+    pub net_tx: Option<String>,
+    pub disk_r: Option<String>,
+    pub disk_w: Option<String>,
+    pub good: Option<String>,
+    pub warn: Option<String>,
+    pub crit: Option<String>,
+    pub selection_bg: Option<String>,
+    pub selection_fg: Option<String>,
+}
+
+impl ColorOverrides {
+    /// Returns `true` when at least one semantic color slot is specified.
+    pub fn has_color_overrides(&self) -> bool {
+        self.bg.is_some()
+            || self.surface.is_some()
+            || self.fg.is_some()
+            || self.fg_muted.is_some()
+            || self.fg_dim.is_some()
+            || self.rule.is_some()
+            || self.accent.is_some()
+            || self.cpu.is_some()
+            || self.cpu_sys.is_some()
+            || self.cpu_iowait.is_some()
+            || self.mem_active.is_some()
+            || self.mem_cached.is_some()
+            || self.mem_buffers.is_some()
+            || self.mem_slab.is_some()
+            || self.mem_zram.is_some()
+            || self.gpu.is_some()
+            || self.vram.is_some()
+            || self.net_rx.is_some()
+            || self.net_tx.is_some()
+            || self.disk_r.is_some()
+            || self.disk_w.is_some()
+            || self.good.is_some()
+            || self.warn.is_some()
+            || self.crit.is_some()
+            || self.selection_bg.is_some()
+            || self.selection_fg.is_some()
+    }
+
+    /// Overlays every `Some` field from `other` onto `self`.
+    pub fn overlay_with(&mut self, other: &Self) {
+        macro_rules! overlay {
+            ($($field:ident),+ $(,)?) => {
+                $(if other.$field.is_some() {
+                    self.$field.clone_from(&other.$field);
+                })+
+            };
+        }
+        overlay!(
+            name,
+            base,
+            bg,
+            surface,
+            fg,
+            fg_muted,
+            fg_dim,
+            rule,
+            accent,
+            cpu,
+            cpu_sys,
+            cpu_iowait,
+            mem_active,
+            mem_cached,
+            mem_buffers,
+            mem_slab,
+            mem_zram,
+            gpu,
+            vram,
+            net_rx,
+            net_tx,
+            disk_r,
+            disk_w,
+            good,
+            warn,
+            crit,
+            selection_bg,
+            selection_fg,
+        );
+    }
+}
+
 /// Semantic color roles and pre-derived glow ramps consumed by widgets and views.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Theme {
     pub id: ThemeId,
+    pub label: String,
     pub no_color: bool,
     pub bg: Color,
     pub surface: Color,
@@ -152,6 +266,108 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Returns the display name shown in the tab pill and theme-cycle toast.
+    pub fn display_name(&self) -> &str {
+        &self.label
+    }
+
+    /// Converts this theme to monochrome `NO_COLOR` mode while preserving `id` and `label`.
+    pub fn into_monochrome(self) -> Self {
+        let mut mono = Self::monochrome(self.id);
+        mono.label = self.label;
+        mono
+    }
+
+    /// Applies `overrides` strictly on top of `base` and recomputes all derived ramps.
+    pub fn with_overrides(
+        mut base: Self,
+        overrides: &ColorOverrides,
+        fallback_label: Option<&str>,
+        no_color: bool,
+    ) -> Result<Self> {
+        macro_rules! apply_color {
+            ($field:ident) => {
+                if let Some(raw) = overrides.$field.as_deref() {
+                    let Some(color) = parse_color(raw) else {
+                        bail!("invalid color for '{}': {raw:?}", stringify!($field));
+                    };
+                    base.$field = color;
+                }
+            };
+        }
+        apply_color!(bg);
+        apply_color!(surface);
+        apply_color!(fg);
+        apply_color!(fg_muted);
+        apply_color!(fg_dim);
+        apply_color!(rule);
+        apply_color!(accent);
+        apply_color!(cpu);
+        apply_color!(cpu_sys);
+        apply_color!(cpu_iowait);
+        apply_color!(mem_active);
+        apply_color!(mem_cached);
+        apply_color!(mem_buffers);
+        apply_color!(mem_slab);
+        apply_color!(mem_zram);
+        apply_color!(gpu);
+        apply_color!(vram);
+        apply_color!(net_rx);
+        apply_color!(net_tx);
+        apply_color!(disk_r);
+        apply_color!(disk_w);
+        apply_color!(good);
+        apply_color!(warn);
+        apply_color!(crit);
+        apply_color!(selection_bg);
+        apply_color!(selection_fg);
+
+        if overrides.accent.is_some() && overrides.vram.is_none() {
+            base.vram = base.accent;
+        }
+        base.recompute_ramps();
+
+        let explicit_name = overrides
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fallback = fallback_label.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = explicit_name {
+            base.label = name.to_string();
+        } else if let Some(name) = fallback {
+            base.label = name.to_string();
+        } else if overrides.has_color_overrides() {
+            base.label = "custom".to_string();
+        }
+
+        if no_color {
+            Ok(base.into_monochrome())
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn recompute_ramps(&mut self) {
+        self.accent_ramp = derive_glow_ramp(self.accent, self.bg);
+        self.cpu_ramp = derive_glow_ramp(self.cpu, self.bg);
+        self.cpu_sys_ramp = derive_glow_ramp(self.cpu_sys, self.bg);
+        self.cpu_iowait_ramp = derive_glow_ramp(self.cpu_iowait, self.bg);
+        self.mem_zram_ramp = derive_glow_ramp(self.mem_zram, self.bg);
+        self.gpu_ramp = derive_glow_ramp(self.gpu, self.bg);
+        self.vram_ramp = derive_glow_ramp(self.vram, self.bg);
+        self.net_rx_ramp = derive_glow_ramp(self.net_rx, self.bg);
+        self.net_tx_ramp = derive_glow_ramp(self.net_tx, self.bg);
+        self.disk_r_ramp = derive_glow_ramp(self.disk_r, self.bg);
+        self.disk_w_ramp = derive_glow_ramp(self.disk_w, self.bg);
+        self.mem_ramp = derive_glow_ramp(self.mem_active, self.bg);
+        self.good_ramp = derive_glow_ramp(self.good, self.bg);
+        self.warn_ramp = derive_glow_ramp(self.warn, self.bg);
+        self.crit_ramp = derive_glow_ramp(self.crit, self.bg);
+        self.temp_ramp =
+            GradientRamp([self.good, self.good, self.warn, self.cpu_iowait, self.crit]);
+    }
+
     /// Builds a [`Theme`] from a preset identifier, honoring `no_color`.
     pub fn from_id(id: ThemeId, no_color: bool) -> Self {
         if no_color {
@@ -327,6 +543,7 @@ impl Theme {
                 rgb(0xd3c6aa),
             ),
             ThemeId::Ansi => Self::ansi(),
+            ThemeId::None => Self::none(),
         }
     }
 
@@ -361,6 +578,7 @@ impl Theme {
     ) -> Self {
         Self {
             id,
+            label: id.name().to_string(),
             no_color: false,
             bg,
             surface,
@@ -411,6 +629,7 @@ impl Theme {
         let ramp = |c: Color| GradientRamp([c, c, c, c, Color::White]);
         Self {
             id: ThemeId::Ansi,
+            label: ThemeId::Ansi.name().to_string(),
             no_color: false,
             bg: Color::Reset,
             surface: Color::Black,
@@ -463,11 +682,68 @@ impl Theme {
         }
     }
 
+    fn none() -> Self {
+        Self {
+            id: ThemeId::None,
+            label: ThemeId::None.name().to_string(),
+            no_color: false,
+            bg: Color::Reset,
+            surface: Color::Reset,
+            fg: Color::Reset,
+            fg_muted: Color::DarkGray,
+            fg_dim: Color::DarkGray,
+            rule: Color::DarkGray,
+            accent: Color::Cyan,
+            cpu: Color::Blue,
+            cpu_sys: Color::Red,
+            cpu_iowait: Color::Yellow,
+            mem_active: Color::Green,
+            mem_cached: Color::Yellow,
+            mem_buffers: Color::Cyan,
+            mem_slab: Color::Magenta,
+            mem_zram: Color::Cyan,
+            gpu: Color::Magenta,
+            vram: Color::Cyan,
+            net_rx: Color::Cyan,
+            net_tx: Color::Yellow,
+            disk_r: Color::Blue,
+            disk_w: Color::Magenta,
+            good: Color::Green,
+            warn: Color::Yellow,
+            crit: Color::Red,
+            selection_bg: Color::Reset,
+            selection_fg: Color::Reset,
+            accent_ramp: ansi_glow_ramp(Color::Cyan),
+            cpu_ramp: ansi_glow_ramp(Color::Blue),
+            cpu_sys_ramp: ansi_glow_ramp(Color::Red),
+            cpu_iowait_ramp: ansi_glow_ramp(Color::Yellow),
+            mem_zram_ramp: ansi_glow_ramp(Color::Cyan),
+            gpu_ramp: ansi_glow_ramp(Color::Magenta),
+            vram_ramp: ansi_glow_ramp(Color::Cyan),
+            net_rx_ramp: ansi_glow_ramp(Color::Cyan),
+            net_tx_ramp: ansi_glow_ramp(Color::Yellow),
+            disk_r_ramp: ansi_glow_ramp(Color::Blue),
+            disk_w_ramp: ansi_glow_ramp(Color::Magenta),
+            mem_ramp: ansi_glow_ramp(Color::Green),
+            good_ramp: ansi_glow_ramp(Color::Green),
+            warn_ramp: ansi_glow_ramp(Color::Yellow),
+            crit_ramp: ansi_glow_ramp(Color::Red),
+            temp_ramp: GradientRamp([
+                Color::Green,
+                Color::Green,
+                Color::Yellow,
+                Color::LightYellow,
+                Color::Red,
+            ]),
+        }
+    }
+
     fn monochrome(id: ThemeId) -> Self {
         let r = Color::Reset;
         let ramp = GradientRamp([r, r, r, r, r]);
         Self {
             id,
+            label: id.name().to_string(),
             no_color: true,
             bg: r,
             surface: r,
@@ -529,20 +805,139 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Derives a 5-stop vertical glow ramp starting at the exact `accent` seed and walking up
-/// in HSL lightness to a white-hot crest.
-pub fn derive_glow_ramp(accent: Color, _bg: Color) -> GradientRamp {
-    let Color::Rgb(ar, ag, ab) = accent else {
-        return GradientRamp([accent, accent, accent, accent, accent]);
-    };
-    let (ah, asat, al) = rgb_to_hsl(ar, ag, ab);
-    let cap = (al + 0.24).min(0.85).max(al);
-    let s0 = accent;
-    let s1 = hsl_to_rgb(ah, asat, al + (cap - al) / 3.0);
-    let s2 = hsl_to_rgb(ah, asat, al + (cap - al) * (2.0 / 3.0));
-    let s3 = hsl_to_rgb(ah, asat, cap);
-    let s4 = Color::Rgb(0xFF, 0xFF, 0xFF);
-    GradientRamp([s0, s1, s2, s3, s4])
+/// Parses a hex string (`#rrggbb`, `rrggbb`, `#rgb`), named ANSI color, `reset`/`none`/`default`,
+/// or 256-color index (`ansi(N)`, `indexed(N)`, `colorN`) into a [`Color`].
+pub fn parse_color(input: &str) -> Option<Color> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(Color::Rgb(r, g, b));
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some(Color::Rgb(r, g, b));
+        }
+        return None;
+    }
+    if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        return Some(Color::Rgb(r, g, b));
+    }
+
+    let lower = s.to_ascii_lowercase();
+    if matches!(lower.as_str(), "reset" | "none" | "default" | "transparent") {
+        return Some(Color::Reset);
+    }
+    for (prefix, suffix) in [("ansi(", ")"), ("indexed(", ")")] {
+        if let Some(inner) = lower
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            && let Ok(idx) = inner.trim().parse::<u8>()
+        {
+            return Some(Color::Indexed(idx));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("color")
+        && let Ok(idx) = rest.parse::<u8>()
+    {
+        return Some(Color::Indexed(idx));
+    }
+
+    let norm = lower.replace('_', "-");
+    match norm.as_str() {
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" | "purple" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "gray" | "grey" => Some(Color::Gray),
+        "bright-black" | "dark-gray" | "darkgray" | "dark-grey" | "darkgrey" => {
+            Some(Color::DarkGray)
+        }
+        "bright-red" | "light-red" | "lightred" => Some(Color::LightRed),
+        "bright-green" | "light-green" | "lightgreen" => Some(Color::LightGreen),
+        "bright-yellow" | "light-yellow" | "lightyellow" => Some(Color::LightYellow),
+        "bright-blue" | "light-blue" | "lightblue" => Some(Color::LightBlue),
+        "bright-magenta" | "bright-purple" | "light-magenta" | "lightmagenta" => {
+            Some(Color::LightMagenta)
+        }
+        "bright-cyan" | "light-cyan" | "lightcyan" => Some(Color::LightCyan),
+        "white" | "bright-white" | "brightwhite" => Some(Color::White),
+        _ => None,
+    }
+}
+
+fn ansi_bright(c: Color) -> Color {
+    match c {
+        Color::Red => Color::LightRed,
+        Color::Green => Color::LightGreen,
+        Color::Yellow => Color::LightYellow,
+        Color::Blue => Color::LightBlue,
+        Color::Magenta => Color::LightMagenta,
+        Color::Cyan => Color::LightCyan,
+        Color::Gray => Color::White,
+        Color::DarkGray => Color::Gray,
+        other => other,
+    }
+}
+
+fn ansi_glow_ramp(c: Color) -> GradientRamp {
+    let bright = ansi_bright(c);
+    GradientRamp([c, c, c, bright, bright])
+}
+
+/// Derives a 5-stop vertical glow ramp starting at the exact `accent` seed, lightening toward
+/// white on dark/reset backgrounds and deepening on light RGB backgrounds.
+pub fn derive_glow_ramp(accent: Color, bg: Color) -> GradientRamp {
+    if let Color::Rgb(ar, ag, ab) = accent {
+        let (ah, asat, al) = rgb_to_hsl(ar, ag, ab);
+        let is_light_bg =
+            matches!(bg, Color::Rgb(br, bg_g, bb) if rgb_to_hsl(br, bg_g, bb).2 > 0.5);
+        if is_light_bg {
+            let floor = (al - 0.24).max(0.16).min(al);
+            let s0 = accent;
+            let s1 = hsl_to_rgb(ah, asat, al + (floor - al) / 3.0);
+            let s2 = hsl_to_rgb(ah, asat, al + (floor - al) * (2.0 / 3.0));
+            let s3 = hsl_to_rgb(ah, asat, floor);
+            let s4 = hsl_to_rgb(ah, (asat * 1.1).min(1.0), (floor - 0.08).max(0.08));
+            return GradientRamp([s0, s1, s2, s3, s4]);
+        }
+        let cap = (al + 0.24).min(0.85).max(al);
+        let s0 = accent;
+        let s1 = hsl_to_rgb(ah, asat, al + (cap - al) / 3.0);
+        let s2 = hsl_to_rgb(ah, asat, al + (cap - al) * (2.0 / 3.0));
+        let s3 = hsl_to_rgb(ah, asat, cap);
+        let s4 = Color::Rgb(0xFF, 0xFF, 0xFF);
+        return GradientRamp([s0, s1, s2, s3, s4]);
+    }
+    if matches!(
+        accent,
+        Color::Red
+            | Color::Green
+            | Color::Yellow
+            | Color::Blue
+            | Color::Magenta
+            | Color::Cyan
+            | Color::Gray
+            | Color::DarkGray
+    ) {
+        ansi_glow_ramp(accent)
+    } else {
+        GradientRamp([accent, accent, accent, accent, accent])
+    }
 }
 
 /// Converts 8-bit RGB to HSL `(hue ∈ [0, 360), sat ∈ [0, 1], lum ∈ [0, 1])`.
@@ -666,5 +1061,100 @@ mod tests {
             assert_eq!(t.warn_ramp.at(0.0), t.warn, "{id:?} warn");
             assert_eq!(t.crit_ramp.at(0.0), t.crit, "{id:?} crit");
         }
+    }
+
+    #[test]
+    fn none_theme_uses_reset_surfaces_and_ansi_accents() {
+        let t = Theme::from_id(ThemeId::None, false);
+        assert_eq!(t.id, ThemeId::None);
+        assert_eq!(t.display_name(), "none");
+        assert!(!t.no_color);
+        assert_eq!(t.bg, Color::Reset);
+        assert_eq!(t.surface, Color::Reset);
+        assert_eq!(t.fg, Color::Reset);
+        assert_eq!(t.selection_bg, Color::Reset);
+        assert_eq!(t.selection_fg, Color::Reset);
+        assert_eq!(t.accent, Color::Cyan);
+        assert_eq!(t.accent_ramp.at(0.0), Color::Cyan);
+        assert_eq!(t.accent_ramp.at(1.0), Color::LightCyan);
+        assert_eq!(ThemeId::parse_name("terminal"), Some(ThemeId::None));
+        assert_eq!(ThemeId::parse_name("default"), Some(ThemeId::None));
+        assert_eq!(ThemeId::parse_name("NONE"), Some(ThemeId::None));
+    }
+
+    #[test]
+    fn parse_color_supports_hex_names_reset_and_indexed() {
+        assert_eq!(parse_color("#1e1e2e"), Some(Color::Rgb(0x1e, 0x1e, 0x2e)));
+        assert_eq!(parse_color("89B4FA"), Some(Color::Rgb(0x89, 0xb4, 0xfa)));
+        assert_eq!(parse_color("#f0a"), Some(Color::Rgb(0xff, 0x00, 0xaa)));
+        assert_eq!(parse_color("reset"), Some(Color::Reset));
+        assert_eq!(parse_color("none"), Some(Color::Reset));
+        assert_eq!(parse_color("default"), Some(Color::Reset));
+        assert_eq!(parse_color("transparent"), Some(Color::Reset));
+        assert_eq!(parse_color("bright_cyan"), Some(Color::LightCyan));
+        assert_eq!(parse_color("bright-black"), Some(Color::DarkGray));
+        assert_eq!(parse_color("purple"), Some(Color::Magenta));
+        assert_eq!(parse_color("ansi(42)"), Some(Color::Indexed(42)));
+        assert_eq!(parse_color("indexed( 208 )"), Some(Color::Indexed(208)));
+        assert_eq!(parse_color("color196"), Some(Color::Indexed(196)));
+        assert_eq!(parse_color("#+12345"), None);
+        assert_eq!(parse_color("not-a-color"), None);
+        assert_eq!(parse_color("ansi(256)"), None);
+        assert_eq!(parse_color(""), None);
+    }
+
+    #[test]
+    fn derive_glow_ramp_lightens_on_dark_bg_and_deepens_on_light_bg() {
+        let dark_ramp = derive_glow_ramp(rgb(0x89b4fa), rgb(0x1e1e2e));
+        let Color::Rgb(dr0, dg0, db0) = dark_ramp.0[0] else {
+            panic!("expected rgb");
+        };
+        let Color::Rgb(dr4, dg4, db4) = dark_ramp.0[4] else {
+            panic!("expected rgb");
+        };
+        assert!(rgb_to_hsl(dr4, dg4, db4).2 > rgb_to_hsl(dr0, dg0, db0).2);
+
+        let light_ramp = derive_glow_ramp(rgb(0x1e66f5), rgb(0xeff1f5));
+        let Color::Rgb(lr0, lg0, lb0) = light_ramp.0[0] else {
+            panic!("expected rgb");
+        };
+        let Color::Rgb(lr4, lg4, lb4) = light_ramp.0[4] else {
+            panic!("expected rgb");
+        };
+        assert!(rgb_to_hsl(lr4, lg4, lb4).2 < rgb_to_hsl(lr0, lg0, lb0).2);
+
+        let ansi_ramp = derive_glow_ramp(Color::Cyan, Color::Reset);
+        assert_eq!(ansi_ramp.0[0], Color::Cyan);
+        assert_eq!(ansi_ramp.0[4], Color::LightCyan);
+    }
+
+    #[test]
+    fn with_overrides_applies_partial_colors_accent_vram_and_validates() {
+        let base = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let overrides = ColorOverrides {
+            accent: Some("#ff5500".to_string()),
+            bg: Some("reset".to_string()),
+            ..Default::default()
+        };
+        let custom = Theme::with_overrides(base.clone(), &overrides, Some("noctalia"), false)
+            .expect("valid overrides");
+        assert_eq!(custom.display_name(), "noctalia");
+        assert_eq!(custom.accent, Color::Rgb(0xff, 0x55, 0x00));
+        assert_eq!(custom.vram, Color::Rgb(0xff, 0x55, 0x00));
+        assert_eq!(custom.bg, Color::Reset);
+        assert_eq!(custom.cpu, base.cpu);
+        assert_eq!(custom.accent_ramp.at(0.0), custom.accent);
+
+        let mono = Theme::with_overrides(base.clone(), &overrides, Some("noctalia"), true).unwrap();
+        assert!(mono.no_color);
+        assert_eq!(mono.display_name(), "noctalia");
+        assert_eq!(mono.accent, Color::Reset);
+
+        let bad = ColorOverrides {
+            cpu: Some("sparkle".to_string()),
+            ..Default::default()
+        };
+        let err = Theme::with_overrides(base, &bad, None, false).unwrap_err();
+        assert!(err.to_string().contains("invalid color for 'cpu'"));
     }
 }

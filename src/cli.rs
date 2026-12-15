@@ -10,8 +10,6 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use clap_complete::Shell;
 use clap_complete_nushell::Nushell;
 
-use crate::ui::theme::ThemeId;
-
 /// Supported shells for `--completions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CompletionShell {
@@ -55,9 +53,9 @@ impl TabArg {
 #[derive(Debug, Clone, Parser)]
 #[command(name = "tach", version, about, long_about = None)]
 pub struct Cli {
-    /// Color theme preset (`catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`).
-    #[arg(long, value_enum)]
-    pub theme: Option<ThemeId>,
+    /// Color theme preset (`catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, `none`), external theme name, or path to a `.toml` theme file.
+    #[arg(long, value_name = "THEME")]
+    pub theme: Option<String>,
 
     /// Sampling interval in milliseconds (clamped to 200..=10000).
     #[arg(short = 'i', long)]
