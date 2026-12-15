@@ -91,8 +91,8 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 ## Processes Tab (5)
 
-`j` / `Down`, `k` / `Up`
-: Move row selection down or up (mouse click and scroll wheel are also supported).
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home`
+: Move row selection down, up, by page, or to top (mouse click and scroll wheel are also supported).
 
 `/`
 : Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits).
@@ -104,9 +104,9 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Cycle sort column.
 
 `c`, `M`, `p`, `n`, `d`
-: Sort directly by CPU, Memory, PID, Name, or Disk I/O.
+: Sort directly by CPU, Memory, PID, Name, or Disk I/O (repeat the active key to reverse sort order).
 
-`r`
+`r`, `R`
 : Reverse sort direction.
 
 `i`, `Enter`
@@ -117,8 +117,8 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 ## Sensors Tab (6)
 
-`j` / `Down`, `k` / `Up`
-: Scroll sensor groups (mouse scroll wheel is also supported).
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home`
+: Scroll sensor groups down, up, by page, or back to top (mouse scroll wheel is also supported).
 
 # CONFIGURATION
 

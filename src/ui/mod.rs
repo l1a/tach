@@ -101,7 +101,7 @@ pub fn render_frame(
             buf,
             content,
             state,
-            ui.sensors_scroll,
+            &mut ui.sensors_scroll,
             &mut ui.bar_anims,
             now,
             theme,
@@ -113,19 +113,28 @@ pub fn render_frame(
         views::help::render_help_modal(buf, area, theme);
     }
 
-    let hints: &[(&str, &str)] = if ui.active_tab == 4 {
-        &[
+    let hints: &[(&str, &str)] = match ui.active_tab {
+        4 => &[
             ("1-6", "Tabs"),
             ("/", "Filter"),
             ("t", "Tree"),
             ("s", "Sort"),
+            ("r", "Order"),
             ("i", "Info"),
             ("K", "Signal"),
             ("?", "Help"),
             ("q", "Quit"),
-        ]
-    } else {
-        &[
+        ],
+        5 => &[
+            ("1-6", "Tabs"),
+            ("↑/↓ j/k", "Scroll"),
+            ("Space", "Pause"),
+            ("+/-", "Rate"),
+            ("T", "Theme"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
+        _ => &[
             ("1-6", "Tabs"),
             ("Space", "Pause"),
             ("+/-", "Rate"),
@@ -133,7 +142,7 @@ pub fn render_frame(
             ("m", "Mirror"),
             ("?", "Help"),
             ("q", "Quit"),
-        ]
+        ],
     };
     let active_toast = ui.toast.as_ref().and_then(|(msg, until)| {
         if now < *until {
@@ -144,7 +153,7 @@ pub fn render_frame(
     });
     let chips = [
         ("PAUSED", state.paused),
-        ("STACKED", !ui.mirrored),
+        ("STACKED", !ui.mirrored && matches!(ui.active_tab, 0 | 3)),
         ("NO-COLOR", theme.no_color),
     ];
     render_status_bar(buf, chunks[2], hints, &chips, active_toast, theme);
@@ -770,6 +779,7 @@ mod tests {
             area,
             0,
             &engines,
+            false,
             &mut anims,
             Instant::now(),
             &theme,
@@ -951,5 +961,342 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sensors_tab_shows_scroll_shortcut_and_clamps_scroll() {
+        let mut state = sample_state();
+        let mut sensors = state.snapshot.sensors.take().unwrap_or_default();
+        sensors.temperatures = (0..25)
+            .map(|i| {
+                let mut t = retch_sysinfo::TempReading::default();
+                t.chip = "coretemp".to_string();
+                t.label = format!("Core {i}");
+                t.category = SensorCategory::Cpu;
+                t.temp_c = 40.0 + i as f32;
+                t
+            })
+            .collect();
+        state.snapshot.sensors = Some(sensors);
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+
+        for (w, h) in [(80u16, 24u16), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ui = UiState {
+                active_tab: 5,
+                sensors_scroll: 999,
+                ..Default::default()
+            };
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..w).map(|x| buf[(x, y)].symbol()).collect() };
+            let status = row_text(h - 1);
+            assert!(
+                status.contains("↑/↓ j/k") && status.contains("Scroll"),
+                "missing scroll hint on Sensors tab at {w}x{h}: {status:?}"
+            );
+            assert!(
+                status.contains("Quit"),
+                "Quit hint clipped on Sensors tab at {w}x{h}: {status:?}"
+            );
+            let visible = (h - 3 - 1) as usize;
+            let expected_max = 26usize.saturating_sub(visible); // 1 category header + 25 readings
+            assert_eq!(ui.sensors_scroll, expected_max);
+            if expected_max > 0 {
+                let hdr = row_text(2);
+                assert!(
+                    hdr.contains("/26"),
+                    "expected scroll range in Temperatures header at {w}x{h}: {hdr:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn processes_tab_shows_order_shortcut_and_active_header_arrow() {
+        let state = sample_state();
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+
+        for (w, h) in [(80u16, 24u16), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ui = UiState {
+                active_tab: 4,
+                ..Default::default()
+            };
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..w).map(|x| buf[(x, y)].symbol()).collect() };
+            let status = row_text(h - 1);
+            assert!(
+                status.contains("[s]") && status.contains("Sort"),
+                "missing Sort hint at {w}x{h}: {status:?}"
+            );
+            assert!(
+                status.contains("[r]") && status.contains("Order"),
+                "missing Order hint at {w}x{h}: {status:?}"
+            );
+            assert!(
+                status.contains("Quit"),
+                "Quit hint clipped on Processes tab at {w}x{h}: {status:?}"
+            );
+            let hdr_row = row_text(ui.proc_ui.header_row);
+            assert!(
+                hdr_row.contains("CPU%▼"),
+                "expected active CPU%▼ header marker at {w}x{h}: {hdr_row:?}"
+            );
+
+            ui.proc_ui.toggle_sort_order();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let hdr_row: String = (0..w)
+                .map(|x| buf[(x, ui.proc_ui.header_row)].symbol())
+                .collect();
+            assert!(
+                hdr_row.contains("CPU%▲"),
+                "expected reversed CPU%▲ header marker at {w}x{h}: {hdr_row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_views_keep_engines_visible_and_avoid_empty_dashes() {
+        let mut state = sample_state();
+        let mut active_gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        active_gpu.name = "Intel Iris Xe".to_string();
+        active_gpu.card_id = Some("card1".to_string());
+        active_gpu.vendor = Some("Intel".to_string());
+        state.history.gpu_known_engines.insert(
+            crate::history::gpu_series_key(0, "Intel Iris Xe"),
+            vec![
+                ("GFX".to_string(), retch_sysinfo::GpuEngineKind::Graphics),
+                ("Media".to_string(), retch_sysinfo::GpuEngineKind::Video),
+            ],
+        );
+        state.history.push_gpus(&[active_gpu.clone()]);
+        state.snapshot.gpus = Some(vec![active_gpu]);
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        let render_text = |term: &mut Terminal<TestBackend>, st: &TelemetryState, tab: usize| {
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    st,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+
+        // Active engine-only GPU shows derived utilization and never renders "--  --  --".
+        let ov_active = render_text(&mut terminal, &state, 0);
+        assert!(ov_active.contains("0.0%"), "missing derived GPU util");
+        assert!(!ov_active.contains("--  --  --"));
+        assert!(ov_active.contains("Eng  GFX 0%"));
+
+        let gpu_active = render_text(&mut terminal, &state, 2);
+        assert!(gpu_active.contains("Engines"));
+        assert!(!gpu_active.contains("--  --"));
+
+        // Suspended tick keeps both Overview Eng strip and GPU/NPU Engines section mounted.
+        let mut susp_gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        susp_gpu.name = "Intel Iris Xe".to_string();
+        susp_gpu.card_id = Some("card1".to_string());
+        susp_gpu.vendor = Some("Intel".to_string());
+        susp_gpu.suspended = true;
+        state.snapshot.gpus = Some(vec![susp_gpu]);
+
+        let ov_susp = render_text(&mut terminal, &state, 0);
+        assert!(ov_susp.contains("[D3cold]"));
+        assert!(ov_susp.contains("Eng  GFX 0%"));
+
+        let gpu_susp = render_text(&mut terminal, &state, 2);
+        assert!(gpu_susp.contains("[D3cold]"));
+        assert!(gpu_susp.contains("Engines"));
+        assert!(gpu_susp.contains("GFX"));
+        assert!(gpu_susp.contains("Media"));
+    }
+
+    #[test]
+    fn missing_optional_fields_render_cleanly_without_placeholders() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let render_text = |term: &mut Terminal<TestBackend>, st: &TelemetryState, tab: usize| {
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    st,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+
+        // 1. VRAM-less integrated GPU omits VRAM row on Overview, omits VRAM:/clk -- on GPU/NPU,
+        //    and displays "shared memory" when static hardware marks it Integrated.
+        let mut state = sample_state();
+        let mut igpu_info = retch_sysinfo::GpuInfo::default();
+        igpu_info.name = "Intel Iris Xe".to_string();
+        igpu_info.gpu_type = Some("Integrated".to_string());
+        state.static_hw.gpus = vec![igpu_info];
+        let mut igpu = retch_sysinfo::GpuLiveSnapshot::default();
+        igpu.name = "Intel Iris Xe".to_string();
+        igpu.card_id = Some("card1".to_string());
+        igpu.vendor = Some("Intel".to_string());
+        state.snapshot.gpus = Some(vec![igpu]);
+
+        let ov = render_text(&mut terminal, &state, 0);
+        assert!(
+            !ov.contains(" VRAM "),
+            "expected VRAM row omitted on Overview for VRAM-less iGPU"
+        );
+        let gpu_txt = render_text(&mut terminal, &state, 2);
+        assert!(
+            gpu_txt.contains("shared memory"),
+            "expected shared memory label on GPU/NPU for Integrated GPU"
+        );
+        assert!(!gpu_txt.contains("VRAM: --"));
+        assert!(!gpu_txt.contains("clk --"));
+        assert!(!gpu_txt.contains("VRAM"));
+
+        // 2. Unified-memory GPU (used-only VRAM) shows used bytes cleanly without fake 0% bar.
+        let mut ugpu = retch_sysinfo::GpuLiveSnapshot::default();
+        ugpu.name = "Unified GPU".to_string();
+        ugpu.vram_used_bytes = Some(512 * 1024 * 1024);
+        state.snapshot.gpus = Some(vec![ugpu]);
+
+        let ov_u = render_text(&mut terminal, &state, 0);
+        assert!(ov_u.contains(" VRAM 512 MiB"), "missing unified VRAM text");
+        let gpu_u = render_text(&mut terminal, &state, 2);
+        assert!(gpu_u.contains("VRAM 512 MiB"), "missing unified VRAM line");
+        assert!(!gpu_u.contains("VRAM: --"));
+
+        // 3. Discrete GPU retains VRAM wave/bar layout across D3cold suspend via gpu_has_vram_pct.
+        let mut dgpu_active = retch_sysinfo::GpuLiveSnapshot::default();
+        dgpu_active.name = "Discrete GPU".to_string();
+        dgpu_active.mem_util_pct = Some(25);
+        dgpu_active.vram_used_bytes = Some(1024 * 1024 * 1024);
+        dgpu_active.vram_total_bytes = Some(4 * 1024 * 1024 * 1024);
+        state.history.push_gpus(&[dgpu_active]);
+        let mut dgpu_susp = retch_sysinfo::GpuLiveSnapshot::default();
+        dgpu_susp.name = "Discrete GPU".to_string();
+        dgpu_susp.suspended = true;
+        state.snapshot.gpus = Some(vec![dgpu_susp]);
+
+        let ov_d = render_text(&mut terminal, &state, 0);
+        assert!(
+            ov_d.contains(" VRAM "),
+            "expected suspended dGPU to retain VRAM row on Overview"
+        );
+        let gpu_d = render_text(&mut terminal, &state, 2);
+        assert!(
+            gpu_d.contains("VRAM") && gpu_d.contains("runtime-suspended"),
+            "expected suspended dGPU to retain VRAM layout and show runtime-suspended"
+        );
+
+        // 4. CPU omits `pwr --` when sensors.power is empty.
+        let mut sensors = retch_sysinfo::SensorsSnapshot::default();
+        let mut temp = retch_sysinfo::TempReading::default();
+        temp.chip = "coretemp".to_string();
+        temp.label = "Core 0".to_string();
+        temp.category = SensorCategory::Cpu;
+        temp.temp_c = 42.0;
+        sensors.temperatures = vec![temp];
+        state.snapshot.sensors = Some(sensors);
+
+        let cpu_txt = render_text(&mut terminal, &state, 1);
+        assert!(
+            !cpu_txt.contains("pwr --"),
+            "expected pwr -- omitted when no package/PPT power rail is present"
+        );
+
+        // 5. Sensors displays "No power sensors exposed" and omits `-/-` when limits are None.
+        let sens_txt = render_text(&mut terminal, &state, 5);
+        assert!(sens_txt.contains("No power sensors exposed"));
+        assert!(!sens_txt.contains("-/-"));
+
+        // 6. Disk/Net omits `--/--`, `--` link speed, `pkt --`, and `err --` when None.
+        let mut disk = retch_sysinfo::DiskIoSnapshot::default();
+        disk.device = "nvme0n1".to_string();
+        disk.read_bytes_per_sec = 1024.0;
+        state.snapshot.disk_io = Some(vec![disk]);
+        let mut net = retch_sysinfo::NetIoSnapshot::default();
+        net.interface = "wlan0".to_string();
+        net.is_up = true;
+        net.is_active = true;
+        state.snapshot.net_io = Some(vec![net]);
+
+        let io_txt = render_text(&mut terminal, &state, 3);
+        assert!(!io_txt.contains("--/--"));
+        assert!(!io_txt.contains("pkt --"));
+        assert!(!io_txt.contains("err --"));
+        assert!(!io_txt.contains("wlan0     --"));
     }
 }

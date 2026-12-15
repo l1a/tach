@@ -505,10 +505,13 @@ fn handle_key(
         }
         KeyCode::Char('r') => {
             if ui.active_tab == 4 {
-                ui.proc_ui.descending = !ui.proc_ui.descending;
+                ui.proc_ui.toggle_sort_order();
             } else {
                 collector.send(CollectorCommand::ForceRefresh);
             }
+        }
+        KeyCode::Char('R') if ui.active_tab == 4 => {
+            ui.proc_ui.toggle_sort_order();
         }
         KeyCode::Esc if ui.active_tab == 4 && !ui.proc_ui.filter.is_empty() => {
             ui.proc_ui.filter.clear();
@@ -520,27 +523,27 @@ fn handle_key(
             ui.proc_ui.tree_view = !ui.proc_ui.tree_view;
         }
         KeyCode::Char('s') if ui.active_tab == 4 => {
-            ui.proc_ui.sort = ui.proc_ui.sort.next();
+            ui.proc_ui.cycle_sort();
         }
         KeyCode::Char('c') if ui.active_tab == 4 => {
-            ui.proc_ui.sort = crate::ui::views::processes::SortColumn::Cpu;
-            ui.proc_ui.descending = true;
+            ui.proc_ui
+                .select_sort(crate::ui::views::processes::SortColumn::Cpu);
         }
         KeyCode::Char('M') if ui.active_tab == 4 => {
-            ui.proc_ui.sort = crate::ui::views::processes::SortColumn::Memory;
-            ui.proc_ui.descending = true;
+            ui.proc_ui
+                .select_sort(crate::ui::views::processes::SortColumn::Memory);
         }
         KeyCode::Char('p') if ui.active_tab == 4 => {
-            ui.proc_ui.sort = crate::ui::views::processes::SortColumn::Pid;
-            ui.proc_ui.descending = false;
+            ui.proc_ui
+                .select_sort(crate::ui::views::processes::SortColumn::Pid);
         }
         KeyCode::Char('n') if ui.active_tab == 4 => {
-            ui.proc_ui.sort = crate::ui::views::processes::SortColumn::Name;
-            ui.proc_ui.descending = false;
+            ui.proc_ui
+                .select_sort(crate::ui::views::processes::SortColumn::Name);
         }
         KeyCode::Char('d') if ui.active_tab == 4 => {
-            ui.proc_ui.sort = crate::ui::views::processes::SortColumn::DiskIo;
-            ui.proc_ui.descending = true;
+            ui.proc_ui
+                .select_sort(crate::ui::views::processes::SortColumn::DiskIo);
         }
         KeyCode::Char('i') | KeyCode::Enter if ui.active_tab == 4 => {
             ui.proc_ui.show_inspector = !ui.proc_ui.show_inspector;
@@ -573,6 +576,31 @@ fn handle_key(
                 ui.sensors_scroll = ui.sensors_scroll.saturating_add(1);
             }
         }
+        KeyCode::PageUp => {
+            if ui.active_tab == 4 {
+                ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
+                ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 5 {
+                ui.sensors_scroll = ui.sensors_scroll.saturating_sub(10);
+            }
+        }
+        KeyCode::PageDown => {
+            if ui.active_tab == 4 {
+                ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
+                ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 5 {
+                ui.sensors_scroll = ui.sensors_scroll.saturating_add(10);
+            }
+        }
+        KeyCode::Home => {
+            if ui.active_tab == 4 {
+                ui.proc_ui.selected = 0;
+                ui.proc_ui.scroll = 0;
+                ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 5 {
+                ui.sensors_scroll = 0;
+            }
+        }
         _ => {}
     }
     false
@@ -591,16 +619,7 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             if ui.active_tab == 4 {
                 if mouse.row == ui.proc_ui.header_row {
                     if let Some(col) = header_click_sort(mouse.column, ui.proc_ui.table_area.x) {
-                        if ui.proc_ui.sort == col {
-                            ui.proc_ui.descending = !ui.proc_ui.descending;
-                        } else {
-                            ui.proc_ui.sort = col;
-                            ui.proc_ui.descending = !matches!(
-                                col,
-                                crate::ui::views::processes::SortColumn::Pid
-                                    | crate::ui::views::processes::SortColumn::Name
-                            );
-                        }
+                        ui.proc_ui.select_sort(col);
                         return true;
                     }
                     return false;

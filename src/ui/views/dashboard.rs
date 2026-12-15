@@ -16,8 +16,9 @@ use crate::format::{
     format_bytes, format_bytes_compact, format_duration, format_freq_mhz, format_pct, format_rate,
     format_temp, format_watts, truncate_ellipsis,
 };
+use crate::history::{effective_gpu_util_pct, gpu_series_key};
 use crate::ui::theme::Theme;
-use crate::ui::views::gpu::{EngineRow, engine_ramp};
+use crate::ui::views::gpu::{EngineRow, engine_ramp, resolve_gpu_engines};
 use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel};
 use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::core_grid::render_core_grid;
@@ -311,21 +312,17 @@ fn render_mem_gpu_band(
     }
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
     if let Some(gpu) = gpus.first() {
+        let key = gpu_series_key(0, &gpu.name);
+        let known = state
+            .history
+            .gpu_known_engines
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let state_tag = if gpu.suspended {
             "[D3cold]".to_string()
         } else {
-            format!(
-                "{}  {}  {}",
-                gpu.util_pct
-                    .map(|v| format_pct(v as f32))
-                    .unwrap_or_else(|| "--".to_string()),
-                gpu.temp_c
-                    .map(format_temp)
-                    .unwrap_or_else(|| "--".to_string()),
-                gpu.power_watts
-                    .map(|w| format_watts(f64::from(w)))
-                    .unwrap_or_else(|| "--".to_string())
-            )
+            format_gpu_overview_metrics(gpu, !known.is_empty())
         };
         draw_section_header(
             buf,
@@ -339,60 +336,74 @@ fn render_mem_gpu_band(
             },
             theme,
         );
-        let key = format!("0:{}", gpu.name);
         let util_hist = state
             .history
             .gpu_util
             .get(&key)
             .map(|s| s.to_vec())
             .unwrap_or_default();
-        let vram_y = g_area.y + 1;
-        let vram_pct = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
-        let vram_anim = anims.sample("ov.gpu0.vram", vram_pct, now);
-        let vram_lbl = " VRAM ";
-        let vram_tail = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
-            (Some(u), Some(t)) => {
-                format!(" {}/{}", format_bytes_compact(u), format_bytes_compact(t))
+        let has_vram_pct = gpu.mem_util_pct.is_some()
+            || (gpu.vram_used_bytes.is_some() && gpu.vram_total_bytes.is_some())
+            || state.history.gpu_has_vram_pct.contains(&key);
+        let show_vram_row =
+            has_vram_pct || gpu.vram_used_bytes.is_some() || gpu.vram_total_bytes.is_some();
+        if show_vram_row {
+            let vram_y = g_area.y + 1;
+            let vram_lbl = " VRAM ";
+            let vram_lbl_style = if theme.no_color {
+                Style::default()
+            } else {
+                Style::default().fg(theme.vram)
+            };
+            buf.set_string(g_area.x, vram_y, vram_lbl, vram_lbl_style);
+            let bx = g_area.x + vram_lbl.len() as u16;
+            if has_vram_pct {
+                let vram_pct = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
+                let vram_anim = anims.sample("ov.gpu0.vram", vram_pct, now);
+                let vram_tail = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+                    (Some(u), Some(t)) => {
+                        format!(" {}/{}", format_bytes_compact(u), format_bytes_compact(t))
+                    }
+                    _ => format!(" {}", format_pct(vram_anim)),
+                };
+                let bw = g_area
+                    .right()
+                    .saturating_sub(bx + vram_tail.chars().count() as u16 + 1);
+                if bw >= 4 {
+                    GlowBar {
+                        pct: vram_anim,
+                        ramp: theme.vram_ramp,
+                        track_style: Style::default().fg(theme.rule),
+                        no_color: theme.no_color,
+                    }
+                    .render(Rect::new(bx, vram_y, bw, 1), buf);
+                    buf.set_string(
+                        bx + bw,
+                        vram_y,
+                        &vram_tail,
+                        Style::default().fg(theme.fg_dim),
+                    );
+                }
+            } else {
+                let vram_text = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+                    (Some(u), None) => format_bytes(u),
+                    (None, Some(t)) => format!("total {}", format_bytes(t)),
+                    _ => String::new(),
+                };
+                buf.set_string(
+                    bx,
+                    vram_y,
+                    truncate_ellipsis(&vram_text, g_area.right().saturating_sub(bx) as usize),
+                    Style::default().fg(theme.fg_dim),
+                );
             }
-            _ => format!(" {}", format_pct(vram_anim)),
-        };
-        let vram_lbl_style = if theme.no_color {
-            Style::default()
-        } else {
-            Style::default().fg(theme.vram)
-        };
-        buf.set_string(g_area.x, vram_y, vram_lbl, vram_lbl_style);
-        let bx = g_area.x + vram_lbl.len() as u16;
-        let bw = g_area
-            .right()
-            .saturating_sub(bx + vram_tail.chars().count() as u16 + 1);
-        if bw >= 4 {
-            GlowBar {
-                pct: vram_anim,
-                ramp: theme.vram_ramp,
-                track_style: Style::default().fg(theme.rule),
-                no_color: theme.no_color,
-            }
-            .render(Rect::new(bx, vram_y, bw, 1), buf);
-            buf.set_string(
-                bx + bw,
-                vram_y,
-                &vram_tail,
-                Style::default().fg(theme.fg_dim),
-            );
         }
-        let engine_rows: Vec<EngineRow<'_>> = gpu
-            .engines
-            .iter()
-            .map(|e| EngineRow {
-                name: e.name.as_str(),
-                kind: e.kind,
-                util_pct: e.util_pct,
-            })
-            .collect();
-        let show_engines = !engine_rows.is_empty() && g_area.height >= 5;
+        let vram_h = u16::from(show_vram_row);
+        let engine_rows = resolve_gpu_engines(gpu, known);
+        let show_engines = !engine_rows.is_empty() && g_area.height >= 4 + vram_h;
         let engine_h = u16::from(show_engines);
-        let wave_h = g_area.height.saturating_sub(2 + engine_h);
+        let wave_y = g_area.y + 1 + vram_h;
+        let wave_h = g_area.height.saturating_sub(1 + vram_h + engine_h);
         if wave_h >= 1 {
             BrailleWavePanel {
                 samples: &util_hist,
@@ -408,7 +419,7 @@ fn render_mem_gpu_band(
                 axis_style: Style::default().fg(theme.fg_dim),
                 no_color: theme.no_color,
             }
-            .render(Rect::new(g_area.x, g_area.y + 2, g_area.width, wave_h), buf);
+            .render(Rect::new(g_area.x, wave_y, g_area.width, wave_h), buf);
         }
         if show_engines {
             render_overview_gpu_engines(
@@ -429,6 +440,29 @@ fn render_mem_gpu_band(
             theme,
         );
     }
+}
+
+fn format_gpu_overview_metrics(
+    gpu: &retch_sysinfo::GpuLiveSnapshot,
+    has_known_engines: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(u) = effective_gpu_util_pct(gpu).or_else(|| has_known_engines.then_some(0.0)) {
+        parts.push(format_pct(u));
+    }
+    if let Some(t) = gpu.temp_c {
+        parts.push(format_temp(t));
+    }
+    if let Some(w) = gpu.power_watts {
+        parts.push(format_watts(f64::from(w)));
+    }
+    if gpu.temp_c.is_none()
+        && gpu.power_watts.is_none()
+        && let Some(clk) = gpu.clock_mhz
+    {
+        parts.push(format_freq_mhz(u64::from(clk)));
+    }
+    parts.join("  ")
 }
 
 fn compact_engine_name(name: &str) -> String {

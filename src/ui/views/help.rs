@@ -22,8 +22,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Speed up / slow down sampling interval (200 ms – 10 s)",
     ),
     (
-        "r",
-        "Force immediate refresh (or reverse sort in Processes)",
+        "r / R",
+        "Force refresh (or reverse sort order in Processes)",
     ),
     ("T", "Cycle color theme preset"),
     (
@@ -31,14 +31,14 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Toggle mirrored dual-horizon / stacked I/O wave layout",
     ),
     (
-        "↑/↓  j/k  Wheel",
-        "Scroll / move selection in tables & lists",
+        "↑/↓ j/k PgUp/PgDn",
+        "Scroll / move selection in Processes & Sensors (Home resets)",
     ),
     ("/", "Live filter processes (Esc clears)"),
     ("t", "Toggle process tree / flat view"),
     (
         "s/c/M/p/n/d",
-        "Sort processes (cycle, CPU, Mem, PID, name, disk I/O)",
+        "Sort processes (repeat key or press r to reverse)",
     ),
     (
         "i / Enter",

@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.1.0" "System Monitor"
+.TH "TACH" "1" "" "tach 0.1.1" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -115,9 +115,9 @@ Quit \fBtach\fP\.
 .RE
 
 .SS "Processes Tab (5)"
-\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`\fP
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP`\fP
 .RS
-Move row selection down or up (mouse click and scroll wheel are also supported)\.
+Move row selection down, up, by page, or to top (mouse click and scroll wheel are also supported)\.
 .RE
 \fB`\f[CR]/\fP`\fP
 .RS
@@ -133,9 +133,9 @@ Cycle sort column\.
 .RE
 \fB`\f[CR]c\fP`, `\f[CR]M\fP`, `\f[CR]p\fP`, `\f[CR]n\fP`, `\f[CR]d\fP`\fP
 .RS
-Sort directly by CPU, Memory, PID, Name, or Disk I/O\.
+Sort directly by CPU, Memory, PID, Name, or Disk I/O (repeat the active key to reverse sort order)\.
 .RE
-\fB`\f[CR]r\fP`\fP
+\fB`\f[CR]r\fP`, `\f[CR]R\fP`\fP
 .RS
 Reverse sort direction\.
 .RE
@@ -149,9 +149,9 @@ Open the PID\-reuse\-safe signal confirmation modal (`\f[CR]j\fP`/`\f[CR]k\fP` o
 .RE
 
 .SS "Sensors Tab (6)"
-\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`\fP
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP`\fP
 .RS
-Scroll sensor groups (mouse scroll wheel is also supported)\.
+Scroll sensor groups down, up, by page, or back to top (mouse scroll wheel is also supported)\.
 .RE
 
 .SH "CONFIGURATION"

@@ -3,7 +3,7 @@
 
 //! Fixed-capacity telemetry ring buffers and smooth decaying Y-axis ceilings.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Bounded oldest-to-newest sample ring buffer.
@@ -172,6 +172,55 @@ impl GraphScale {
     }
 }
 
+/// Returns the canonical series map key for a GPU adapter (`"{idx}:{name}"`).
+pub fn gpu_series_key(idx: usize, name: &str) -> String {
+    format!("{idx}:{name}")
+}
+
+fn effective_gpu_util_from_engines(
+    suspended: bool,
+    util_pct: Option<u32>,
+    engines: impl Iterator<Item = f32>,
+) -> Option<f32> {
+    if suspended {
+        return None;
+    }
+    if let Some(u) = util_pct {
+        return Some((u as f32).clamp(0.0, 100.0));
+    }
+    engines
+        .filter(|u| u.is_finite())
+        .map(|u| u.clamp(0.0, 100.0))
+        .reduce(f32::max)
+}
+
+/// Returns reported GPU utilization, falling back to the busiest live engine when unavailable.
+///
+/// Returns `None` while suspended or when neither `util_pct` nor finite engine samples exist.
+pub fn effective_gpu_util_pct(gpu: &retch_sysinfo::GpuLiveSnapshot) -> Option<f32> {
+    effective_gpu_util_from_engines(
+        gpu.suspended,
+        gpu.util_pct,
+        gpu.engines.iter().map(|e| e.util_pct),
+    )
+}
+
+fn merge_known_engines<'a>(
+    known: &mut Vec<(String, retch_sysinfo::GpuEngineKind)>,
+    observed: impl Iterator<Item = (&'a str, retch_sysinfo::GpuEngineKind)>,
+) {
+    let mut changed = false;
+    for (name, kind) in observed {
+        if !known.iter().any(|(n, k)| *k == kind && n == name) {
+            known.push((name.to_string(), kind));
+            changed = true;
+        }
+    }
+    if changed {
+        known.sort_by(|(na, ka), (nb, kb)| ka.cmp(kb).then_with(|| na.cmp(nb)));
+    }
+}
+
 /// Rolling time-series history across all telemetry subsystems.
 #[derive(Debug, Clone)]
 pub struct TelemetryHistory {
@@ -185,6 +234,8 @@ pub struct TelemetryHistory {
     pub mem_swap_pct: RingSeries,
     pub gpu_util: HashMap<String, RingSeries>,
     pub gpu_vram_pct: HashMap<String, RingSeries>,
+    pub gpu_has_vram_pct: HashSet<String>,
+    pub gpu_known_engines: HashMap<String, Vec<(String, retch_sysinfo::GpuEngineKind)>>,
     pub npu_util: HashMap<String, RingSeries>,
     pub net_rx_total: RingSeries,
     pub net_tx_total: RingSeries,
@@ -216,6 +267,8 @@ impl TelemetryHistory {
             mem_swap_pct: RingSeries::new(cap),
             gpu_util: HashMap::new(),
             gpu_vram_pct: HashMap::new(),
+            gpu_has_vram_pct: HashSet::new(),
+            gpu_known_engines: HashMap::new(),
             npu_util: HashMap::new(),
             net_rx_total: RingSeries::new(cap),
             net_tx_total: RingSeries::new(cap),
@@ -270,20 +323,29 @@ impl TelemetryHistory {
         self.mem_swap_pct.push(swap_pct.clamp(0.0, 100.0));
     }
 
-    /// Pushes per-GPU utilization and VRAM occupancy readings.
+    /// Pushes per-GPU utilization and VRAM occupancy readings and remembers observed engines.
     pub fn push_gpus(&mut self, gpus: &[retch_sysinfo::GpuLiveSnapshot]) {
         for (i, g) in gpus.iter().enumerate() {
-            let key = format!("{i}:{}", g.name);
-            let util = g.util_pct.map(f64::from).unwrap_or(0.0);
+            let key = gpu_series_key(i, &g.name);
+            let util = effective_gpu_util_pct(g).map(f64::from).unwrap_or(0.0);
             let vram = g.mem_util_pct.map(f64::from).unwrap_or(0.0);
             self.gpu_util
                 .entry(key.clone())
                 .or_insert_with(|| RingSeries::new(self.cap))
                 .push(util);
             self.gpu_vram_pct
-                .entry(key)
+                .entry(key.clone())
                 .or_insert_with(|| RingSeries::new(self.cap))
                 .push(vram);
+            if g.mem_util_pct.is_some()
+                || (g.vram_used_bytes.is_some() && g.vram_total_bytes.is_some())
+            {
+                self.gpu_has_vram_pct.insert(key.clone());
+            }
+            if !g.engines.is_empty() {
+                let known = self.gpu_known_engines.entry(key).or_default();
+                merge_known_engines(known, g.engines.iter().map(|e| (e.name.as_str(), e.kind)));
+            }
         }
     }
 
@@ -623,5 +685,70 @@ mod tests {
         hist.push_npus(&[n0, n1]);
         assert_eq!(hist.npu_util.get("0:AMD NPU").unwrap().latest(), Some(37.0));
         assert_eq!(hist.npu_util.get("1:Idle NPU").unwrap().latest(), Some(0.0));
+    }
+
+    #[test]
+    fn gpu_effective_util_and_known_engines_survive_suspend() {
+        let mut hist = TelemetryHistory::new(10);
+        assert_eq!(
+            effective_gpu_util_from_engines(false, None, [12.0, 34.5, f32::NAN].into_iter()),
+            Some(34.5)
+        );
+        assert_eq!(
+            effective_gpu_util_from_engines(false, Some(42), [10.0, 90.0].into_iter()),
+            Some(42.0)
+        );
+        assert_eq!(
+            effective_gpu_util_from_engines(false, Some(150), [].into_iter()),
+            Some(100.0)
+        );
+        assert_eq!(
+            effective_gpu_util_from_engines(true, Some(50), [80.0].into_iter()),
+            None
+        );
+
+        let key = gpu_series_key(0, "Intel Iris Xe");
+        let known = hist.gpu_known_engines.entry(key.clone()).or_default();
+        merge_known_engines(
+            known,
+            [
+                ("Media", retch_sysinfo::GpuEngineKind::Video),
+                ("GFX", retch_sysinfo::GpuEngineKind::Graphics),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            known,
+            &vec![
+                ("GFX".to_string(), retch_sysinfo::GpuEngineKind::Graphics),
+                ("Media".to_string(), retch_sysinfo::GpuEngineKind::Video),
+            ]
+        );
+
+        // Suspended tick returns None effective util and preserves known engines.
+        let mut susp = retch_sysinfo::GpuLiveSnapshot::default();
+        susp.name = "Intel Iris Xe".to_string();
+        susp.suspended = true;
+        assert_eq!(effective_gpu_util_pct(&susp), None);
+
+        hist.push_gpus(&[susp]);
+        assert_eq!(hist.gpu_util.get(&key).unwrap().latest(), Some(0.0));
+        assert_eq!(hist.gpu_known_engines.get(&key).unwrap().len(), 2);
+
+        // Merging a later tick with an extra engine keeps all observed engines sorted and deduped.
+        let known = hist.gpu_known_engines.entry(key.clone()).or_default();
+        merge_known_engines(
+            known,
+            [
+                ("Copy", retch_sysinfo::GpuEngineKind::Copy),
+                ("GFX", retch_sysinfo::GpuEngineKind::Graphics),
+            ]
+            .into_iter(),
+        );
+        let known = hist.gpu_known_engines.get(&key).unwrap();
+        assert_eq!(known.len(), 3);
+        assert_eq!(known[0].0, "GFX");
+        assert_eq!(known[1].0, "Copy");
+        assert_eq!(known[2].0, "Media");
     }
 }

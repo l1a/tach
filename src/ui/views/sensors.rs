@@ -23,7 +23,7 @@ pub fn render(
     buf: &mut Buffer,
     area: Rect,
     state: &TelemetryState,
-    scroll: usize,
+    scroll: &mut usize,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -49,14 +49,6 @@ pub fn render(
     };
 
     // Left: temperatures grouped by category with inline sparklines.
-    draw_section_header(
-        buf,
-        Rect::new(halves[0].x, halves[0].y, halves[0].width, 1),
-        "Temperatures",
-        &format!("{} sensors", sensors.temperatures.len()),
-        theme.warn,
-        theme,
-    );
     let temp_area = Rect::new(
         halves[0].x,
         halves[0].y + 1,
@@ -72,7 +64,29 @@ pub fn render(
         }
         rows.push((false, format!("{}:{}", t.chip, t.label), Some(t)));
     }
-    let start = scroll.min(rows.len().saturating_sub(1));
+    let visible = temp_area.height as usize;
+    let max_scroll = rows.len().saturating_sub(visible);
+    *scroll = (*scroll).min(max_scroll);
+    let start = *scroll;
+    let temp_metric = if max_scroll > 0 {
+        format!(
+            "{} sensors  {}–{}/{}",
+            sensors.temperatures.len(),
+            start + 1,
+            (start + visible).min(rows.len()),
+            rows.len()
+        )
+    } else {
+        format!("{} sensors", sensors.temperatures.len())
+    };
+    draw_section_header(
+        buf,
+        Rect::new(halves[0].x, halves[0].y, halves[0].width, 1),
+        "Temperatures",
+        &temp_metric,
+        theme.warn,
+        theme,
+    );
     for (offset, (is_hdr, key, reading)) in rows.iter().skip(start).enumerate() {
         let y = temp_area.y + offset as u16;
         if y >= temp_area.bottom() {
@@ -124,7 +138,7 @@ pub fn render(
                 .unwrap_or_default();
             buf.set_string(sp_x, y, &spark, Style::default().fg(temp_color));
         }
-        if temp_area.width >= 54 {
+        if temp_area.width >= 54 && (t.high_c.is_some() || t.crit_c.is_some()) {
             let lim = format!(
                 "{}/{}",
                 t.high_c.map(format_temp).unwrap_or_else(|| "-".to_string()),
@@ -212,29 +226,40 @@ pub fn render(
         theme.good,
         theme,
     );
-    for (i, p) in sensors
-        .power
-        .iter()
-        .take(r_chunks[3].height as usize)
-        .enumerate()
-    {
-        let y = r_chunks[3].y + i as u16;
-        let left = format!(
-            " {:<16} {:<12}",
-            truncate_ellipsis(&p.source, 16),
-            truncate_ellipsis(&p.label, 12)
-        );
-        let right = format_watts(p.watts);
-        buf.set_string(r_chunks[3].x, y, &left, Style::default().fg(theme.fg));
-        let rx = r_chunks[3]
-            .right()
-            .saturating_sub(right.chars().count() as u16 + 1);
-        buf.set_string(
-            rx,
-            y,
-            &right,
-            Style::default().fg(theme.good).add_modifier(Modifier::BOLD),
-        );
+    if sensors.power.is_empty() {
+        if r_chunks[3].height >= 1 {
+            buf.set_string(
+                r_chunks[3].x + 2,
+                r_chunks[3].y,
+                "No power sensors exposed",
+                Style::default().fg(theme.fg_dim),
+            );
+        }
+    } else {
+        for (i, p) in sensors
+            .power
+            .iter()
+            .take(r_chunks[3].height as usize)
+            .enumerate()
+        {
+            let y = r_chunks[3].y + i as u16;
+            let left = format!(
+                " {:<16} {:<12}",
+                truncate_ellipsis(&p.source, 16),
+                truncate_ellipsis(&p.label, 12)
+            );
+            let right = format_watts(p.watts);
+            buf.set_string(r_chunks[3].x, y, &left, Style::default().fg(theme.fg));
+            let rx = r_chunks[3]
+                .right()
+                .saturating_sub(right.chars().count() as u16 + 1);
+            buf.set_string(
+                rx,
+                y,
+                &right,
+                Style::default().fg(theme.good).add_modifier(Modifier::BOLD),
+            );
+        }
     }
 
     if let Some(ref bat) = state.snapshot.battery {
@@ -277,39 +302,39 @@ pub fn render(
                 format_pct(pct_anim),
                 Style::default().fg(theme.fg),
             );
-            let line1 = format!(
-                " {}  {}  ETA {}",
-                bat.power_watts
-                    .map(|w| format_watts(f64::from(w)))
-                    .unwrap_or_else(|| "--".to_string()),
-                bat.voltage_v
-                    .map(|v| format!("{v:.2} V"))
-                    .unwrap_or_else(|| "--".to_string()),
-                bat.time_remaining_secs
-                    .map(format_duration)
-                    .unwrap_or_else(|| "--".to_string())
-            );
-            let line2 = format!(
-                " health {}  cycles {}",
-                bat.health_pct
-                    .map(format_pct)
-                    .unwrap_or_else(|| "--".to_string()),
-                bat.cycle_count
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "--".to_string())
-            );
-            buf.set_string(
-                b_area.x,
-                b_area.y + 2,
-                &line1,
-                Style::default().fg(theme.fg_muted),
-            );
-            buf.set_string(
-                b_area.x,
-                b_area.y + 3,
-                &line2,
-                Style::default().fg(theme.fg_dim),
-            );
+            let mut line1_parts = Vec::new();
+            if let Some(w) = bat.power_watts {
+                line1_parts.push(format_watts(f64::from(w)));
+            }
+            if let Some(v) = bat.voltage_v {
+                line1_parts.push(format!("{v:.2} V"));
+            }
+            if let Some(secs) = bat.time_remaining_secs {
+                line1_parts.push(format!("ETA {}", format_duration(secs)));
+            }
+            let mut line2_parts = Vec::new();
+            if let Some(h) = bat.health_pct {
+                line2_parts.push(format!("health {}", format_pct(h)));
+            }
+            if let Some(c) = bat.cycle_count {
+                line2_parts.push(format!("cycles {c}"));
+            }
+            if !line1_parts.is_empty() {
+                buf.set_string(
+                    b_area.x,
+                    b_area.y + 2,
+                    format!(" {}", line1_parts.join("  ")),
+                    Style::default().fg(theme.fg_muted),
+                );
+            }
+            if !line2_parts.is_empty() {
+                buf.set_string(
+                    b_area.x,
+                    b_area.y + 3,
+                    format!(" {}", line2_parts.join("  ")),
+                    Style::default().fg(theme.fg_dim),
+                );
+            }
         }
     }
 }

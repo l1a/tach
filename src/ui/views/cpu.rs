@@ -84,43 +84,39 @@ pub fn render(
     .render(chunks[1], buf);
 
     // Breakdown bars + load/power telemetry.
-    let cpu_power = state
-        .snapshot
-        .sensors
-        .as_ref()
-        .and_then(|s| {
-            s.power
-                .iter()
-                .find(|p| {
-                    p.source.contains("rapl")
-                        || p.label.to_ascii_lowercase().contains("package")
-                        || p.label.to_ascii_lowercase().contains("ppt")
-                })
-                .map(|p| p.watts)
-        })
-        .map(format_watts)
-        .unwrap_or_else(|| "--".to_string());
+    let cpu_power = state.snapshot.sensors.as_ref().and_then(|s| {
+        s.power
+            .iter()
+            .find(|p| {
+                p.source.contains("rapl")
+                    || p.label.to_ascii_lowercase().contains("package")
+                    || p.label.to_ascii_lowercase().contains("ppt")
+            })
+            .map(|p| format_watts(p.watts))
+    });
 
-    let load_str = match state.snapshot.load_avg {
-        Some([a, b, c]) => format!("{a:.2} {b:.2} {c:.2}"),
-        None => "--".to_string(),
-    };
-    let sched_str = match (cpu.context_switches_per_sec, cpu.interrupts_per_sec) {
-        (Some(cs), Some(ir)) => format!("  cs {:.0}/s irq {:.0}/s", cs, ir),
-        _ => String::new(),
-    };
-    let run_str = cpu
-        .procs_running
-        .map(|r| format!("  run {r}"))
-        .unwrap_or_default();
-    let topo_str = match (
+    let mut bd_parts = Vec::new();
+    if let Some([a, b, c]) = state.snapshot.load_avg {
+        bd_parts.push(format!("load {a:.2} {b:.2} {c:.2}"));
+    }
+    if let Some(p) = cpu_power {
+        bd_parts.push(format!("pwr {p}"));
+    }
+    if let (Some(p), Some(e)) = (
         state.static_hw.cpu_topology.p_cores,
         state.static_hw.cpu_topology.e_cores,
-    ) {
-        (Some(p), Some(e)) if p > 0 && e > 0 => format!("  topo P:{p} E:{e}"),
-        _ => String::new(),
-    };
-    let bd_header = format!("load {load_str}  pwr {cpu_power}{topo_str}{sched_str}{run_str}");
+    ) && p > 0
+        && e > 0
+    {
+        bd_parts.push(format!("topo P:{p} E:{e}"));
+    }
+    if let (Some(cs), Some(ir)) = (cpu.context_switches_per_sec, cpu.interrupts_per_sec) {
+        bd_parts.push(format!("cs {cs:.0}/s irq {ir:.0}/s"));
+    }
+    if let Some(r) = cpu.procs_running {
+        bd_parts.push(format!("run {r}"));
+    }
+    let bd_header = bd_parts.join("  ");
     draw_section_header(buf, chunks[2], "Breakdown", &bd_header, theme.accent, theme);
 
     let cols = Layout::default()

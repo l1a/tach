@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 use retch_sysinfo::{ProcessSignal, ProcessSnapshot, ProcessState};
 
@@ -49,6 +50,11 @@ impl SortColumn {
             Self::DiskIo => "IO/s",
         }
     }
+
+    /// Returns the natural initial sort direction for this column (`false` for PID/name).
+    pub const fn default_descending(self) -> bool {
+        !matches!(self, Self::Pid | Self::Name)
+    }
 }
 
 /// Ordered selectable signals shown in the signal modal.
@@ -76,6 +82,38 @@ pub struct ProcessUiState {
     pub signal_modal: Option<(u32, u64, String, usize)>, // (pid, start_id, name, signal_idx)
     pub table_area: Rect,
     pub header_row: u16,
+}
+
+impl ProcessUiState {
+    /// Selects `col` (reversing direction if already active) and resets scroll to the top.
+    pub fn select_sort(&mut self, col: SortColumn) {
+        if self.sort == col {
+            self.descending = !self.descending;
+        } else {
+            self.sort = col;
+            self.descending = col.default_descending();
+        }
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
+
+    /// Advances to the next sort column with its default direction and resets scroll to the top.
+    pub fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        self.descending = self.sort.default_descending();
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
+
+    /// Reverses the current sort direction and resets scroll to the top.
+    pub fn toggle_sort_order(&mut self) {
+        self.descending = !self.descending;
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
 }
 
 impl Default for ProcessUiState {
@@ -337,16 +375,59 @@ pub fn render(
     for x in chunks[2].x..chunks[2].right() {
         buf[(x, chunks[2].y)].set_char(' ').set_style(hdr_style);
     }
-    let header = format!(
-        " {:>7} {:<10} {:>2} {:>6} {:>6} {:>6} {:>9} {:>7}  {}",
-        "PID", "USER", "S", "CPU%", "MEM%", "RSS", "IO/s", "UP", "COMMAND"
-    );
-    buf.set_string(
-        chunks[2].x,
-        chunks[2].y,
-        truncate_ellipsis(&header, chunks[2].width as usize),
-        hdr_style,
-    );
+    let active_hdr_style = if theme.no_color {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED)
+    } else {
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    };
+    let col_style = |col: SortColumn| {
+        if ui.sort == col {
+            active_hdr_style
+        } else {
+            hdr_style
+        }
+    };
+    let pid_lbl = if ui.sort == SortColumn::Pid {
+        format!("{:>7}", format!("PID{arrow}"))
+    } else {
+        format!("{:>7}", "PID")
+    };
+    let cpu_lbl = if ui.sort == SortColumn::Cpu {
+        format!("{:>6}", format!("CPU%{arrow}"))
+    } else {
+        format!("{:>6}", "CPU%")
+    };
+    let mem_lbl = if ui.sort == SortColumn::Memory {
+        format!("{:>6}", format!("MEM%{arrow}"))
+    } else {
+        format!("{:>6}", "MEM%")
+    };
+    let io_lbl = if ui.sort == SortColumn::DiskIo {
+        format!("{:>9}", format!("IO/s{arrow}"))
+    } else {
+        format!("{:>9}", "IO/s")
+    };
+    let cmd_lbl = if ui.sort == SortColumn::Name {
+        format!("COMMAND {arrow}")
+    } else {
+        "COMMAND".to_string()
+    };
+    let header = Line::from(vec![
+        Span::styled(" ", hdr_style),
+        Span::styled(pid_lbl, col_style(SortColumn::Pid)),
+        Span::styled(format!(" {:<10} {:>2} ", "USER", "S"), hdr_style),
+        Span::styled(cpu_lbl, col_style(SortColumn::Cpu)),
+        Span::styled(" ", hdr_style),
+        Span::styled(mem_lbl, col_style(SortColumn::Memory)),
+        Span::styled(format!(" {:>6} ", "RSS"), hdr_style),
+        Span::styled(io_lbl, col_style(SortColumn::DiskIo)),
+        Span::styled(format!(" {:>7}  ", "UP"), hdr_style),
+        Span::styled(cmd_lbl, col_style(SortColumn::Name)),
+    ]);
+    buf.set_line(chunks[2].x, chunks[2].y, &header, chunks[2].width);
 
     // Process rows.
     let body = chunks[3];
@@ -669,5 +750,51 @@ mod tests {
         let filtered = build_display_rows(&procs, &ui);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].proc.pid, 20);
+    }
+
+    #[test]
+    fn sort_helpers_toggle_order_apply_defaults_and_reset_scroll() {
+        let mut ui = ProcessUiState {
+            selected: 12,
+            scroll: 8,
+            selected_pid: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(ui.sort, SortColumn::Cpu);
+        assert!(ui.descending);
+
+        // Selecting active column reverses direction and resets position.
+        ui.select_sort(SortColumn::Cpu);
+        assert_eq!(ui.sort, SortColumn::Cpu);
+        assert!(!ui.descending);
+        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+
+        // Selecting PID uses ascending default, repeating reverses to descending.
+        ui.selected = 5;
+        ui.scroll = 3;
+        ui.selected_pid = Some(99);
+        ui.select_sort(SortColumn::Pid);
+        assert_eq!(ui.sort, SortColumn::Pid);
+        assert!(!ui.descending);
+        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+        ui.select_sort(SortColumn::Pid);
+        assert!(ui.descending);
+
+        // Cycling advances column with its natural default and resets position.
+        ui.selected = 4;
+        ui.scroll = 2;
+        ui.selected_pid = Some(7);
+        ui.cycle_sort();
+        assert_eq!(ui.sort, SortColumn::Name);
+        assert!(!ui.descending);
+        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+
+        // Explicit order toggle reverses direction and resets position.
+        ui.selected = 9;
+        ui.scroll = 6;
+        ui.selected_pid = Some(11);
+        ui.toggle_sort_order();
+        assert!(ui.descending);
+        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
     }
 }

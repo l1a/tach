@@ -3,12 +3,15 @@
 
 //! Background live-telemetry collector thread publishing immutable snapshots to the UI.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use retch_sysinfo::{LiveCollector, LiveMask, LiveOptions, LiveSnapshot, StaticHardware};
+use retch_sysinfo::{
+    GpuLiveSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, StaticHardware,
+};
 
 use crate::history::{GraphScroll, TelemetryHistory};
 
@@ -134,6 +137,7 @@ fn collector_loop(
     let mut active_tab = 0usize;
     let mut last_slow_at = Instant::now();
     let mut last_sample_at = initial.last_sample_at;
+    let mut gpu_empty_grace: HashMap<String, u8> = HashMap::new();
 
     loop {
         let target = if first_warm_pending {
@@ -223,7 +227,10 @@ fn collector_loop(
         }
 
         let fresh = collector.sample_masked(mask);
-        let merged = merge_snapshot(&last_snapshot, fresh);
+        let mut merged = merge_snapshot(&last_snapshot, fresh);
+        if let Some(ref mut gpus) = merged.gpus {
+            stabilize_gpus(last_snapshot.gpus.as_deref(), gpus, &mut gpu_empty_grace);
+        }
         record_history(&mut history, &merged);
         last_snapshot = merged.clone();
         let sample_time = Instant::now();
@@ -337,6 +344,48 @@ fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot 
     fresh
 }
 
+fn is_empty_active_gpu(gpu: &GpuLiveSnapshot) -> bool {
+    !gpu.suspended
+        && gpu.util_pct.is_none()
+        && gpu.mem_util_pct.is_none()
+        && gpu.vram_used_bytes.is_none()
+        && gpu.temp_c.is_none()
+        && gpu.power_watts.is_none()
+        && gpu.clock_mhz.is_none()
+        && gpu.mem_clock_mhz.is_none()
+        && gpu.fan_rpm.is_none()
+        && gpu.engines.is_empty()
+}
+
+/// Bridges a single-tick empty active GPU frame (such as first wake tick while `fdinfo`
+/// re-warms) without sticking permanently on adapters that genuinely expose no live counters.
+fn stabilize_gpus(
+    prev: Option<&[GpuLiveSnapshot]>,
+    fresh: &mut [GpuLiveSnapshot],
+    empty_grace: &mut HashMap<String, u8>,
+) {
+    for g in fresh.iter_mut() {
+        let key = format!("{}:{}", g.card_id.as_deref().unwrap_or(""), g.name);
+        if !is_empty_active_gpu(g) {
+            empty_grace.remove(&key);
+            continue;
+        }
+        let prev_gpu = prev.and_then(|list| {
+            list.iter()
+                .find(|p| p.card_id == g.card_id && p.name == g.name)
+        });
+        if let Some(p) = prev_gpu
+            && (p.suspended || !is_empty_active_gpu(p))
+        {
+            let count = empty_grace.entry(key).or_insert(0);
+            if *count < 1 {
+                *count += 1;
+                *g = p.clone();
+            }
+        }
+    }
+}
+
 pub fn record_history(history: &mut TelemetryHistory, snap: &LiveSnapshot) {
     if let Some(ref cpu) = snap.cpu {
         history.push_cpu(cpu);
@@ -358,5 +407,46 @@ pub fn record_history(history: &mut TelemetryHistory, snap: &LiveSnapshot) {
     }
     if let Some(ref sensors) = snap.sensors {
         history.push_sensors(sensors);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_gpu(name: &str, suspended: bool, util_pct: Option<u32>) -> GpuLiveSnapshot {
+        let mut g = GpuLiveSnapshot::default();
+        g.name = name.to_string();
+        g.card_id = Some("card1".to_string());
+        g.vendor = Some("Intel".to_string());
+        g.suspended = suspended;
+        g.util_pct = util_pct;
+        g
+    }
+
+    #[test]
+    fn stabilize_gpus_bridges_single_empty_transition_without_sticking() {
+        let mut grace = HashMap::new();
+        let active_prev = vec![mk_gpu("Intel Iris Xe", false, Some(24))];
+
+        // First empty active tick holds previous active GPU.
+        let mut tick1 = vec![mk_gpu("Intel Iris Xe", false, None)];
+        stabilize_gpus(Some(&active_prev), &mut tick1, &mut grace);
+        assert_eq!(tick1[0].util_pct, Some(24));
+
+        // Second consecutive empty active tick is allowed through so truly empty GPUs don't stick.
+        let mut tick2 = vec![mk_gpu("Intel Iris Xe", false, None)];
+        stabilize_gpus(Some(&tick1), &mut tick2, &mut grace);
+        assert_eq!(tick2[0].util_pct, None);
+
+        // Real data clears grace so a future single-tick wake glitch is bridged again.
+        let mut tick3 = active_prev.clone();
+        stabilize_gpus(Some(&tick2), &mut tick3, &mut grace);
+        assert!(grace.is_empty());
+
+        let susp_prev = vec![mk_gpu("Intel Iris Xe", true, None)];
+        let mut wake_empty = vec![mk_gpu("Intel Iris Xe", false, None)];
+        stabilize_gpus(Some(&susp_prev), &mut wake_empty, &mut grace);
+        assert!(wake_empty[0].suspended);
     }
 }
