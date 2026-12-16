@@ -20,8 +20,7 @@ use crate::format::{
 };
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::widgets::chrome::{
-    draw_section_header, draw_section_header_right, draw_section_header_spans,
-    draw_vertical_scrollbar, format_scroll_badge,
+    draw_section_header, draw_section_header_full, draw_vertical_scrollbar, format_scroll_badge,
 };
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
@@ -619,19 +618,40 @@ pub fn render(
         ])
         .split(area);
 
-    draw_section_header(
-        buf,
-        chunks[0],
-        "Processes",
-        &format!(
-            "{}/{}  sort {} {arrow}  [{mode}]",
-            rows.len(),
-            procs.len(),
-            ui.sort.label()
-        ),
-        theme.accent,
-        theme,
+    let body = chunks[3];
+    ui.table_area = body;
+    let visible = body.height as usize;
+    let max_scroll = rows.len().saturating_sub(visible);
+    if ui.selected < ui.scroll {
+        ui.scroll = ui.selected;
+    } else if visible > 0 && ui.selected >= ui.scroll + visible {
+        ui.scroll = ui.selected + 1 - visible;
+    }
+    ui.scroll = ui.scroll.min(max_scroll);
+
+    let has_scroll = rows.len() > visible && visible > 0;
+    let metric = format!(
+        "{}/{}  sort {} {arrow}  [{mode}]",
+        rows.len(),
+        procs.len(),
+        ui.sort.label()
     );
+    if let Some(badge) = has_scroll
+        .then(|| format_scroll_badge(ui.scroll, visible, rows.len()))
+        .flatten()
+    {
+        draw_section_header_full(
+            buf,
+            chunks[0],
+            "Processes",
+            &[(&metric, theme.accent)],
+            &[(&badge, theme.accent)],
+            theme.accent,
+            theme,
+        );
+    } else {
+        draw_section_header(buf, chunks[0], "Processes", &metric, theme.accent, theme);
+    }
 
     if filter_h > 0 {
         let prompt = if ui.filter_active {
@@ -746,22 +766,7 @@ pub fn render(
     buf.set_line(chunks[2].x, chunks[2].y, &header, chunks[2].width);
 
     // Process rows.
-    let body = chunks[3];
-    ui.table_area = body;
-    let visible = body.height as usize;
-    let max_scroll = rows.len().saturating_sub(visible);
-    if ui.selected < ui.scroll {
-        ui.scroll = ui.selected;
-    } else if visible > 0 && ui.selected >= ui.scroll + visible {
-        ui.scroll = ui.selected + 1 - visible;
-    }
-    ui.scroll = ui.scroll.min(max_scroll);
-
-    let has_scroll = rows.len() > visible && visible > 0;
     let row_area = if has_scroll {
-        if let Some(badge) = format_scroll_badge(ui.scroll, visible, rows.len()) {
-            draw_section_header_right(buf, chunks[0], &[(&badge, theme.accent)], theme);
-        }
         Rect::new(body.x, body.y, body.width.saturating_sub(2), body.height)
     } else {
         body
@@ -1045,27 +1050,31 @@ fn render_full_inspector(
     };
     let state_str = format!("{} ", process_state_label(p.state));
     let meta_str = format!("{} thr  up {}", p.threads, format_duration(p.uptime_secs));
-    draw_section_header_spans(
-        buf,
-        header_area,
-        &format!(
-            "Inspector — PID {} ({})",
-            p.pid,
-            truncate_ellipsis(&p.name, 20)
-        ),
-        &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
-        theme.accent,
-        theme,
+    let title = format!(
+        "Inspector — PID {} ({})",
+        p.pid,
+        truncate_ellipsis(&p.name, 20)
     );
     if let Some(badge) = format_scroll_badge(ui.inspector_scroll, visible, total) {
-        draw_section_header_right(
+        draw_section_header_full(
             buf,
             header_area,
+            &title,
+            &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
             &[(&badge, theme.accent), ("  [Esc/i]", theme.fg_dim)],
+            theme.accent,
             theme,
         );
     } else {
-        draw_section_header_right(buf, header_area, &[("[Esc/i]", theme.fg_dim)], theme);
+        draw_section_header_full(
+            buf,
+            header_area,
+            &title,
+            &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
+            &[("[Esc/i]", theme.fg_dim)],
+            theme.accent,
+            theme,
+        );
     }
 
     for (row_off, entry) in lines

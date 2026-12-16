@@ -16,7 +16,7 @@ use crate::format::{format_bit_rate, format_bytes, format_pct, format_rate, trun
 use crate::ui::theme::Theme;
 use crate::ui::widgets::braille_wave::{DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{
-    draw_section_header, draw_section_header_right, draw_section_header_spans,
+    draw_section_header, draw_section_header_full, draw_section_header_spans,
     draw_vertical_scrollbar, format_scroll_badge,
 };
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
@@ -283,9 +283,12 @@ pub fn render(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_pane_scroll_badge(
+fn draw_io_pane_header(
     buf: &mut Buffer,
     header_area: Rect,
+    title: &str,
+    subtitle: &str,
+    accent: ratatui::style::Color,
     offset: usize,
     visible: usize,
     total: usize,
@@ -294,13 +297,27 @@ fn draw_pane_scroll_badge(
     theme: &Theme,
 ) {
     let Some(badge) = format_scroll_badge(offset, visible, total) else {
+        draw_section_header(buf, header_area, title, subtitle, accent, theme);
         return;
     };
-    if multi_overflow && is_focused {
-        draw_section_header_right(
+    let focused_dot = multi_overflow && is_focused;
+    let right_w = usize::from(focused_dot) * 2 + badge.chars().count();
+    let keep_subtitle = !subtitle.is_empty()
+        && 2 + title.chars().count() + 2 + subtitle.chars().count() + 2 + right_w
+            <= usize::from(header_area.width);
+    let metrics: Vec<(&str, ratatui::style::Color)> = if keep_subtitle {
+        vec![(subtitle, accent)]
+    } else {
+        Vec::new()
+    };
+    if focused_dot {
+        draw_section_header_full(
             buf,
             header_area,
+            title,
+            &metrics,
             &[("● ", theme.accent), (&badge, theme.accent)],
+            accent,
             theme,
         );
     } else {
@@ -309,7 +326,15 @@ fn draw_pane_scroll_badge(
         } else {
             theme.accent
         };
-        draw_section_header_right(buf, header_area, &[(&badge, color)], theme);
+        draw_section_header_full(
+            buf,
+            header_area,
+            title,
+            &metrics,
+            &[(&badge, color)],
+            accent,
+            theme,
+        );
     }
 }
 
@@ -377,17 +402,12 @@ fn render_disk_side(
     }
     .render(chunks[1], buf);
 
-    draw_section_header(
+    draw_io_pane_header(
         buf,
         chunks[2],
         "Devices",
         "IOPS / Busy",
         theme.disk_w,
-        theme,
-    );
-    draw_pane_scroll_badge(
-        buf,
-        chunks[2],
         io_ui.disk_scroll,
         disk_visible,
         disks.len(),
@@ -474,10 +494,12 @@ fn render_disk_side(
         );
     }
 
-    draw_section_header(buf, chunks[4], "Filesystems", "", theme.accent, theme);
-    draw_pane_scroll_badge(
+    draw_io_pane_header(
         buf,
         chunks[4],
+        "Filesystems",
+        "",
+        theme.accent,
         io_ui.fs_scroll,
         fs_visible,
         fses.len(),
@@ -613,17 +635,12 @@ fn render_net_side(
     }
     .render(chunks[1], buf);
 
-    draw_section_header(
+    draw_io_pane_header(
         buf,
         chunks[2],
         "Interfaces",
         "State / Rate / Packets",
         theme.net_tx,
-        theme,
-    );
-    draw_pane_scroll_badge(
-        buf,
-        chunks[2],
         io_ui.net_scroll,
         net_visible,
         net_ordered.len(),

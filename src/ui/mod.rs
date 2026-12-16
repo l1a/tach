@@ -2696,4 +2696,92 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn scroll_badges_never_overwrite_headers_at_80x24() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut state = sample_state();
+        state.snapshot.net_io = Some(
+            (0..15u32)
+                .map(|i| {
+                    let mut n = retch_sysinfo::NetIoSnapshot::default();
+                    n.interface = format!("eth{i:02}");
+                    n.is_up = true;
+                    n
+                })
+                .collect(),
+        );
+        state.snapshot.processes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "pid": 4200, "ppid": 1, "uid": 1000, "user": "alice",
+                "name": "very-long-process-name", "cmdline": "/usr/bin/very-long-process-name",
+                "state": "Running", "cpu_pct": 37.5, "mem_rss_bytes": 100_000_000,
+                "mem_virt_bytes": 200_000_000, "mem_pct": 1.0,
+                "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 4, "nice": 0, "uptime_secs": 3600, "start_id": 42000
+            }))
+            .unwrap(),
+        ]);
+
+        // 4 Net/Disk at 80x24 drops the decorative subtitle rather than overwriting "Packets".
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut ui = UiState {
+            active_tab: 3,
+            mirrored: true,
+            ..Default::default()
+        };
+        term.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let net_hdr: String = (0..40)
+            .map(|x| term.backend().buffer()[(x, ui.io_ui.net_area.y)].symbol())
+            .collect();
+        assert!(
+            net_hdr.starts_with("▎ Interfaces ─"),
+            "expected clean rule after title on 80x24 Interfaces: {net_hdr:?}"
+        );
+        assert!(
+            net_hdr.contains("/15 ↓") && !net_hdr.contains("Pac "),
+            "badge overwrote subtitle on 80x24 Interfaces: {net_hdr:?}"
+        );
+
+        // 5 Processes Inspector at 80x24 keeps title, badge, and [Esc/i] separated without overlap.
+        ui.active_tab = 4;
+        ui.proc_ui.show_inspector = true;
+        term.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let insp_hdr_y = ui.proc_ui.inspector_area.y - 1;
+        let insp_hdr: String = (0..80)
+            .map(|x| term.backend().buffer()[(x, insp_hdr_y)].symbol())
+            .collect();
+        assert!(
+            insp_hdr.contains("Inspector — PID 4200")
+                && insp_hdr.contains('↓')
+                && insp_hdr.ends_with("[Esc/i]"),
+            "unexpected 80x24 inspector header: {insp_hdr:?}"
+        );
+        assert!(
+            insp_hdr.contains("… ") || insp_hdr.contains("─ "),
+            "expected clean separator before inspector right badge: {insp_hdr:?}"
+        );
+    }
 }
