@@ -130,7 +130,8 @@ pub struct ProcessUiState {
 }
 
 impl ProcessUiState {
-    /// Selects `col` (reversing direction if already active) and resets scroll to the top.
+    /// Selects `col` (reversing direction if already active), resetting scroll to the top in
+    /// table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn select_sort(&mut self, col: SortColumn) {
         if self.sort == col {
             self.descending = !self.descending;
@@ -138,39 +139,39 @@ impl ProcessUiState {
             self.sort = col;
             self.descending = col.default_descending();
         }
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
-        self.inspector_scroll = 0;
+        self.reset_after_sort();
     }
 
-    /// Advances to the next sort column with its default direction and resets scroll to the top.
+    /// Advances to the next sort column with its default direction, resetting scroll to the top
+    /// in table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn cycle_sort(&mut self) {
         self.sort = self.sort.next();
         self.descending = self.sort.default_descending();
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
-        self.inspector_scroll = 0;
+        self.reset_after_sort();
     }
 
-    /// Steps to the previous sort column with its default direction and resets scroll to the top.
+    /// Steps to the previous sort column with its default direction, resetting scroll to the top
+    /// in table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn cycle_sort_prev(&mut self) {
         self.sort = self.sort.prev();
         self.descending = self.sort.default_descending();
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
-        self.inspector_scroll = 0;
+        self.reset_after_sort();
     }
 
-    /// Reverses the current sort direction and resets scroll to the top.
+    /// Reverses the current sort direction, resetting scroll to the top in table view while
+    /// preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn toggle_sort_order(&mut self) {
         self.descending = !self.descending;
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
-        self.inspector_scroll = 0;
+        self.reset_after_sort();
+    }
+
+    fn reset_after_sort(&mut self) {
+        if !self.show_inspector {
+            self.selected = 0;
+            self.scroll = 0;
+            self.selected_pid = None;
+            self.inspector_scroll = 0;
+        }
     }
 }
 
@@ -1905,6 +1906,24 @@ mod tests {
             (ui.selected, ui.scroll, ui.selected_pid, ui.inspector_scroll),
             (0, 0, None, 0)
         );
+
+        // When the Process Inspector is open, sorting preserves selected_pid and inspector_scroll.
+        ui.show_inspector = true;
+        ui.selected = 4;
+        ui.selected_pid = Some(4200);
+        ui.inspector_scroll = 9;
+        ui.select_sort(SortColumn::Memory);
+        assert_eq!(ui.sort, SortColumn::Memory);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+        ui.cycle_sort();
+        assert_eq!(ui.sort, SortColumn::DiskIo);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+        ui.cycle_sort_prev();
+        assert_eq!(ui.sort, SortColumn::Memory);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+        ui.toggle_sort_order();
+        assert!(!ui.descending);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
     }
 
     #[test]

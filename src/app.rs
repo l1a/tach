@@ -735,9 +735,7 @@ fn handle_key(
         }
         KeyCode::Left => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
-                ui.proc_ui.selected_pid = None;
-                ui.proc_ui.inspector_scroll = 0;
+                step_inspected_process(ui, state, -1);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.cycle_sort_prev();
             } else if ui.active_tab == 3 {
@@ -746,24 +744,14 @@ fn handle_key(
         }
         KeyCode::Char('[') => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
-                ui.proc_ui.selected_pid = None;
-                ui.proc_ui.inspector_scroll = 0;
+                step_inspected_process(ui, state, -1);
             } else if ui.active_tab == 3 {
                 ui.io_ui.focus_prev();
             }
         }
         KeyCode::Right => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                let max_idx = state
-                    .snapshot
-                    .processes
-                    .as_deref()
-                    .map(|p| build_display_rows(p, &ui.proc_ui).len().saturating_sub(1))
-                    .unwrap_or(0);
-                ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1).min(max_idx);
-                ui.proc_ui.selected_pid = None;
-                ui.proc_ui.inspector_scroll = 0;
+                step_inspected_process(ui, state, 1);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.cycle_sort();
             } else if ui.active_tab == 3 {
@@ -772,15 +760,7 @@ fn handle_key(
         }
         KeyCode::Char(']') => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                let max_idx = state
-                    .snapshot
-                    .processes
-                    .as_deref()
-                    .map(|p| build_display_rows(p, &ui.proc_ui).len().saturating_sub(1))
-                    .unwrap_or(0);
-                ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1).min(max_idx);
-                ui.proc_ui.selected_pid = None;
-                ui.proc_ui.inspector_scroll = 0;
+                step_inspected_process(ui, state, 1);
             } else if ui.active_tab == 3 {
                 ui.io_ui.focus_next();
             }
@@ -843,6 +823,30 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+fn step_inspected_process(ui: &mut UiState, state: &TelemetryState, delta: isize) {
+    let Some(procs) = state.snapshot.processes.as_deref() else {
+        return;
+    };
+    let rows = build_display_rows(procs, &ui.proc_ui);
+    if rows.is_empty() {
+        return;
+    }
+    let max_idx = rows.len() - 1;
+    let cur = ui
+        .proc_ui
+        .selected_pid
+        .and_then(|pid| rows.iter().position(|r| r.proc.pid == pid))
+        .unwrap_or_else(|| ui.proc_ui.selected.min(max_idx));
+    let next = if delta < 0 {
+        cur.saturating_sub(delta.unsigned_abs())
+    } else {
+        cur.saturating_add(delta as usize).min(max_idx)
+    };
+    ui.proc_ui.selected = next;
+    ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
+    ui.proc_ui.inspector_scroll = 0;
 }
 
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -1315,11 +1319,13 @@ mod tests {
         send(&mut ui, KeyCode::Left, KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.selected, 0);
 
-        // Sorting works while inspector is open and resets inspector scroll.
+        // Sorting works while inspector is open and preserves inspected PID & scroll position.
+        ui.proc_ui.selected_pid = Some(10);
         ui.proc_ui.inspector_scroll = 6;
         send(&mut ui, KeyCode::Char('s'), KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.sort, SortColumn::Memory);
-        assert_eq!(ui.proc_ui.inspector_scroll, 0);
+        assert_eq!(ui.proc_ui.selected_pid, Some(10));
+        assert_eq!(ui.proc_ui.inspector_scroll, 6);
         send(&mut ui, KeyCode::Char('>'), KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.sort, SortColumn::DiskIo);
         send(&mut ui, KeyCode::Char('<'), KeyModifiers::NONE);
@@ -1328,12 +1334,16 @@ mod tests {
         assert_eq!(ui.proc_ui.sort, SortColumn::Cpu);
         send(&mut ui, KeyCode::Char('r'), KeyModifiers::NONE);
         assert!(!ui.proc_ui.descending);
+        assert_eq!(ui.proc_ui.selected_pid, Some(10));
+        assert_eq!(ui.proc_ui.inspector_scroll, 6);
         send(&mut ui, KeyCode::Char('u'), KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.sort, SortColumn::User);
         send(&mut ui, KeyCode::Char('U'), KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.sort, SortColumn::Uptime);
         send(&mut ui, KeyCode::Char('d'), KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.sort, SortColumn::DiskIo);
+        assert_eq!(ui.proc_ui.selected_pid, Some(10));
+        assert_eq!(ui.proc_ui.inspector_scroll, 6);
     }
 
     #[test]
