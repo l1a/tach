@@ -95,7 +95,17 @@ pub fn render_frame(
         ),
         4 => {
             let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
-            views::processes::render(buf, content, procs, &mut ui.proc_ui, theme);
+            views::processes::render(
+                buf,
+                content,
+                procs,
+                state.inspected_detail.as_ref(),
+                state.inspected_target,
+                &mut ui.proc_ui,
+                &mut ui.bar_anims,
+                now,
+                theme,
+            );
         }
         5 => views::sensors::render(
             buf,
@@ -114,6 +124,15 @@ pub fn render_frame(
     }
 
     let hints: &[(&str, &str)] = match ui.active_tab {
+        4 if ui.proc_ui.show_inspector => &[
+            ("Esc/i", "Close"),
+            ("↑/↓ j/k", "Process"),
+            ("PgUp/PgDn", "Scroll"),
+            ("K", "Signal"),
+            ("Space", "Pause"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
         4 => &[
             ("1-6", "Tabs"),
             ("/", "Filter"),
@@ -218,6 +237,8 @@ mod tests {
             sample_interval: Duration::from_secs(1),
             sample_count: 2,
             paused: false,
+            inspected_target: None,
+            inspected_detail: None,
         }
     }
 
@@ -584,8 +605,10 @@ mod tests {
     #[test]
     fn net_dual_wave_plots_tx_upper_and_rx_lower() {
         let mut state = sample_state();
-        state.history.net_tx_total.push(4096.0);
-        state.history.net_rx_total.push(8192.0);
+        state.history.net_tx_total.push(4_096.0);
+        state.history.net_rx_total.push(8_192.0);
+        state.history.disk_read_total.push(16_384.0);
+        state.history.disk_write_total.push(8_192.0);
         let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
 
@@ -610,19 +633,19 @@ mod tests {
                 .unwrap();
             let buf = terminal.backend().buffer();
             let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
-            let x_range = if tab == 0 { 0..60 } else { 60..120 };
-            let slice_text =
-                |y: u16| -> String { x_range.clone().map(|x| buf[(x, y)].symbol()).collect() };
+            let net_slice = |y: u16| -> String { (0..60).map(|x| buf[(x, y)].symbol()).collect() };
+            let disk_slice =
+                |y: u16| -> String { (60..120).map(|x| buf[(x, y)].symbol()).collect() };
 
             let tx_y = (0..40)
-                .find(|&y| slice_text(y).contains("TX│"))
-                .unwrap_or_else(|| panic!("TX tag missing on tab {tab}"));
+                .find(|&y| net_slice(y).contains("TX│"))
+                .unwrap_or_else(|| panic!("TX tag missing on left half of tab {tab}"));
             let rx_y = (0..40)
-                .find(|&y| slice_text(y).contains("RX│"))
-                .unwrap_or_else(|| panic!("RX tag missing on tab {tab}"));
+                .find(|&y| net_slice(y).contains("RX│"))
+                .unwrap_or_else(|| panic!("RX tag missing on left half of tab {tab}"));
             let div_y = (0..40)
-                .find(|&y| slice_text(y).contains("0┼"))
-                .unwrap_or_else(|| panic!("0┼ divider missing on tab {tab}"));
+                .find(|&y| net_slice(y).contains("0┼"))
+                .unwrap_or_else(|| panic!("Net 0┼ divider missing on left half of tab {tab}"));
             assert!(
                 tx_y < div_y && div_y < rx_y,
                 "expected TX ({tx_y}) above 0┼ ({div_y}) above RX ({rx_y}) on tab {tab}"
@@ -633,6 +656,31 @@ mod tests {
             let rx_col = rx_line[..rx_line.find("RX│").unwrap()].chars().count() as u16;
             assert_eq!(buf[(tx_col, tx_y)].fg, theme.net_tx);
             assert_eq!(buf[(rx_col, rx_y)].fg, theme.net_rx);
+
+            let net_txt: String = (0..40).map(net_slice).collect();
+            assert!(
+                net_txt.contains("bps") || net_txt.contains("Kbps") || net_txt.contains("Mbps"),
+                "expected bit-rate units on Net side of tab {tab}: {net_txt}"
+            );
+
+            let r_y = (0..40)
+                .find(|&y| disk_slice(y).contains("READ│"))
+                .unwrap_or_else(|| panic!("READ tag missing on right half of tab {tab}"));
+            let w_y = (0..40)
+                .find(|&y| disk_slice(y).contains("WRITE│"))
+                .unwrap_or_else(|| panic!("WRITE tag missing on right half of tab {tab}"));
+            let d_div_y = (0..40)
+                .find(|&y| disk_slice(y).contains("0┼"))
+                .unwrap_or_else(|| panic!("Disk 0┼ divider missing on right half of tab {tab}"));
+            assert!(
+                r_y < d_div_y && d_div_y < w_y,
+                "expected READ ({r_y}) above 0┼ ({d_div_y}) above WRITE ({w_y}) on tab {tab}"
+            );
+            let disk_txt: String = (0..40).map(disk_slice).collect();
+            assert!(
+                disk_txt.contains("B/s") || disk_txt.contains("K/s") || disk_txt.contains("M/s"),
+                "expected byte-rate units on Disk side of tab {tab}"
+            );
         }
     }
 
@@ -1359,14 +1407,14 @@ mod tests {
         }
         state.snapshot.load_avg = None;
 
-        // Sensors: macOS duplicate chip==label with session peak + Linux real threshold.
+        // Sensors: macOS duplicate chip==label (high_c None upstream in retch-sysinfo 0.3.4+) + Linux real threshold.
         let mut sensors = retch_sysinfo::SensorsSnapshot::default();
         let mut mac_t = retch_sysinfo::TempReading::default();
         mac_t.chip = "gas gauge battery".to_string();
         mac_t.label = "gas gauge battery".to_string();
         mac_t.category = SensorCategory::Battery;
         mac_t.temp_c = 23.8;
-        mac_t.high_c = Some(23.8);
+        mac_t.high_c = None;
         let mut linux_t = retch_sysinfo::TempReading::default();
         linux_t.chip = "coretemp".to_string();
         linux_t.label = "Core 0".to_string();
@@ -1377,20 +1425,18 @@ mod tests {
         sensors.temperatures = vec![linux_t, mac_t];
         state.snapshot.sensors = Some(sensors);
 
-        // Disk/Net: duplicate APFS Data mount + noisy idle virtual interfaces.
+        // Net/Disk: upstream-deduplicated filesystems + noisy idle virtual interfaces.
         let mut fs_root = retch_sysinfo::FilesystemSnapshot::default();
         fs_root.mount_point = "/".to_string();
         fs_root.device = "Macintosh HD".to_string();
         fs_root.fs_type = "apfs".to_string();
         fs_root.total_bytes = 1_000_000_000;
-        let mut fs_data = fs_root.clone();
-        fs_data.mount_point = "/System/Volumes/Data".to_string();
         let mut fs_ext = retch_sysinfo::FilesystemSnapshot::default();
         fs_ext.mount_point = "/Volumes/Ext".to_string();
         fs_ext.device = "Ext".to_string();
         fs_ext.fs_type = "apfs".to_string();
         fs_ext.total_bytes = 2_000_000_000;
-        state.snapshot.filesystems = Some(vec![fs_root, fs_data, fs_ext]);
+        state.snapshot.filesystems = Some(vec![fs_root, fs_ext]);
 
         let mk_net = |name: &str, act: bool, up: bool, spd: Option<u64>, rx: u64, tx: u64| {
             let mut n = retch_sysinfo::NetIoSnapshot::default();
@@ -1768,5 +1814,325 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn expanded_process_inspector_renders_all_cards_scrolls_and_rejects_stale_detail() {
+        let mut state = sample_state();
+        let procs: Vec<retch_sysinfo::ProcessSnapshot> = serde_json::from_value(serde_json::json!([
+            {
+                "pid": 1, "ppid": 0, "uid": 0, "user": "root", "name": "systemd",
+                "cmdline": "/usr/lib/systemd/systemd", "state": "Sleeping",
+                "cpu_pct": 0.2, "mem_rss_bytes": 12_582_912, "mem_virt_bytes": 100_000_000,
+                "mem_pct": 0.1, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 1, "nice": 0, "uptime_secs": 3600, "start_id": 10
+            },
+            {
+                "pid": 420, "ppid": 1, "uid": 1000, "user": "alice", "name": "worker",
+                "cmdline": "/usr/bin/worker --mode fast --threads 4 --config /etc/worker/prod.toml --extra long-value-that-wraps-cleanly",
+                "state": "Running",
+                "cpu_pct": 37.5, "mem_rss_bytes": 268_435_456, "mem_virt_bytes": 1_073_741_824,
+                "mem_pct": 1.6, "disk_read_bytes_per_sec": 4096.0, "disk_write_bytes_per_sec": 8192.0,
+                "threads": 4, "nice": -2, "uptime_secs": 125, "start_id": 4200
+            },
+            {
+                "pid": 421, "ppid": 420, "uid": 1000, "user": "alice", "name": "subtask",
+                "cmdline": "/usr/bin/subtask", "state": "Sleeping",
+                "cpu_pct": 5.5, "mem_rss_bytes": 67_108_864, "mem_virt_bytes": 200_000_000,
+                "mem_pct": 0.4, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 2, "nice": 0, "uptime_secs": 90, "start_id": 4210
+            }
+        ]))
+        .expect("process list fixture");
+        state.snapshot.processes = Some(procs);
+
+        let mut detail = retch_sysinfo::ProcessDetail::default();
+        detail.pid = 420;
+        detail.ppid = 1;
+        detail.start_id = 4200;
+        detail.pgid = Some(420);
+        detail.sid = Some(420);
+        detail.uid = Some(1000);
+        detail.gid = Some(1000);
+        detail.group = Some("alice".to_string());
+        detail.tty = Some("pts/3".to_string());
+        detail.cgroup = Some("/user.slice/app.scope".to_string());
+        detail.seccomp = Some("filter".to_string());
+        detail.tracer_pid = Some(999);
+        detail.exe = Some("/usr/bin/worker".to_string());
+        detail.exe_deleted = true;
+        detail.cwd = Some("/home/alice/project".to_string());
+        detail.root = Some("/".to_string());
+        detail.cmdline = Some(
+            "/usr/bin/worker --mode fast --threads 4 --config /etc/worker/prod.toml --extra long-value-that-wraps-cleanly".to_string(),
+        );
+        detail.priority = Some(18);
+        detail.nice = Some(-2);
+        detail.cpu_core = Some(3);
+        detail.cpu_affinity = Some("0-15".to_string());
+        detail.cpu_user_ms = Some(12_400);
+        detail.cpu_system_ms = Some(1_200);
+        detail.voluntary_ctxt_switches = Some(5_000);
+        detail.nonvoluntary_ctxt_switches = Some(320);
+        detail.mem_peak_rss_bytes = Some(300_000_000);
+        detail.mem_anon_bytes = Some(200_000_000);
+        detail.mem_file_bytes = Some(60_000_000);
+        detail.mem_shared_bytes = Some(8_000_000);
+        detail.mem_swap_bytes = Some(0);
+        detail.minor_faults = Some(14_200);
+        detail.major_faults = Some(12);
+        detail.oom_score = Some(250);
+        detail.oom_score_adj = Some(0);
+        detail.io_read_bytes = Some(10_485_760);
+        detail.io_write_bytes = Some(2_097_152);
+        detail.io_rchar_bytes = Some(20_971_520);
+        detail.io_wchar_bytes = Some(4_194_304);
+        detail.io_read_syscalls = Some(1_234);
+        detail.io_write_syscalls = Some(567);
+        detail.open_fds = Some(24);
+        detail.fd_soft_limit = Some(1024);
+        detail.fd_hard_limit = Some(4096);
+        detail.env_count = Some(42);
+        detail.wchan = Some("do_epoll_wait".to_string());
+
+        state.inspected_target = Some((420, 4200));
+        state.inspected_detail = Some(detail);
+
+        let theme = Theme::from_id(ThemeId::None, false);
+        // Two-column layout at 120x36.
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.selected_pid = Some(420);
+        ui.proc_ui.show_inspector = true;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+        for token in [
+            "Identity & Ownership",
+            "Scheduling & CPU",
+            "Memory",
+            "Disk I/O & Open Files",
+            "Process Lineage & Children",
+            "Paths & Command Line",
+            "[deleted]",
+            "systemd (1) › worker (420)",
+            "1 direct · 1 desc",
+            "42 entries",
+            "Esc/i",
+        ] {
+            assert!(full.contains(token), "missing {token:?} in inspector view");
+        }
+        // Scheduling card renders in the right column (x >= 60).
+        let right_half: String = (0..36)
+            .map(|y| (60..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        assert!(right_half.contains("Scheduling & CPU"));
+
+        // Narrow 80x24 uses single-column layout and clamps extreme scroll.
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        ui.proc_ui.inspector_scroll = 9999;
+        narrow
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        assert!(ui.proc_ui.inspector_scroll < 100);
+
+        // Stale detail from a different PID must never be displayed.
+        ui.proc_ui.selected_pid = Some(421);
+        ui.proc_ui.inspector_scroll = 0;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let stale_txt: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!stale_txt.contains("[deleted]"));
+        assert!(!stale_txt.contains("42 entries"));
+    }
+
+    #[test]
+    fn cpu_tab_shows_mini_top_procs_when_space_allows_and_omits_when_tight() {
+        let mut state = sample_state();
+        if let Some(ref mut cpu) = state.snapshot.cpu {
+            let template = cpu.cores[0].clone();
+            cpu.cores = (0..8)
+                .map(|i| {
+                    let mut c = template.clone();
+                    c.id = i;
+                    c
+                })
+                .collect();
+        }
+        let procs: Vec<retch_sysinfo::ProcessSnapshot> = serde_json::from_value(serde_json::json!([
+            {
+                "pid": 100, "ppid": 1, "uid": 1000, "user": "alice", "name": "busy-app",
+                "cmdline": "/usr/bin/busy-app", "state": "Running",
+                "cpu_pct": 45.0, "mem_rss_bytes": 1048576, "mem_virt_bytes": 2097152,
+                "mem_pct": 0.5, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 2, "nice": 0, "uptime_secs": 30, "start_id": 1000
+            }
+        ]))
+        .expect("cpu tab proc fixture");
+        state.snapshot.processes = Some(procs);
+        let theme = Theme::from_id(ThemeId::None, false);
+
+        // 120x36 with 8 cores has ample vertical room -> shows Top Processes.
+        let mut big = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let mut ui = UiState {
+            active_tab: 1,
+            ..Default::default()
+        };
+        big.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let big_txt: String = big
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(big_txt.contains("Top Processes"));
+        assert!(big_txt.contains("Enter: Processes"));
+        assert!(big_txt.contains("busy-app"));
+
+        // 80x24 with 16 cores is too tight -> omits Top Processes cleanly.
+        if let Some(ref mut cpu) = state.snapshot.cpu {
+            let template = cpu.cores[0].clone();
+            cpu.cores = (0..16)
+                .map(|i| {
+                    let mut c = template.clone();
+                    c.id = i;
+                    c
+                })
+                .collect();
+        }
+        let mut small = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        small
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let small_txt: String = small
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!small_txt.contains("Top Processes"));
+    }
+
+    #[test]
+    fn network_headers_show_bit_rates_while_disk_stays_bytes_per_sec() {
+        let mut state = sample_state();
+        state.history.net_tx_total.push(125_000.0); // 1.00 Mbps
+        state.history.net_rx_total.push(1_550_000.0); // 12.4 Mbps
+        state.history.disk_read_total.push(1_048_576.0); // 1.00 MiB/s
+        state.history.disk_write_total.push(2_097_152.0); // 2.00 MiB/s
+        let mut net = retch_sysinfo::NetIoSnapshot::default();
+        net.interface = "eth0".to_string();
+        net.is_up = true;
+        net.is_active = true;
+        net.rx_bytes_per_sec = 1_550_000.0;
+        net.tx_bytes_per_sec = 125_000.0;
+        net.rx_total_bytes = 5_242_880;
+        net.tx_total_bytes = 1_048_576;
+        state.snapshot.net_io = Some(vec![net]);
+        let theme = Theme::from_id(ThemeId::None, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+        for tab in [0usize, 3] {
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let txt: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(txt.contains("1.00 Mbps"), "missing 1.00 Mbps on tab {tab}");
+            assert!(txt.contains("12.4 Mbps"), "missing 12.4 Mbps on tab {tab}");
+            assert!(
+                txt.contains("1.00 MiB/s"),
+                "missing 1.00 MiB/s on tab {tab}"
+            );
+            assert!(
+                txt.contains("2.00 MiB/s"),
+                "missing 2.00 MiB/s on tab {tab}"
+            );
+        }
     }
 }

@@ -30,6 +30,7 @@ pub enum TabArg {
     Cpu,
     #[value(alias = "npu", alias = "gpu-npu")]
     Gpu,
+    #[value(alias = "net", alias = "disk", alias = "net-disk", alias = "disk-net")]
     Io,
     Processes,
     Sensors,
@@ -53,7 +54,7 @@ impl TabArg {
 #[derive(Debug, Clone, Parser)]
 #[command(name = "tach", version, about, long_about = None)]
 pub struct Cli {
-    /// Color theme preset (`catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, `none`), external theme name, or path to a `.toml` theme file.
+    /// Color theme preset (`none` default, `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`), external theme name, or path to a `.toml` theme file.
     #[arg(long, value_name = "THEME")]
     pub theme: Option<String>,
 
@@ -153,5 +154,14 @@ mod tests {
     fn completions_flag_present_in_help() {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("--completions"));
+    }
+
+    #[test]
+    fn tab_cli_accepts_net_disk_aliases() {
+        for alias in ["io", "net", "disk", "net-disk", "disk-net"] {
+            let cli = Cli::try_parse_from(["tach", "--tab", alias])
+                .unwrap_or_else(|e| panic!("failed to parse --tab {alias}: {e}"));
+            assert_eq!(cli.tab, Some(TabArg::Io));
+        }
     }
 }

@@ -11,6 +11,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeId {
     #[default]
+    None,
     CatppuccinMocha,
     TokyoNight,
     Nord,
@@ -18,12 +19,12 @@ pub enum ThemeId {
     RosePine,
     Everforest,
     Ansi,
-    None,
 }
 
 impl ThemeId {
     /// Ordered list used for live cycling with `T`.
     pub const ALL: [Self; 8] = [
+        Self::None,
         Self::CatppuccinMocha,
         Self::TokyoNight,
         Self::Nord,
@@ -31,7 +32,6 @@ impl ThemeId {
         Self::RosePine,
         Self::Everforest,
         Self::Ansi,
-        Self::None,
     ];
 
     /// Short display name for status bars and config files.
@@ -1034,11 +1034,12 @@ mod tests {
 
     #[test]
     fn theme_cycle_visits_all_presets() {
-        let mut cur = ThemeId::CatppuccinMocha;
+        assert_eq!(ThemeId::default(), ThemeId::None);
+        let mut cur = ThemeId::default();
         for _ in 0..ThemeId::ALL.len() {
             cur = cur.next();
         }
-        assert_eq!(cur, ThemeId::CatppuccinMocha);
+        assert_eq!(cur, ThemeId::None);
     }
 
     #[test]

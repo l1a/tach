@@ -13,10 +13,34 @@ use ratatui::widgets::Widget;
 use crate::collector::TelemetryState;
 use crate::format::{format_duration, format_freq_mhz, format_pct, format_watts};
 use crate::ui::theme::Theme;
+use crate::ui::views::dashboard::render_top_procs_table;
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
 use crate::ui::widgets::chrome::draw_section_header;
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
+
+/// Splits the lower `2 CPU` region into `(cores_h, procs_h)` so `Top Processes` appears
+/// only when every logical core fits unclipped plus a 1-row visual gap and `>= 5` rows.
+pub(crate) fn cpu_cores_and_procs_heights(
+    remaining_h: u16,
+    width: u16,
+    core_count: usize,
+) -> (u16, u16) {
+    let max_cols = (width / 21).max(1) as usize;
+    let min_core_rows = if core_count == 0 {
+        0
+    } else {
+        core_count.div_ceil(max_cols) as u16
+    };
+    let required_for_procs = min_core_rows.saturating_add(1).saturating_add(5);
+    if remaining_h < required_for_procs {
+        return (remaining_h, 0);
+    }
+    let avail_procs = remaining_h - min_core_rows - 1;
+    let procs_h = avail_procs.min(10);
+    let cores_h = remaining_h - procs_h - 1;
+    (cores_h, procs_h)
+}
 
 /// Renders the `2 CPU` deep-dive view.
 pub fn render(
@@ -183,7 +207,21 @@ pub fn render(
         state.static_hw.cpu_brand.as_str()
     };
     draw_section_header(buf, chunks[4], "Cores", model, theme.cpu, theme);
-    render_core_grid(buf, chunks[5], &cpu.cores, true, anims, now, theme);
+    let (cores_h, procs_h) =
+        cpu_cores_and_procs_heights(chunks[5].height, chunks[5].width, cpu.cores.len());
+    let cores_area = Rect::new(chunks[5].x, chunks[5].y, chunks[5].width, cores_h);
+    render_core_grid(buf, cores_area, &cpu.cores, true, anims, now, theme);
+    if procs_h >= 5 {
+        let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+        let procs_area = Rect::new(
+            chunks[5].x,
+            chunks[5].y + cores_h + 1,
+            chunks[5].width,
+            procs_h,
+        );
+        let metric = format!("{} active  Enter: Processes", procs.len());
+        render_top_procs_table(buf, procs_area, procs, &metric, theme);
+    }
 }
 
 fn draw_breakdown_col(
@@ -235,5 +273,25 @@ fn draw_breakdown_col(
             &pct_str,
             Style::default().fg(theme.fg),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_cores_and_procs_heights_fits_unclipped_cores_before_procs() {
+        // 80x24 leaves ~7 rows for chunks[5]; 16 cores across 3 cols need 6 rows -> omit Top Procs.
+        assert_eq!(cpu_cores_and_procs_heights(7, 80, 16), (7, 0));
+        // 120x36 leaves ~17 rows; 16 cores across 5 cols need 4 rows -> show capped 10-row table.
+        assert_eq!(cpu_cores_and_procs_heights(17, 120, 16), (6, 10));
+        // 120x36 with 64 cores across 5 cols needs 13 rows -> omit (13 + 1 + 5 = 19 > 17).
+        assert_eq!(cpu_cores_and_procs_heights(17, 120, 64), (17, 0));
+        // 200x55 leaves ~34 rows; 32 cores across 9 cols need 4 rows -> show capped 10-row table.
+        assert_eq!(cpu_cores_and_procs_heights(34, 200, 32), (23, 10));
+        // Zero cores still needs gap + 5 rows.
+        assert_eq!(cpu_cores_and_procs_heights(5, 100, 0), (5, 0));
+        assert_eq!(cpu_cores_and_procs_heights(6, 100, 0), (0, 5));
     }
 }

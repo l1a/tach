@@ -17,13 +17,13 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 # OPTIONS
 
 `--theme` *THEME*
-: Built-in color theme preset (`catppuccin-mocha` default, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, or `none`), an external theme name under `$XDG_CONFIG_HOME/tach/themes/<name>.toml`, or a path to a `.toml` theme file. `none` inherits the terminal's default background and foreground colors while keeping 16-color ANSI accents.
+: Built-in color theme preset (`none` default, `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, or `ansi`), an external theme name under `$XDG_CONFIG_HOME/tach/themes/<name>.toml`, or a path to a `.toml` theme file. `none` inherits the terminal's default background and foreground colors while keeping 16-color ANSI accents.
 
 `-i`, `--interval` *MS*
 : Sampling interval in milliseconds (clamped to `200..=10000`; default `1000`).
 
 `-t`, `--tab` *TAB*
-: Initial tab to display. One of `overview`, `cpu`, `gpu` (aliases `npu`, `gpu-npu`), `io`, `processes`, or `sensors`.
+: Initial tab to display. One of `overview`, `cpu`, `gpu` (aliases `npu`, `gpu-npu`), `io` (aliases `net`, `disk`, `net-disk`, `disk-net`), `processes`, or `sensors`.
 
 `--json`
 : Emit a single warmed JSON telemetry snapshot (`hardware` and `snapshot` keys) to stdout and exit without entering raw terminal mode. Conflicts with `--jsonl`.
@@ -66,7 +66,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 ## Global
 
 `1`–`6`, `Tab`, `Shift-Tab`
-: Switch tabs (`Overview`, `CPU`, `GPU/NPU`, `Disk/Net`, `Processes`, `Sensors`).
+: Switch tabs (`Overview`, `CPU`, `GPU/NPU`, `Net/Disk`, `Processes`, `Sensors`).
 
 `Space`
 : Pause or resume telemetry sampling.
@@ -91,8 +91,8 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 ## Processes Tab (5)
 
-`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home`
-: Move row selection down, up, by page, or to top (mouse click and scroll wheel are also supported).
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home` / `End`
+: Move row selection down, up, by page, or to top/bottom (mouse click and scroll wheel are also supported). When the Process Inspector is open, `j`/`k` step across processes while `PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll inspector details.
 
 `/`
 : Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits).
@@ -110,15 +110,15 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Reverse sort direction.
 
 `i`, `Enter`
-: Toggle the process detail inspector panel.
+: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`).
 
 `K`, `x`
 : Open the PID-reuse-safe signal confirmation modal (`j`/`k` or `Up`/`Down` to choose signal, `Enter` to send, `Esc`/`q` to cancel).
 
 ## Sensors Tab (6)
 
-`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home`
-: Scroll sensor groups down, up, by page, or back to top (mouse scroll wheel is also supported).
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home` / `End`
+: Scroll sensor groups down, up, by page, or back to top/bottom (mouse scroll wheel is also supported).
 
 # CONFIGURATION
 
@@ -130,7 +130,7 @@ By default **tach** reads `$XDG_CONFIG_HOME/tach/config.toml` (typically `~/.con
 - `include_optional` — optional TOML file path or array of paths merged before this file (missing files are skipped silently; invalid files still error)
 - `[colors]` (alias `[custom_theme]`) — optional semantic color overrides (`name`, `base`, and any of `bg`, `surface`, `fg`, `fg_muted`, `fg_dim`, `rule`, `accent`, `cpu`, `cpu_sys`, `cpu_iowait`, `mem_active`, `mem_cached`, `mem_buffers`, `mem_slab`, `mem_zram`, `gpu`, `vram`, `net_rx`, `net_tx`, `disk_r`, `disk_w`, `good`, `warn`, `crit`, `selection_bg`, `selection_fg`)
 - `interval_ms` — integer milliseconds (clamped to `200..=10000`)
-- `tab` — initial tab name or index (`1`–`6`)
+- `tab` — initial tab name or index (`1`–`6`; accepts `net/disk`, `net-disk`, `disk/net`, `disk-net`, `net`, `disk`, `io`)
 - `mirrored` — boolean (`true` for dual-horizon I/O waves)
 - `no_color` — boolean
 - `include_fuse` — boolean

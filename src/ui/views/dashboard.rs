@@ -13,13 +13,13 @@ use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_bytes, format_bytes_compact, format_duration, format_freq_mhz, format_pct, format_rate,
-    format_temp, format_watts, truncate_ellipsis,
+    format_bit_rate, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
+    format_pct, format_rate, format_temp, format_watts, truncate_ellipsis,
 };
 use crate::history::{effective_gpu_util_pct, gpu_series_key};
 use crate::ui::theme::Theme;
 use crate::ui::views::gpu::{EngineRow, engine_ramp, resolve_gpu_engines};
-use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel};
+use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
@@ -565,8 +565,8 @@ fn render_io_band(
     ));
     let rx_now = state.history.net_rx_total.latest().unwrap_or(0.0);
     let tx_now = state.history.net_tx_total.latest().unwrap_or(0.0);
-    let tx_str = format!("↑ {}", format_rate(tx_now));
-    let rx_str = format!("↓ {}", format_rate(rx_now));
+    let tx_str = format!("↑ {}", format_bit_rate(tx_now));
+    let rx_str = format!("↓ {}", format_bit_rate(rx_now));
     draw_section_header_spans(
         buf,
         Rect::new(cols[0].x, cols[0].y, cols[0].width, 1),
@@ -598,6 +598,7 @@ fn render_io_band(
             lower_ramp: theme.net_rx_ramp,
             scroll_frac,
             mirrored,
+            rate_unit: RateUnit::BitsPerSec,
             horizon_secs: horizon,
             axis_style: Style::default().fg(theme.fg_dim),
             divider_style: Style::default().fg(theme.rule),
@@ -650,6 +651,7 @@ fn render_io_band(
             lower_ramp: theme.disk_w_ramp,
             scroll_frac,
             mirrored,
+            rate_unit: RateUnit::BytesPerSec,
             horizon_secs: horizon,
             axis_style: Style::default().fg(theme.fg_dim),
             divider_style: Style::default().fg(theme.rule),
@@ -664,15 +666,27 @@ fn render_io_band(
 
 fn render_top_procs_band(buf: &mut Buffer, area: Rect, state: &TelemetryState, theme: &Theme) {
     let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+    let metric = format!(
+        "{} active  up {}",
+        procs.len(),
+        format_duration(state.snapshot.uptime_secs)
+    );
+    render_top_procs_table(buf, area, procs, &metric, theme);
+}
+
+/// Renders the shared compact `Top Processes` table used by `1 Overview` and `2 CPU`.
+pub(crate) fn render_top_procs_table(
+    buf: &mut Buffer,
+    area: Rect,
+    procs: &[retch_sysinfo::ProcessSnapshot],
+    metric: &str,
+    theme: &Theme,
+) {
     draw_section_header(
         buf,
         Rect::new(area.x, area.y, area.width, 1),
         "Top Processes",
-        &format!(
-            "{} active  up {}",
-            procs.len(),
-            format_duration(state.snapshot.uptime_secs)
-        ),
+        metric,
         theme.accent,
         theme,
     );

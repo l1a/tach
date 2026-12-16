@@ -13,7 +13,7 @@ use crate::ui::theme::Theme;
 const SHORTCUTS: &[(&str, &str)] = &[
     (
         "1 – 6 / Click",
-        "Switch tabs (Overview, CPU, GPU/NPU, Disk/Net, Processes, Sensors)",
+        "Switch tabs (Overview, CPU, GPU/NPU, Net/Disk, Processes, Sensors)",
     ),
     ("Tab / Shift+Tab", "Next / previous tab"),
     ("Space", "Pause / resume live telemetry sampling"),
@@ -32,7 +32,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "↑/↓ j/k PgUp/PgDn",
-        "Scroll / move selection in Processes & Sensors (Home resets)",
+        "Scroll / move selection in Processes, Inspector & Sensors (Home/End)",
     ),
     ("/", "Live filter processes (Esc clears)"),
     ("t", "Toggle process tree / flat view"),
@@ -42,7 +42,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "i / Enter",
-        "Toggle process detail inspector (or jump from Overview)",
+        "Toggle full process inspector (or jump from Overview/CPU)",
     ),
     (
         "K / x",

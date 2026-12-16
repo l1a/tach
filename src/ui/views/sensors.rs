@@ -35,18 +35,10 @@ pub(crate) fn format_sensor_label(chip: &str, label: &str) -> String {
     }
 }
 
-/// Returns a meaningful high-temperature threshold, filtering out non-Linux session peaks.
+/// Returns a meaningful high-temperature threshold (`>= 55°C` finite reading).
 pub(crate) fn effective_high_limit(t: &retch_sysinfo::TempReading) -> Option<f32> {
     let h = t.high_c?;
-    if !h.is_finite() || h < 55.0 {
-        return None;
-    }
-    // Non-Linux `sysinfo::Components` populates `chip == label` and maps session peak to `high_c`
-    // without a critical threshold; reject it so normal readings never appear overheated.
-    if t.crit_c.is_none() && !t.chip.is_empty() && t.chip.eq_ignore_ascii_case(&t.label) {
-        return None;
-    }
-    Some(h)
+    (h.is_finite() && h >= 55.0).then_some(h)
 }
 
 /// Renders the `6 Sensors` deep-dive view.
@@ -409,20 +401,16 @@ mod tests {
     }
 
     #[test]
-    fn effective_high_limit_filters_session_peaks_and_keeps_thresholds() {
-        let mut mac_cool = retch_sysinfo::TempReading::default();
-        mac_cool.chip = "gas gauge battery".to_string();
-        mac_cool.label = "gas gauge battery".to_string();
-        mac_cool.temp_c = 23.8;
-        mac_cool.high_c = Some(23.8);
-        assert_eq!(effective_high_limit(&mac_cool), None);
+    fn effective_high_limit_validates_threshold_bounds() {
+        let mut absent = retch_sysinfo::TempReading::default();
+        absent.chip = "gas gauge battery".to_string();
+        absent.label = "gas gauge battery".to_string();
+        absent.temp_c = 23.8;
+        assert_eq!(effective_high_limit(&absent), None);
 
-        let mut mac_hot_peak = retch_sysinfo::TempReading::default();
-        mac_hot_peak.chip = "PMU tdie1".to_string();
-        mac_hot_peak.label = "PMU tdie1".to_string();
-        mac_hot_peak.temp_c = 68.0;
-        mac_hot_peak.high_c = Some(72.0);
-        assert_eq!(effective_high_limit(&mac_hot_peak), None);
+        let mut non_finite = retch_sysinfo::TempReading::default();
+        non_finite.high_c = Some(f32::NAN);
+        assert_eq!(effective_high_limit(&non_finite), None);
 
         let mut linux_cpu = retch_sysinfo::TempReading::default();
         linux_cpu.chip = "coretemp".to_string();
