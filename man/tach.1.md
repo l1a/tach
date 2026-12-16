@@ -78,7 +78,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Cycle through built-in color theme presets (and back to any active custom or external theme).
 
 `m`
-: Toggle between mirrored dual-horizon and stacked I/O wave layouts.
+: Toggle between mirrored dual-horizon and stacked I/O wave layouts (Overview and Net/Disk tabs).
 
 `r`
 : Force an immediate refresh (outside the `Processes` tab).
@@ -89,10 +89,18 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `q`, `Ctrl-C`
 : Quit **tach**.
 
+## Net/Disk Tab (4)
+
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
+: Scroll the focused overflowing pane (`Interfaces`, `Devices`, or `Filesystems`). Mouse hover scrolling targets the pane under the cursor directly.
+
+`Left` / `Right`, `[` / `]`, or click
+: Switch scroll focus between `Interfaces`, `Devices`, and `Filesystems`. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`●`).
+
 ## Processes Tab (5)
 
-`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home` / `End`
-: Move row selection down, up, by page, or to top/bottom (mouse click and scroll wheel are also supported). When the Process Inspector is open, `j`/`k` step across processes while `PgUp`/`PgDn`/`Home`/`End` and mouse wheel scroll inspector details.
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
+: Move row selection down, up, by half-page/page, or to top/bottom in the table (mouse click and scroll wheel are also supported). When the Process Inspector is open, these keys scroll the inspector data pane directly (`Left`/`Right`, `[`/`]`, or clicking/wheeling the 3-row continuity strip switch processes).
 
 `/`
 : Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits).
@@ -100,14 +108,14 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `t`
 : Toggle between process tree view and flat table view.
 
-`s`
-: Cycle sort column.
+`s` / `>` (`S` / `<`), `Left` / `Right`
+: Cycle sort column forward or backward across all table columns (`PID`, `USER`, `S`, `CPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND`). Click any column header to sort directly; `s`/`S`/`<`/`>` also work while the Process Inspector is open.
 
-`c`, `M`, `p`, `n`, `d`
-: Sort directly by CPU, Memory, PID, Name, or Disk I/O (repeat the active key to reverse sort order).
+`c`, `M`, `p`, `u`, `U`, `n`, `d`
+: Sort directly by CPU, Memory, PID, User, Uptime, Name, or Disk I/O (repeat the active key to reverse sort order; works in both table and inspector views).
 
 `r`, `R`
-: Reverse sort direction.
+: Reverse sort direction (works in both table and inspector views).
 
 `i`, `Enter`
 : Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`).
@@ -117,7 +125,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 ## Sensors Tab (6)
 
-`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Home` / `End`
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
 : Scroll sensor groups down, up, by page, or back to top/bottom (mouse scroll wheel is also supported).
 
 # CONFIGURATION

@@ -19,44 +19,83 @@ use crate::format::{
     format_rate_compact, truncate_ellipsis,
 };
 use crate::ui::theme::{GradientRamp, Theme};
-use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
+use crate::ui::widgets::chrome::{
+    draw_section_header, draw_section_header_full, draw_vertical_scrollbar, format_scroll_badge,
+};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
-/// Supported sort columns for the process table.
+/// Supported sort columns for the process table, ordered left-to-right to match rendered headers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortColumn {
+    Pid,
+    User,
+    State,
     #[default]
     Cpu,
     Memory,
-    Pid,
-    Name,
     DiskIo,
+    Uptime,
+    Name,
 }
 
 impl SortColumn {
+    /// All sortable columns in visual left-to-right table order.
+    pub const ALL: [Self; 8] = [
+        Self::Pid,
+        Self::User,
+        Self::State,
+        Self::Cpu,
+        Self::Memory,
+        Self::DiskIo,
+        Self::Uptime,
+        Self::Name,
+    ];
+
+    /// Advances to the next column to the right (wrapping around).
     pub const fn next(self) -> Self {
         match self {
+            Self::Pid => Self::User,
+            Self::User => Self::State,
+            Self::State => Self::Cpu,
             Self::Cpu => Self::Memory,
-            Self::Memory => Self::Pid,
-            Self::Pid => Self::Name,
-            Self::Name => Self::DiskIo,
-            Self::DiskIo => Self::Cpu,
+            Self::Memory => Self::DiskIo,
+            Self::DiskIo => Self::Uptime,
+            Self::Uptime => Self::Name,
+            Self::Name => Self::Pid,
         }
     }
 
+    /// Steps to the previous column to the left (wrapping around).
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Pid => Self::Name,
+            Self::User => Self::Pid,
+            Self::State => Self::User,
+            Self::Cpu => Self::State,
+            Self::Memory => Self::Cpu,
+            Self::DiskIo => Self::Memory,
+            Self::Uptime => Self::DiskIo,
+            Self::Name => Self::Uptime,
+        }
+    }
+
+    /// Returns the short label displayed in the section header sort indicator.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Pid => "PID",
+            Self::User => "USER",
+            Self::State => "STATE",
             Self::Cpu => "CPU%",
             Self::Memory => "MEM",
-            Self::Pid => "PID",
-            Self::Name => "NAME",
             Self::DiskIo => "IO/s",
+            Self::Uptime => "UP",
+            Self::Name => "NAME",
         }
     }
 
-    /// Returns the natural initial sort direction for this column (`false` for PID/name).
+    /// Returns the natural initial sort direction for this column (`false` for ascending columns).
     pub const fn default_descending(self) -> bool {
-        !matches!(self, Self::Pid | Self::Name)
+        !matches!(self, Self::Pid | Self::User | Self::State | Self::Name)
     }
 }
 
@@ -91,7 +130,8 @@ pub struct ProcessUiState {
 }
 
 impl ProcessUiState {
-    /// Selects `col` (reversing direction if already active) and resets scroll to the top.
+    /// Selects `col` (reversing direction if already active), resetting scroll to the top in
+    /// table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn select_sort(&mut self, col: SortColumn) {
         if self.sort == col {
             self.descending = !self.descending;
@@ -99,26 +139,39 @@ impl ProcessUiState {
             self.sort = col;
             self.descending = col.default_descending();
         }
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
+        self.reset_after_sort();
     }
 
-    /// Advances to the next sort column with its default direction and resets scroll to the top.
+    /// Advances to the next sort column with its default direction, resetting scroll to the top
+    /// in table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn cycle_sort(&mut self) {
         self.sort = self.sort.next();
         self.descending = self.sort.default_descending();
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
+        self.reset_after_sort();
     }
 
-    /// Reverses the current sort direction and resets scroll to the top.
+    /// Steps to the previous sort column with its default direction, resetting scroll to the top
+    /// in table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
+    pub fn cycle_sort_prev(&mut self) {
+        self.sort = self.sort.prev();
+        self.descending = self.sort.default_descending();
+        self.reset_after_sort();
+    }
+
+    /// Reverses the current sort direction, resetting scroll to the top in table view while
+    /// preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn toggle_sort_order(&mut self) {
         self.descending = !self.descending;
-        self.selected = 0;
-        self.scroll = 0;
-        self.selected_pid = None;
+        self.reset_after_sort();
+    }
+
+    fn reset_after_sort(&mut self) {
+        if !self.show_inspector {
+            self.selected = 0;
+            self.scroll = 0;
+            self.selected_pid = None;
+            self.inspector_scroll = 0;
+        }
     }
 }
 
@@ -266,6 +319,12 @@ fn compare_procs(
     desc: bool,
 ) -> Ordering {
     let ord = match col {
+        SortColumn::Pid => a.pid.cmp(&b.pid),
+        SortColumn::User => a
+            .user
+            .to_ascii_lowercase()
+            .cmp(&b.user.to_ascii_lowercase()),
+        SortColumn::State => process_state_rank(a.state).cmp(&process_state_rank(b.state)),
         SortColumn::Cpu => a
             .cpu_pct
             .total_cmp(&b.cpu_pct)
@@ -274,11 +333,6 @@ fn compare_procs(
             .mem_rss_bytes
             .cmp(&b.mem_rss_bytes)
             .then_with(|| a.cpu_pct.total_cmp(&b.cpu_pct)),
-        SortColumn::Pid => a.pid.cmp(&b.pid),
-        SortColumn::Name => a
-            .name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase()),
         SortColumn::DiskIo => {
             let io_a = a.disk_read_bytes_per_sec.unwrap_or(0.0)
                 + a.disk_write_bytes_per_sec.unwrap_or(0.0);
@@ -286,6 +340,11 @@ fn compare_procs(
                 + b.disk_write_bytes_per_sec.unwrap_or(0.0);
             io_a.total_cmp(&io_b)
         }
+        SortColumn::Uptime => a.uptime_secs.cmp(&b.uptime_secs),
+        SortColumn::Name => a
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase()),
     };
     let ord = if desc { ord.reverse() } else { ord };
     ord.then_with(|| a.pid.cmp(&b.pid))
@@ -458,6 +517,8 @@ pub fn render(
         ui.selected = 0;
         ui.scroll = 0;
         ui.selected_pid = None;
+        ui.show_inspector = false;
+        ui.inspector_scroll = 0;
     } else {
         ui.selected = ui.selected.min(rows.len() - 1);
         ui.selected_pid = Some(rows[ui.selected].proc.pid);
@@ -558,19 +619,40 @@ pub fn render(
         ])
         .split(area);
 
-    draw_section_header(
-        buf,
-        chunks[0],
-        "Processes",
-        &format!(
-            "{}/{}  sort {} {arrow}  [{mode}]",
-            rows.len(),
-            procs.len(),
-            ui.sort.label()
-        ),
-        theme.accent,
-        theme,
+    let body = chunks[3];
+    ui.table_area = body;
+    let visible = body.height as usize;
+    let max_scroll = rows.len().saturating_sub(visible);
+    if ui.selected < ui.scroll {
+        ui.scroll = ui.selected;
+    } else if visible > 0 && ui.selected >= ui.scroll + visible {
+        ui.scroll = ui.selected + 1 - visible;
+    }
+    ui.scroll = ui.scroll.min(max_scroll);
+
+    let has_scroll = rows.len() > visible && visible > 0;
+    let metric = format!(
+        "{}/{}  sort {} {arrow}  [{mode}]",
+        rows.len(),
+        procs.len(),
+        ui.sort.label()
     );
+    if let Some(badge) = has_scroll
+        .then(|| format_scroll_badge(ui.scroll, visible, rows.len()))
+        .flatten()
+    {
+        draw_section_header_full(
+            buf,
+            chunks[0],
+            "Processes",
+            &[(&metric, theme.accent)],
+            &[(&badge, theme.accent)],
+            theme.accent,
+            theme,
+        );
+    } else {
+        draw_section_header(buf, chunks[0], "Processes", &metric, theme.accent, theme);
+    }
 
     if filter_h > 0 {
         let prompt = if ui.filter_active {
@@ -629,6 +711,16 @@ pub fn render(
     } else {
         format!("{:>7}", "PID")
     };
+    let user_lbl = if ui.sort == SortColumn::User {
+        format!("{:<10}", format!("USER{arrow}"))
+    } else {
+        format!("{:<10}", "USER")
+    };
+    let state_lbl = if ui.sort == SortColumn::State {
+        format!("{:>2}", format!("S{arrow}"))
+    } else {
+        format!("{:>2}", "S")
+    };
     let cpu_lbl = if ui.sort == SortColumn::Cpu {
         format!("{:>6}", format!("CPU%{arrow}"))
     } else {
@@ -644,6 +736,11 @@ pub fn render(
     } else {
         format!("{:>9}", "IO/s")
     };
+    let up_lbl = if ui.sort == SortColumn::Uptime {
+        format!("{:>7}", format!("UP{arrow}"))
+    } else {
+        format!("{:>7}", "UP")
+    };
     let cmd_lbl = if ui.sort == SortColumn::Name {
         format!("COMMAND {arrow}")
     } else {
@@ -652,35 +749,54 @@ pub fn render(
     let header = Line::from(vec![
         Span::styled(" ", hdr_style),
         Span::styled(pid_lbl, col_style(SortColumn::Pid)),
-        Span::styled(format!(" {:<10} {:>2} ", "USER", "S"), hdr_style),
+        Span::styled(" ", hdr_style),
+        Span::styled(user_lbl, col_style(SortColumn::User)),
+        Span::styled(" ", hdr_style),
+        Span::styled(state_lbl, col_style(SortColumn::State)),
+        Span::styled(" ", hdr_style),
         Span::styled(cpu_lbl, col_style(SortColumn::Cpu)),
         Span::styled(" ", hdr_style),
         Span::styled(mem_lbl, col_style(SortColumn::Memory)),
         Span::styled(format!(" {:>6} ", "RSS"), hdr_style),
         Span::styled(io_lbl, col_style(SortColumn::DiskIo)),
-        Span::styled(format!(" {:>7}  ", "UP"), hdr_style),
+        Span::styled(" ", hdr_style),
+        Span::styled(up_lbl, col_style(SortColumn::Uptime)),
+        Span::styled("  ", hdr_style),
         Span::styled(cmd_lbl, col_style(SortColumn::Name)),
     ]);
     buf.set_line(chunks[2].x, chunks[2].y, &header, chunks[2].width);
 
     // Process rows.
-    let body = chunks[3];
-    ui.table_area = body;
-    let visible = body.height as usize;
-    if ui.selected < ui.scroll {
-        ui.scroll = ui.selected;
-    } else if visible > 0 && ui.selected >= ui.scroll + visible {
-        ui.scroll = ui.selected + 1 - visible;
-    }
+    let row_area = if has_scroll {
+        Rect::new(body.x, body.y, body.width.saturating_sub(2), body.height)
+    } else {
+        body
+    };
 
     for (offset, row) in rows.iter().skip(ui.scroll).take(visible).enumerate() {
         let idx = ui.scroll + offset;
         let y = body.y + offset as u16;
-        render_process_row(buf, body, y, row, idx == ui.selected, theme);
+        render_process_row(buf, row_area, y, row, idx == ui.selected, theme);
+    }
+    if has_scroll {
+        draw_vertical_scrollbar(buf, body, ui.scroll, visible, rows.len(), theme);
     }
 
     if let Some((pid, _start_id, ref name, sig_idx)) = ui.signal_modal {
         render_signal_modal(buf, area, pid, name, sig_idx, theme);
+    }
+}
+
+fn process_state_rank(state: ProcessState) -> u8 {
+    match state {
+        ProcessState::Running => 0,
+        ProcessState::DiskSleep => 1,
+        ProcessState::Sleeping => 2,
+        ProcessState::Idle => 3,
+        ProcessState::Stopped => 4,
+        ProcessState::Zombie => 5,
+        ProcessState::Dead => 6,
+        _ => 7,
     }
 }
 
@@ -847,18 +963,24 @@ fn render_full_inspector(
     }
     let header_area = Rect::new(area.x, area.y, area.width, 1);
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-    let two_col = body.width >= 96;
-    let col_w = if two_col {
-        usize::from((body.width - 2) / 2)
+    // Reserve a 1-col gap plus the rightmost scrollbar column when wide enough.
+    let content_w = if body.width >= 24 {
+        body.width.saturating_sub(2)
     } else {
-        usize::from(body.width)
+        body.width
+    };
+    let two_col = content_w >= 94;
+    let col_w = if two_col {
+        usize::from((content_w - 2) / 2)
+    } else {
+        usize::from(content_w)
     };
     let right_col_w = if two_col {
-        usize::from(body.width - 2 - col_w as u16)
+        usize::from(content_w - 2 - col_w as u16)
     } else {
         col_w
     };
-    let full_w = usize::from(body.width);
+    let full_w = usize::from(content_w);
 
     // Build card sections.
     let identity = build_identity_card(p, procs, detail, theme);
@@ -929,33 +1051,32 @@ fn render_full_inspector(
     };
     let state_str = format!("{} ", process_state_label(p.state));
     let meta_str = format!("{} thr  up {}", p.threads, format_duration(p.uptime_secs));
-    let scroll_str = if max_scroll > 0 {
-        format!(
-            "  {}–{}/{}",
-            ui.inspector_scroll + 1,
-            (ui.inspector_scroll + visible).min(total),
-            total
-        )
-    } else {
-        String::new()
-    };
-    draw_section_header_spans(
-        buf,
-        header_area,
-        &format!(
-            "Inspector — PID {} ({})",
-            p.pid,
-            truncate_ellipsis(&p.name, 20)
-        ),
-        &[
-            (&state_str, state_color),
-            (&meta_str, theme.fg_muted),
-            (&scroll_str, theme.fg_dim),
-            ("  [Esc/i]", theme.fg_dim),
-        ],
-        theme.accent,
-        theme,
+    let title = format!(
+        "Inspector — PID {} ({})",
+        p.pid,
+        truncate_ellipsis(&p.name, 20)
     );
+    if let Some(badge) = format_scroll_badge(ui.inspector_scroll, visible, total) {
+        draw_section_header_full(
+            buf,
+            header_area,
+            &title,
+            &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
+            &[(&badge, theme.accent), ("  [Esc/i]", theme.fg_dim)],
+            theme.accent,
+            theme,
+        );
+    } else {
+        draw_section_header_full(
+            buf,
+            header_area,
+            &title,
+            &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
+            &[("[Esc/i]", theme.fg_dim)],
+            theme.accent,
+            theme,
+        );
+    }
 
     for (row_off, entry) in lines
         .iter()
@@ -987,6 +1108,7 @@ fn render_full_inspector(
             }
         }
     }
+    draw_vertical_scrollbar(buf, body, ui.inspector_scroll, visible, total, theme);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1394,10 +1516,6 @@ fn build_io_card(
                 body.push(kv_row(label, format!("{fds}{limit_text}")));
             }
         }
-
-        if let Some(env_n) = d.env_count {
-            body.push(kv_row("Env Vars", format!("{env_n} entries")));
-        }
     }
 
     if body.is_empty() {
@@ -1416,16 +1534,15 @@ fn build_lineage_card(
 ) -> Vec<InspRow> {
     let mut rows = vec![InspRow::Heading("Process Lineage & Children")];
     let chain = build_process_lineage(p, procs);
-    let content_w = full_w.saturating_sub(2).max(16);
+    // Wrap lineage items cleanly on separator boundaries, tracking full line width.
+    let content_w = full_w.max(16);
     let muted = Style::default().fg(theme.fg_muted);
     let dim = Style::default().fg(theme.fg_dim);
     let cur_style = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-
-    // Wrap lineage items cleanly on separator boundaries.
     let mut line_spans: Vec<(String, Style)> = vec![("  ".to_string(), dim)];
-    let mut cur_len = 0usize;
+    let mut cur_len = 2usize;
     let last_idx = chain.len().saturating_sub(1);
     for (idx, (pid, name)) in chain.iter().enumerate() {
         let token = format!("{name} ({pid})");
@@ -1434,7 +1551,7 @@ fn build_lineage_card(
         if idx > 0 && cur_len + needed > content_w {
             rows.push(InspRow::Spans(std::mem::take(&mut line_spans)));
             line_spans.push(("    › ".to_string(), dim));
-            cur_len = 4;
+            cur_len = 6;
         } else if !sep.is_empty() {
             line_spans.push((sep.to_string(), dim));
             cur_len += sep.chars().count();
@@ -1624,11 +1741,13 @@ pub fn header_click_sort(x: u16, area_x: u16) -> Option<SortColumn> {
     let rel = x.checked_sub(area_x)?;
     match rel {
         0..=8 => Some(SortColumn::Pid),
-        22..=28 => Some(SortColumn::Cpu),
+        9..=19 => Some(SortColumn::User),
+        20..=22 => Some(SortColumn::State),
+        23..=28 => Some(SortColumn::Cpu),
         29..=42 => Some(SortColumn::Memory),
         43..=52 => Some(SortColumn::DiskIo),
+        53..=61 => Some(SortColumn::Uptime),
         62.. => Some(SortColumn::Name),
-        _ => None,
     }
 }
 
@@ -1718,44 +1837,255 @@ mod tests {
             selected: 12,
             scroll: 8,
             selected_pid: Some(42),
+            inspector_scroll: 5,
             ..Default::default()
         };
         assert_eq!(ui.sort, SortColumn::Cpu);
         assert!(ui.descending);
 
-        // Selecting active column reverses direction and resets position.
+        // Selecting active column reverses direction and resets position & inspector scroll.
         ui.select_sort(SortColumn::Cpu);
         assert_eq!(ui.sort, SortColumn::Cpu);
         assert!(!ui.descending);
-        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+        assert_eq!(
+            (ui.selected, ui.scroll, ui.selected_pid, ui.inspector_scroll),
+            (0, 0, None, 0)
+        );
 
         // Selecting PID uses ascending default, repeating reverses to descending.
         ui.selected = 5;
         ui.scroll = 3;
         ui.selected_pid = Some(99);
+        ui.inspector_scroll = 7;
         ui.select_sort(SortColumn::Pid);
         assert_eq!(ui.sort, SortColumn::Pid);
         assert!(!ui.descending);
-        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+        assert_eq!(
+            (ui.selected, ui.scroll, ui.selected_pid, ui.inspector_scroll),
+            (0, 0, None, 0)
+        );
         ui.select_sort(SortColumn::Pid);
         assert!(ui.descending);
 
-        // Cycling advances column with its natural default and resets position.
+        // Cycling forward advances left-to-right across visual columns with natural defaults.
         ui.selected = 4;
         ui.scroll = 2;
         ui.selected_pid = Some(7);
+        ui.inspector_scroll = 4;
         ui.cycle_sort();
+        assert_eq!(ui.sort, SortColumn::User);
+        assert!(!ui.descending);
+        assert_eq!(
+            (ui.selected, ui.scroll, ui.selected_pid, ui.inspector_scroll),
+            (0, 0, None, 0)
+        );
+        ui.cycle_sort();
+        assert_eq!(ui.sort, SortColumn::State);
+        assert!(!ui.descending);
+
+        // Cycling backward wraps cleanly across visual columns.
+        ui.cycle_sort_prev();
+        assert_eq!(ui.sort, SortColumn::User);
+        ui.cycle_sort_prev();
+        assert_eq!(ui.sort, SortColumn::Pid);
+        ui.cycle_sort_prev();
         assert_eq!(ui.sort, SortColumn::Name);
         assert!(!ui.descending);
-        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+        ui.cycle_sort_prev();
+        assert_eq!(ui.sort, SortColumn::Uptime);
+        assert!(ui.descending);
 
-        // Explicit order toggle reverses direction and resets position.
+        // Explicit order toggle reverses direction and resets position & inspector scroll.
         ui.selected = 9;
         ui.scroll = 6;
         ui.selected_pid = Some(11);
+        ui.inspector_scroll = 3;
         ui.toggle_sort_order();
-        assert!(ui.descending);
-        assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+        assert!(!ui.descending);
+        assert_eq!(
+            (ui.selected, ui.scroll, ui.selected_pid, ui.inspector_scroll),
+            (0, 0, None, 0)
+        );
+
+        // When the Process Inspector is open, sorting preserves selected_pid and inspector_scroll.
+        ui.show_inspector = true;
+        ui.selected = 4;
+        ui.selected_pid = Some(4200);
+        ui.inspector_scroll = 9;
+        ui.select_sort(SortColumn::Memory);
+        assert_eq!(ui.sort, SortColumn::Memory);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+        ui.cycle_sort();
+        assert_eq!(ui.sort, SortColumn::DiskIo);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+        ui.cycle_sort_prev();
+        assert_eq!(ui.sort, SortColumn::Memory);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+        ui.toggle_sort_order();
+        assert!(!ui.descending);
+        assert_eq!((ui.selected_pid, ui.inspector_scroll), (Some(4200), 9));
+    }
+
+    #[test]
+    fn sort_by_user_state_and_uptime_orders_correctly() {
+        let mut a = mk_proc(10, 1, "alpha", 1.0, 100, 0.0);
+        a.user = "charlie".to_string();
+        a.state = ProcessState::Zombie;
+        a.uptime_secs = 50;
+
+        let mut b = mk_proc(20, 1, "beta", 1.0, 100, 0.0);
+        b.user = "Alice".to_string();
+        b.state = ProcessState::Running;
+        b.uptime_secs = 500;
+
+        let mut c = mk_proc(30, 1, "gamma", 1.0, 100, 0.0);
+        c.user = "bob".to_string();
+        c.state = ProcessState::Sleeping;
+        c.uptime_secs = 200;
+
+        let procs = vec![a, b, c];
+
+        let mut ui = ProcessUiState {
+            sort: SortColumn::User,
+            descending: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_display_rows(&procs, &ui)
+                .iter()
+                .map(|r| r.proc.pid)
+                .collect::<Vec<_>>(),
+            vec![20, 30, 10]
+        );
+        ui.descending = true;
+        assert_eq!(
+            build_display_rows(&procs, &ui)
+                .iter()
+                .map(|r| r.proc.pid)
+                .collect::<Vec<_>>(),
+            vec![10, 30, 20]
+        );
+
+        ui.sort = SortColumn::State;
+        ui.descending = false;
+        assert_eq!(
+            build_display_rows(&procs, &ui)
+                .iter()
+                .map(|r| r.proc.pid)
+                .collect::<Vec<_>>(),
+            vec![20, 30, 10]
+        );
+        ui.descending = true;
+        assert_eq!(
+            build_display_rows(&procs, &ui)
+                .iter()
+                .map(|r| r.proc.pid)
+                .collect::<Vec<_>>(),
+            vec![10, 30, 20]
+        );
+
+        ui.sort = SortColumn::Uptime;
+        ui.descending = true;
+        assert_eq!(
+            build_display_rows(&procs, &ui)
+                .iter()
+                .map(|r| r.proc.pid)
+                .collect::<Vec<_>>(),
+            vec![20, 30, 10]
+        );
+        ui.descending = false;
+        assert_eq!(
+            build_display_rows(&procs, &ui)
+                .iter()
+                .map(|r| r.proc.pid)
+                .collect::<Vec<_>>(),
+            vec![10, 30, 20]
+        );
+    }
+
+    #[test]
+    fn header_click_sort_aligns_with_rendered_header_labels() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let procs = vec![mk_proc(1, 0, "init", 1.0, 100, 0.0)];
+        let area = Rect::new(0, 0, 100, 10);
+        let mut buf = Buffer::empty(area);
+        let mut ui = ProcessUiState::default();
+        let mut anims = BarAnimations::new();
+        render(
+            &mut buf,
+            area,
+            &procs,
+            None,
+            None,
+            &mut ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        let hdr: String = (0..100).map(|x| buf[(x, ui.header_row)].symbol()).collect();
+        let col_x = |needle: &str| -> u16 {
+            let idx = hdr
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in header: {hdr:?}"));
+            hdr[..idx].chars().count() as u16
+        };
+        for (needle, trim_left, trim_right, expected) in [
+            ("PID", 0, 0, SortColumn::Pid),
+            ("USER", 0, 0, SortColumn::User),
+            (" S ", 1, 1, SortColumn::State),
+            ("CPU%", 0, 0, SortColumn::Cpu),
+            ("MEM%", 0, 0, SortColumn::Memory),
+            ("RSS", 0, 0, SortColumn::Memory),
+            ("IO/s", 0, 0, SortColumn::DiskIo),
+            ("UP", 0, 0, SortColumn::Uptime),
+            ("COMMAND", 0, 0, SortColumn::Name),
+        ] {
+            let x = col_x(needle) + trim_left;
+            let len = (needle.chars().count() as u16).saturating_sub(trim_left + trim_right);
+            assert_eq!(
+                header_click_sort(x, 0),
+                Some(expected),
+                "click at start of {needle:?} (x={x}) in {hdr:?}"
+            );
+            let end_x = x + len.saturating_sub(1);
+            assert_eq!(
+                header_click_sort(end_x, 0),
+                Some(expected),
+                "click at end of {needle:?} (x={end_x}) in {hdr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lineage_card_wrapped_lines_fit_within_full_width() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let procs = vec![
+            mk_proc(1, 0, "systemd", 0.1, 10, 0.0),
+            mk_proc(100, 1, "display-manager", 0.1, 10, 0.0),
+            mk_proc(200, 100, "compositor-shell", 0.1, 10, 0.0),
+            mk_proc(300, 200, "terminal-emulator", 0.1, 10, 0.0),
+            mk_proc(400, 300, "interactive-worker", 0.1, 10, 0.0),
+        ];
+        let full_w = 48usize;
+        let rows = build_lineage_card(&procs[4], &procs, full_w, &theme);
+        let mut saw_wrap = false;
+        for row in rows {
+            if let InspRow::Spans(items) = row {
+                let text: String = items.iter().map(|(s, _)| s.as_str()).collect();
+                if text.starts_with("    › ") {
+                    saw_wrap = true;
+                }
+                assert!(
+                    text.chars().count() <= full_w,
+                    "lineage line ({} chars) exceeded full_w={full_w}: {text:?}",
+                    text.chars().count()
+                );
+            }
+        }
+        assert!(
+            saw_wrap,
+            "expected lineage to wrap onto a continuation line"
+        );
     }
 
     #[test]

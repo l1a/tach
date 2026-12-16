@@ -15,7 +15,9 @@ use crate::format::{
     format_battery_state, format_duration, format_pct, format_temp, format_watts, truncate_ellipsis,
 };
 use crate::ui::theme::Theme;
-use crate::ui::widgets::chrome::draw_section_header;
+use crate::ui::widgets::chrome::{
+    draw_section_header, draw_vertical_scrollbar, format_scroll_badge,
+};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -91,14 +93,8 @@ pub fn render(
     let max_scroll = rows.len().saturating_sub(visible);
     *scroll = (*scroll).min(max_scroll);
     let start = *scroll;
-    let temp_metric = if max_scroll > 0 {
-        format!(
-            "{} sensors  {}–{}/{}",
-            sensors.temperatures.len(),
-            start + 1,
-            (start + visible).min(rows.len()),
-            rows.len()
-        )
+    let temp_metric = if let Some(badge) = format_scroll_badge(start, visible, rows.len()) {
+        format!("{} sensors  {badge}", sensors.temperatures.len())
     } else {
         format!("{} sensors", sensors.temperatures.len())
     };
@@ -110,14 +106,24 @@ pub fn render(
         theme.warn,
         theme,
     );
+    let inner_temp = if max_scroll > 0 {
+        Rect::new(
+            temp_area.x,
+            temp_area.y,
+            temp_area.width.saturating_sub(2),
+            temp_area.height,
+        )
+    } else {
+        temp_area
+    };
     for (offset, (is_hdr, key, reading)) in rows.iter().skip(start).enumerate() {
-        let y = temp_area.y + offset as u16;
-        if y >= temp_area.bottom() {
+        let y = inner_temp.y + offset as u16;
+        if y >= inner_temp.bottom() {
             break;
         }
         if *is_hdr {
             buf.set_string(
-                temp_area.x + 1,
+                inner_temp.x + 1,
                 y,
                 format!("▸ {key}"),
                 Style::default()
@@ -136,10 +142,10 @@ pub fn render(
             theme.good
         };
         let label = format_sensor_label(&t.chip, &t.label);
-        buf.set_string(temp_area.x, y, &label, Style::default().fg(theme.fg_muted));
+        buf.set_string(inner_temp.x, y, &label, Style::default().fg(theme.fg_muted));
         let temp_s = format!("{:>5}", format_temp(t.temp_c));
-        let tx = temp_area.x + 31;
-        if tx + 5 <= temp_area.right() {
+        let tx = inner_temp.x + 31;
+        if tx + 5 <= inner_temp.right() {
             buf.set_string(
                 tx,
                 y,
@@ -148,7 +154,7 @@ pub fn render(
             );
         }
         let sp_x = tx + 6;
-        let sp_w = temp_area.right().saturating_sub(sp_x + 12) as usize;
+        let sp_w = inner_temp.right().saturating_sub(sp_x + 12) as usize;
         if sp_w >= 4 {
             let spark = state
                 .history
@@ -158,17 +164,20 @@ pub fn render(
                 .unwrap_or_default();
             buf.set_string(sp_x, y, &spark, Style::default().fg(temp_color));
         }
-        if temp_area.width >= 54 && (high_lim.is_some() || t.crit_c.is_some()) {
+        if inner_temp.width >= 54 && (high_lim.is_some() || t.crit_c.is_some()) {
             let lim = format!(
                 "{}/{}",
                 high_lim.map(format_temp).unwrap_or_else(|| "-".to_string()),
                 t.crit_c.map(format_temp).unwrap_or_else(|| "-".to_string())
             );
-            let lx = temp_area
+            let lx = inner_temp
                 .right()
                 .saturating_sub(lim.chars().count() as u16 + 1);
             buf.set_string(lx, y, &lim, Style::default().fg(theme.fg_dim));
         }
+    }
+    if max_scroll > 0 {
+        draw_vertical_scrollbar(buf, temp_area, start, visible, rows.len(), theme);
     }
 
     // Right column: Fans, Power Draw, Battery.

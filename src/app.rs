@@ -21,14 +21,15 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell;
-use ratatui::layout::{Position, Size};
+use ratatui::layout::{Position, Rect, Size};
 use retch_sysinfo::{LiveCollector, LiveMask, LiveOptions, StaticHardware, send_process_signal};
 use serde::Serialize;
 
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::ui::theme::{Theme, ThemeId};
-use crate::ui::views::processes::{SIGNALS, build_display_rows, header_click_sort};
+use crate::ui::views::io::IoPane;
+use crate::ui::views::processes::{SIGNALS, SortColumn, build_display_rows, header_click_sort};
 use crate::ui::{UiState, render_frame};
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
@@ -550,6 +551,42 @@ fn handle_key(
         return false;
     }
 
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('u') => {
+                if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                    let step = (ui.proc_ui.inspector_area.height / 2).max(4) as usize;
+                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(step);
+                } else if ui.active_tab == 4 {
+                    ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
+                    ui.proc_ui.selected_pid = None;
+                } else if ui.active_tab == 3 {
+                    ui.io_ui.ensure_scrollable_focus();
+                    ui.io_ui.scroll_pane(ui.io_ui.focused, -5);
+                } else if ui.active_tab == 5 {
+                    ui.sensors_scroll = ui.sensors_scroll.saturating_sub(10);
+                }
+                return false;
+            }
+            KeyCode::Char('d') => {
+                if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                    let step = (ui.proc_ui.inspector_area.height / 2).max(4) as usize;
+                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(step);
+                } else if ui.active_tab == 4 {
+                    ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
+                    ui.proc_ui.selected_pid = None;
+                } else if ui.active_tab == 3 {
+                    ui.io_ui.ensure_scrollable_focus();
+                    ui.io_ui.scroll_pane(ui.io_ui.focused, 5);
+                } else if ui.active_tab == 5 {
+                    ui.sensors_scroll = ui.sensors_scroll.saturating_add(10);
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') => return true,
         KeyCode::Char('?') | KeyCode::Char('h') => ui.show_help = !ui.show_help,
@@ -592,17 +629,17 @@ fn handle_key(
                 Instant::now() + Duration::from_secs(2),
             ));
         }
-        KeyCode::Char('m') => {
+        KeyCode::Char('m') if matches!(ui.active_tab, 0 | 3) => {
             ui.mirrored = !ui.mirrored;
         }
         KeyCode::Char('r') => {
-            if ui.active_tab == 4 && !ui.proc_ui.show_inspector {
+            if ui.active_tab == 4 {
                 ui.proc_ui.toggle_sort_order();
             } else {
                 collector.send(CollectorCommand::ForceRefresh);
             }
         }
-        KeyCode::Char('R') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
+        KeyCode::Char('R') if ui.active_tab == 4 => {
             ui.proc_ui.toggle_sort_order();
         }
         KeyCode::Esc | KeyCode::Char('i') | KeyCode::Enter
@@ -620,32 +657,43 @@ fn handle_key(
         KeyCode::Char('t') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
             ui.proc_ui.tree_view = !ui.proc_ui.tree_view;
         }
-        KeyCode::Char('s') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
+        KeyCode::Char('s') | KeyCode::Char('>') if ui.active_tab == 4 => {
             ui.proc_ui.cycle_sort();
         }
-        KeyCode::Char('c') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
-            ui.proc_ui
-                .select_sort(crate::ui::views::processes::SortColumn::Cpu);
+        KeyCode::Char('S') | KeyCode::Char('<') if ui.active_tab == 4 => {
+            ui.proc_ui.cycle_sort_prev();
         }
-        KeyCode::Char('M') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
-            ui.proc_ui
-                .select_sort(crate::ui::views::processes::SortColumn::Memory);
+        KeyCode::Char('c') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::Cpu);
         }
-        KeyCode::Char('p') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
-            ui.proc_ui
-                .select_sort(crate::ui::views::processes::SortColumn::Pid);
+        KeyCode::Char('M') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::Memory);
         }
-        KeyCode::Char('n') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
-            ui.proc_ui
-                .select_sort(crate::ui::views::processes::SortColumn::Name);
+        KeyCode::Char('p') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::Pid);
         }
-        KeyCode::Char('d') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
-            ui.proc_ui
-                .select_sort(crate::ui::views::processes::SortColumn::DiskIo);
+        KeyCode::Char('u') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::User);
+        }
+        KeyCode::Char('U') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::Uptime);
+        }
+        KeyCode::Char('n') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::Name);
+        }
+        KeyCode::Char('d') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::DiskIo);
         }
         KeyCode::Char('i') | KeyCode::Enter if ui.active_tab == 4 => {
-            ui.proc_ui.show_inspector = true;
-            ui.proc_ui.inspector_scroll = 0;
+            let has_rows = state
+                .snapshot
+                .processes
+                .as_deref()
+                .is_some_and(|p| !build_display_rows(p, &ui.proc_ui).is_empty());
+            if has_rows {
+                ui.proc_ui.show_inspector = true;
+                ui.proc_ui.inspector_scroll = 0;
+            }
         }
         KeyCode::Enter if matches!(ui.active_tab, 0 | 1) => {
             switch_tab(ui, collector, 4);
@@ -660,51 +708,87 @@ fn handle_key(
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            if ui.active_tab == 4 {
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(1);
+            } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
                 ui.proc_ui.selected_pid = None;
-                if ui.proc_ui.show_inspector {
-                    ui.proc_ui.inspector_scroll = 0;
-                }
+            } else if ui.active_tab == 3 {
+                ui.io_ui.ensure_scrollable_focus();
+                ui.io_ui.scroll_pane(ui.io_ui.focused, -1);
             } else if ui.active_tab == 5 {
                 ui.sensors_scroll = ui.sensors_scroll.saturating_sub(1);
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if ui.active_tab == 4 {
-                if ui.proc_ui.show_inspector {
-                    let max_idx = state
-                        .snapshot
-                        .processes
-                        .as_deref()
-                        .map(|p| build_display_rows(p, &ui.proc_ui).len().saturating_sub(1))
-                        .unwrap_or(0);
-                    ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1).min(max_idx);
-                    ui.proc_ui.inspector_scroll = 0;
-                } else {
-                    ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
-                }
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(1);
+            } else if ui.active_tab == 4 {
+                ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 3 {
+                ui.io_ui.ensure_scrollable_focus();
+                ui.io_ui.scroll_pane(ui.io_ui.focused, 1);
             } else if ui.active_tab == 5 {
                 ui.sensors_scroll = ui.sensors_scroll.saturating_add(1);
             }
         }
+        KeyCode::Left => {
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                step_inspected_process(ui, state, -1);
+            } else if ui.active_tab == 4 {
+                ui.proc_ui.cycle_sort_prev();
+            } else if ui.active_tab == 3 {
+                ui.io_ui.focus_prev();
+            }
+        }
+        KeyCode::Char('[') => {
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                step_inspected_process(ui, state, -1);
+            } else if ui.active_tab == 3 {
+                ui.io_ui.focus_prev();
+            }
+        }
+        KeyCode::Right => {
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                step_inspected_process(ui, state, 1);
+            } else if ui.active_tab == 4 {
+                ui.proc_ui.cycle_sort();
+            } else if ui.active_tab == 3 {
+                ui.io_ui.focus_next();
+            }
+        }
+        KeyCode::Char(']') => {
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                step_inspected_process(ui, state, 1);
+            } else if ui.active_tab == 3 {
+                ui.io_ui.focus_next();
+            }
+        }
         KeyCode::PageUp => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(6);
+                let step = ui.proc_ui.inspector_area.height.saturating_sub(2).max(4) as usize;
+                ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(step);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 3 {
+                ui.io_ui.ensure_scrollable_focus();
+                ui.io_ui.scroll_pane(ui.io_ui.focused, -5);
             } else if ui.active_tab == 5 {
                 ui.sensors_scroll = ui.sensors_scroll.saturating_sub(10);
             }
         }
         KeyCode::PageDown => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(6);
+                let step = ui.proc_ui.inspector_area.height.saturating_sub(2).max(4) as usize;
+                ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(step);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 3 {
+                ui.io_ui.ensure_scrollable_focus();
+                ui.io_ui.scroll_pane(ui.io_ui.focused, 5);
             } else if ui.active_tab == 5 {
                 ui.sensors_scroll = ui.sensors_scroll.saturating_add(10);
             }
@@ -716,6 +800,9 @@ fn handle_key(
                 ui.proc_ui.selected = 0;
                 ui.proc_ui.scroll = 0;
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 3 {
+                ui.io_ui.ensure_scrollable_focus();
+                ui.io_ui.scroll_pane_to(ui.io_ui.focused, 0);
             } else if ui.active_tab == 5 {
                 ui.sensors_scroll = 0;
             }
@@ -726,6 +813,9 @@ fn handle_key(
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = usize::MAX;
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 3 {
+                ui.io_ui.ensure_scrollable_focus();
+                ui.io_ui.scroll_pane_to(ui.io_ui.focused, usize::MAX);
             } else if ui.active_tab == 5 {
                 ui.sensors_scroll = usize::MAX;
             }
@@ -733,6 +823,39 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+fn step_inspected_process(ui: &mut UiState, state: &TelemetryState, delta: isize) {
+    let Some(procs) = state.snapshot.processes.as_deref() else {
+        return;
+    };
+    let rows = build_display_rows(procs, &ui.proc_ui);
+    if rows.is_empty() {
+        return;
+    }
+    let max_idx = rows.len() - 1;
+    let cur = ui
+        .proc_ui
+        .selected_pid
+        .and_then(|pid| rows.iter().position(|r| r.proc.pid == pid))
+        .unwrap_or_else(|| ui.proc_ui.selected.min(max_idx));
+    let next = if delta < 0 {
+        cur.saturating_sub(delta.unsigned_abs())
+    } else {
+        cur.saturating_add(delta as usize).min(max_idx)
+    };
+    ui.proc_ui.selected = next;
+    ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
+    ui.proc_ui.inspector_scroll = 0;
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.right()
+        && row >= rect.y
+        && row < rect.bottom()
 }
 
 fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle) -> bool {
@@ -744,6 +867,19 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                     switch_tab(ui, collector, idx);
                     return true;
                 }
+            }
+            if ui.active_tab == 3 {
+                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Interfaces;
+                    return true;
+                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Devices;
+                    return true;
+                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Filesystems;
+                    return true;
+                }
+                return false;
             }
             if ui.active_tab == 4 {
                 if !ui.proc_ui.show_inspector && mouse.row == ui.proc_ui.header_row {
@@ -766,16 +902,32 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             false
         }
         MouseEventKind::ScrollUp => {
-            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+            if ui.active_tab == 3 {
+                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Interfaces;
+                    ui.io_ui.scroll_pane(IoPane::Interfaces, -1);
+                    true
+                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Devices;
+                    ui.io_ui.scroll_pane(IoPane::Devices, -2);
+                    true
+                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Filesystems;
+                    ui.io_ui.scroll_pane(IoPane::Filesystems, -2);
+                    true
+                } else {
+                    false
+                }
+            } else if ui.active_tab == 4 && ui.proc_ui.show_inspector {
                 let insp = ui.proc_ui.inspector_area;
                 let tbl = ui.proc_ui.table_area;
-                if insp.height > 0 && mouse.row >= insp.y && mouse.row < insp.bottom() {
-                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(2);
-                    true
-                } else if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
+                if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
                     ui.proc_ui.selected_pid = None;
                     ui.proc_ui.inspector_scroll = 0;
+                    true
+                } else if insp.height > 0 {
+                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(2);
                     true
                 } else {
                     false
@@ -792,16 +944,32 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             }
         }
         MouseEventKind::ScrollDown => {
-            if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+            if ui.active_tab == 3 {
+                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Interfaces;
+                    ui.io_ui.scroll_pane(IoPane::Interfaces, 1);
+                    true
+                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Devices;
+                    ui.io_ui.scroll_pane(IoPane::Devices, 2);
+                    true
+                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Filesystems;
+                    ui.io_ui.scroll_pane(IoPane::Filesystems, 2);
+                    true
+                } else {
+                    false
+                }
+            } else if ui.active_tab == 4 && ui.proc_ui.show_inspector {
                 let insp = ui.proc_ui.inspector_area;
                 let tbl = ui.proc_ui.table_area;
-                if insp.height > 0 && mouse.row >= insp.y && mouse.row < insp.bottom() {
-                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(2);
-                    true
-                } else if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
+                if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
                     ui.proc_ui.selected_pid = None;
                     ui.proc_ui.inspector_scroll = 0;
+                    true
+                } else if insp.height > 0 {
+                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(2);
                     true
                 } else {
                     false
@@ -1045,5 +1213,217 @@ mod tests {
             headless_frame_delay(Duration::from_millis(5000), 1),
             Duration::from_millis(5000)
         );
+    }
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn test_state_with_procs(procs: Vec<retch_sysinfo::ProcessSnapshot>) -> TelemetryState {
+        let mut snap = retch_sysinfo::LiveSnapshot::default();
+        snap.processes = Some(procs);
+        TelemetryState {
+            static_hw: StaticHardware::detect(),
+            snapshot: snap,
+            history: crate::history::TelemetryHistory::new(30),
+            scroll: crate::history::GraphScroll::new(Duration::from_secs(1)),
+            last_sample_at: Instant::now(),
+            sample_interval: Duration::from_secs(1),
+            sample_count: 1,
+            paused: false,
+            inspected_target: None,
+            inspected_detail: None,
+        }
+    }
+
+    fn mk_proc_fixture(pid: u32, name: &str, cpu: f32) -> retch_sysinfo::ProcessSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "pid": pid, "ppid": 1, "uid": 1000, "user": "alice", "name": name,
+            "cmdline": format!("/usr/bin/{name}"), "state": "Running",
+            "cpu_pct": cpu, "mem_rss_bytes": 1024, "mem_virt_bytes": 2048,
+            "mem_pct": 0.5, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+            "threads": 1, "nice": 0, "uptime_secs": 10, "start_id": pid as u64 * 10
+        }))
+        .expect("process fixture")
+    }
+
+    #[test]
+    fn inspector_scrolls_vertically_switches_horizontally_and_sorts() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let state = test_state_with_procs(vec![
+            mk_proc_fixture(10, "alpha", 50.0),
+            mk_proc_fixture(20, "beta", 20.0),
+            mk_proc_fixture(30, "gamma", 5.0),
+        ]);
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.inspector_area = Rect::new(0, 5, 120, 12);
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode, mods: KeyModifiers| {
+            handle_key(
+                key_event(code, mods),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        // Vertical keys scroll inspector without changing selected process.
+        send(&mut ui, KeyCode::Down, KeyModifiers::NONE);
+        send(&mut ui, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.inspector_scroll, 2);
+        assert_eq!(ui.proc_ui.selected, 0);
+
+        send(&mut ui, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(ui.proc_ui.inspector_scroll, 8);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Cpu);
+
+        send(&mut ui, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(ui.proc_ui.inspector_scroll, 2);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Cpu);
+
+        send(&mut ui, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.inspector_scroll, 12);
+        send(&mut ui, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.inspector_scroll, 2);
+        send(&mut ui, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.inspector_scroll, usize::MAX);
+        send(&mut ui, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.inspector_scroll, 0);
+
+        // Horizontal keys switch process and reset inspector scroll.
+        ui.proc_ui.inspector_scroll = 5;
+        send(&mut ui, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.selected, 1);
+        assert_eq!(ui.proc_ui.inspector_scroll, 0);
+
+        ui.proc_ui.inspector_scroll = 4;
+        send(&mut ui, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.selected, 2);
+        assert_eq!(ui.proc_ui.inspector_scroll, 0);
+
+        send(&mut ui, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.selected, 1);
+        send(&mut ui, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.selected, 0);
+
+        // Sorting works while inspector is open and preserves inspected PID & scroll position.
+        ui.proc_ui.selected_pid = Some(10);
+        ui.proc_ui.inspector_scroll = 6;
+        send(&mut ui, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Memory);
+        assert_eq!(ui.proc_ui.selected_pid, Some(10));
+        assert_eq!(ui.proc_ui.inspector_scroll, 6);
+        send(&mut ui, KeyCode::Char('>'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::DiskIo);
+        send(&mut ui, KeyCode::Char('<'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Memory);
+        send(&mut ui, KeyCode::Char('S'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Cpu);
+        send(&mut ui, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(!ui.proc_ui.descending);
+        assert_eq!(ui.proc_ui.selected_pid, Some(10));
+        assert_eq!(ui.proc_ui.inspector_scroll, 6);
+        send(&mut ui, KeyCode::Char('u'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::User);
+        send(&mut ui, KeyCode::Char('U'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Uptime);
+        send(&mut ui, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::DiskIo);
+        assert_eq!(ui.proc_ui.selected_pid, Some(10));
+        assert_eq!(ui.proc_ui.inspector_scroll, 6);
+    }
+
+    #[test]
+    fn empty_filter_blocks_inspector_and_io_keys_autofocus_overflowing_pane() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let state = test_state_with_procs(vec![mk_proc_fixture(10, "alpha", 50.0)]);
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.filter = "no-such-process".to_string();
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode, mods: KeyModifiers| {
+            handle_key(
+                key_event(code, mods),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        send(&mut ui, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(!ui.proc_ui.show_inspector);
+        send(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!ui.proc_ui.show_inspector);
+
+        // Table-view Left/Right step sort column.
+        assert_eq!(ui.proc_ui.sort, SortColumn::Cpu);
+        send(&mut ui, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Memory);
+        send(&mut ui, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Cpu);
+
+        // Net/Disk auto-focuses the first overflowing pane on scroll and cycles with Left/Right/[/].
+        ui.active_tab = 3;
+        ui.io_ui.focused = IoPane::Interfaces;
+        ui.io_ui.net_overflow = false;
+        ui.io_ui.disk_overflow = true;
+        ui.io_ui.fs_overflow = true;
+
+        send(&mut ui, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(ui.io_ui.focused, IoPane::Devices);
+        assert_eq!(ui.io_ui.disk_scroll, 1);
+
+        send(&mut ui, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(ui.io_ui.disk_scroll, 6);
+        send(&mut ui, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(ui.io_ui.disk_scroll, 1);
+
+        send(&mut ui, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(ui.io_ui.focused, IoPane::Filesystems);
+        send(&mut ui, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(ui.io_ui.focused, IoPane::Interfaces);
+        send(&mut ui, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(ui.io_ui.focused, IoPane::Filesystems);
+        send(&mut ui, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(ui.io_ui.focused, IoPane::Devices);
+
+        // `m` only toggles mirrored I/O layout on Overview (0) and Net/Disk (3).
+        ui.mirrored = true;
+        for tab in [1usize, 2, 4, 5] {
+            ui.active_tab = tab;
+            send(&mut ui, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert!(ui.mirrored, "m should be a no-op on tab {tab}");
+        }
+        for tab in [0usize, 3] {
+            ui.active_tab = tab;
+            send(&mut ui, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert!(!ui.mirrored, "m should toggle off on tab {tab}");
+            send(&mut ui, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert!(ui.mirrored, "m should toggle back on for tab {tab}");
+        }
     }
 }

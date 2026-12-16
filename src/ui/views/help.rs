@@ -28,17 +28,21 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("T", "Cycle color theme preset"),
     (
         "m",
-        "Toggle mirrored dual-horizon / stacked I/O wave layout",
+        "Toggle mirrored / stacked I/O waves (Overview, Net/Disk)",
     ),
     (
-        "↑/↓ j/k PgUp/PgDn",
-        "Scroll / move selection in Processes, Inspector & Sensors (Home/End)",
+        "↑/↓ j/k Ctrl-U/D",
+        "Scroll Processes, Inspector, Net/Disk & Sensors (PgUp/PgDn/Home/End)",
+    ),
+    (
+        "←/→ [ ]",
+        "Switch process in Inspector, focus pane in Net/Disk, or step sort",
     ),
     ("/", "Live filter processes (Esc clears)"),
     ("t", "Toggle process tree / flat view"),
     (
-        "s/c/M/p/n/d",
-        "Sort processes (repeat key or press r to reverse)",
+        "s/S </> c/M/p/u/U/n/d",
+        "Sort processes (repeat or r/R to reverse; works in Inspector)",
     ),
     (
         "i / Enter",

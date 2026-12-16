@@ -28,6 +28,7 @@ pub struct UiState {
     pub mirrored: bool,
     pub show_help: bool,
     pub sensors_scroll: usize,
+    pub io_ui: views::io::IoUiState,
     pub proc_ui: ProcessUiState,
     pub bar_anims: BarAnimations,
     pub tab_hitboxes: Vec<TabHitbox>,
@@ -89,6 +90,7 @@ pub fn render_frame(
             state,
             frac,
             ui.mirrored,
+            &mut ui.io_ui,
             &mut ui.bar_anims,
             now,
             theme,
@@ -123,45 +125,102 @@ pub fn render_frame(
         views::help::render_help_modal(buf, area, theme);
     }
 
-    let hints: &[(&str, &str)] = match ui.active_tab {
-        4 if ui.proc_ui.show_inspector => &[
-            ("Esc/i", "Close"),
-            ("↑/↓ j/k", "Process"),
-            ("PgUp/PgDn", "Scroll"),
-            ("K", "Signal"),
-            ("Space", "Pause"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        4 => &[
-            ("1-6", "Tabs"),
-            ("/", "Filter"),
-            ("t", "Tree"),
-            ("s", "Sort"),
-            ("r", "Order"),
-            ("i", "Info"),
-            ("K", "Signal"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        5 => &[
-            ("1-6", "Tabs"),
-            ("↑/↓ j/k", "Scroll"),
-            ("Space", "Pause"),
-            ("+/-", "Rate"),
-            ("T", "Theme"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        _ => &[
-            ("1-6", "Tabs"),
-            ("Space", "Pause"),
-            ("+/-", "Rate"),
-            ("T", "Theme"),
-            ("m", "Mirror"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
+    let hints: &[(&str, &str)] = if ui.show_help {
+        &[("Esc/?/h/q", "Close")]
+    } else if ui.proc_ui.signal_modal.is_some() {
+        &[
+            ("↑/↓ j/k", "Signal"),
+            ("Enter", "Send"),
+            ("Esc/q", "Cancel"),
+        ]
+    } else if ui.active_tab == 4 && ui.proc_ui.filter_active {
+        &[("Enter", "Keep"), ("Backspace", "Del"), ("Esc", "Clear")]
+    } else {
+        match ui.active_tab {
+            0 => &[
+                ("1-6", "Tabs"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("T", "Theme"),
+                ("m", "Mirror"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            1 | 2 => &[
+                ("1-6", "Tabs"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("r", "Refresh"),
+                ("T", "Theme"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            3 if ui.io_ui.overflow_count() >= 2 => &[
+                ("1-6", "Tabs"),
+                ("↑/↓", "Scroll"),
+                ("←/→", "Pane"),
+                ("Space", "Pause"),
+                ("m", "Mirror"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            3 if ui.io_ui.overflow_count() == 1 => &[
+                ("1-6", "Tabs"),
+                ("↑/↓", "Scroll"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("m", "Mirror"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            3 => &[
+                ("1-6", "Tabs"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("T", "Theme"),
+                ("m", "Mirror"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            4 if ui.proc_ui.show_inspector => &[
+                ("Esc/i", "Close"),
+                ("↑/↓ j/k", "Scroll"),
+                ("←/→ []", "Proc"),
+                ("s/r", "Sort"),
+                ("K", "Signal"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            4 => &[
+                ("1-6", "Tabs"),
+                ("/", "Filter"),
+                ("t", "Tree"),
+                ("s", "Sort"),
+                ("r", "Order"),
+                ("i", "Info"),
+                ("K", "Signal"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            5 => &[
+                ("1-6", "Tabs"),
+                ("↑/↓ j/k", "Scroll"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("T", "Theme"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            _ => &[
+                ("1-6", "Tabs"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("r", "Refresh"),
+                ("T", "Theme"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+        }
     };
     let active_toast = ui.toast.as_ref().and_then(|(msg, until)| {
         if now < *until {
@@ -1068,6 +1127,14 @@ mod tests {
                     hdr.contains("/26"),
                     "expected scroll range in Temperatures header at {w}x{h}: {hdr:?}"
                 );
+                let sb_x = ((w as f32 * 0.6).round() as u16).saturating_sub(1);
+                assert!(
+                    (3..h - 1).any(|y| matches!(buf[(sb_x, y)].symbol(), "│" | "┃"))
+                        || (3..h - 1).any(|y| {
+                            (0..w).any(|x| matches!(buf[(x, y)].symbol(), "│" | "┃"))
+                        }),
+                    "expected scrollbar glyphs on overflowing Sensors tab at {w}x{h}"
+                );
             }
         }
     }
@@ -1932,11 +1999,12 @@ mod tests {
             "[deleted]",
             "systemd (1) › worker (420)",
             "1 direct · 1 desc",
-            "42 entries",
+            "24/1024",
             "Esc/i",
         ] {
             assert!(full.contains(token), "missing {token:?} in inspector view");
         }
+        assert!(!full.contains("Env Vars"));
         // Scheduling card renders in the right column (x >= 60).
         let right_half: String = (0..36)
             .map(|y| (60..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
@@ -1985,7 +2053,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(!stale_txt.contains("[deleted]"));
-        assert!(!stale_txt.contains("42 entries"));
+        assert!(!stale_txt.contains("24/1024"));
     }
 
     #[test]
@@ -2134,5 +2202,586 @@ mod tests {
                 "missing 2.00 MiB/s on tab {tab}"
             );
         }
+    }
+
+    #[test]
+    fn process_inspector_shows_scrollbar_badge_and_scrolls_to_bottom() {
+        let mut state = sample_state();
+        let mut procs: Vec<retch_sysinfo::ProcessSnapshot> = vec![
+            serde_json::from_value(serde_json::json!({
+                "pid": 1, "ppid": 0, "uid": 0, "user": "root", "name": "systemd",
+                "cmdline": "/usr/lib/systemd/systemd", "state": "Sleeping",
+                "cpu_pct": 0.2, "mem_rss_bytes": 12_582_912, "mem_virt_bytes": 100_000_000,
+                "mem_pct": 0.1, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 1, "nice": 0, "uptime_secs": 3600, "start_id": 10
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "pid": 420, "ppid": 1, "uid": 1000, "user": "alice", "name": "worker",
+                "cmdline": "/usr/bin/worker --mode fast --threads 4 --config /etc/worker/prod.toml --extra long-value-that-wraps-cleanly",
+                "state": "Running",
+                "cpu_pct": 37.5, "mem_rss_bytes": 268_435_456, "mem_virt_bytes": 1_073_741_824,
+                "mem_pct": 1.6, "disk_read_bytes_per_sec": 4096.0, "disk_write_bytes_per_sec": 8192.0,
+                "threads": 4, "nice": -2, "uptime_secs": 125, "start_id": 4200
+            }))
+            .unwrap(),
+        ];
+        // Add enough direct children to guarantee overflow even on 120x36.
+        for i in 0..10u32 {
+            procs.push(
+                serde_json::from_value(serde_json::json!({
+                    "pid": 500 + i, "ppid": 420, "uid": 1000, "user": "alice",
+                    "name": format!("child-{i}"), "cmdline": format!("/usr/bin/child-{i}"),
+                    "state": "Sleeping", "cpu_pct": 1.0, "mem_rss_bytes": 10_000_000,
+                    "mem_virt_bytes": 20_000_000, "mem_pct": 0.1,
+                    "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                    "threads": 1, "nice": 0, "uptime_secs": 10, "start_id": 5000 + i as u64
+                }))
+                .unwrap(),
+            );
+        }
+        state.snapshot.processes = Some(procs);
+
+        let mut detail = retch_sysinfo::ProcessDetail::default();
+        detail.pid = 420;
+        detail.ppid = 1;
+        detail.start_id = 4200;
+        detail.pgid = Some(420);
+        detail.sid = Some(420);
+        detail.uid = Some(1000);
+        detail.gid = Some(1000);
+        detail.group = Some("alice".to_string());
+        detail.tty = Some("pts/3".to_string());
+        detail.cgroup = Some("/user.slice/app.scope".to_string());
+        detail.seccomp = Some("filter".to_string());
+        detail.exe = Some("/usr/bin/worker".to_string());
+        detail.cwd = Some("/home/alice/project".to_string());
+        detail.cmdline = Some(
+            "/usr/bin/worker --mode fast --threads 4 --config /etc/worker/prod.toml --tail-marker-xyz"
+                .to_string(),
+        );
+        detail.priority = Some(18);
+        detail.nice = Some(-2);
+        detail.cpu_core = Some(3);
+        detail.cpu_user_ms = Some(12_400);
+        detail.cpu_system_ms = Some(1_200);
+        detail.mem_peak_rss_bytes = Some(300_000_000);
+        detail.mem_anon_bytes = Some(200_000_000);
+        detail.minor_faults = Some(14_200);
+        detail.oom_score = Some(250);
+        detail.io_read_bytes = Some(10_485_760);
+        detail.io_write_bytes = Some(2_097_152);
+        detail.open_fds = Some(24);
+        detail.fd_soft_limit = Some(1024);
+        detail.env_count = Some(42);
+        state.inspected_target = Some((420, 4200));
+        state.inspected_detail = Some(detail);
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        for (w, h) in [(120u16, 36u16), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ui = UiState {
+                active_tab: 4,
+                ..Default::default()
+            };
+            ui.proc_ui.selected_pid = Some(420);
+            ui.proc_ui.show_inspector = true;
+
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            {
+                let buf = terminal.backend().buffer();
+                let row_text =
+                    |y: u16| -> String { (0..w).map(|x| buf[(x, y)].symbol()).collect() };
+                let insp_hdr_y = ui.proc_ui.inspector_area.y - 1;
+                let hdr = row_text(insp_hdr_y);
+                assert!(
+                    hdr.contains('↓') && hdr.contains("[Esc/i]"),
+                    "expected right-aligned ↓ badge and [Esc/i] at {w}x{h}: {hdr:?}"
+                );
+                let sb_x = ui.proc_ui.inspector_area.right() - 1;
+                assert!(
+                    (ui.proc_ui.inspector_area.y..ui.proc_ui.inspector_area.bottom())
+                        .any(|y| buf[(sb_x, y)].symbol() == "┃"),
+                    "expected scrollbar thumb at {w}x{h}"
+                );
+                assert!(
+                    (ui.proc_ui.inspector_area.y..ui.proc_ui.inspector_area.bottom())
+                        .any(|y| buf[(sb_x, y)].symbol() == "│"),
+                    "expected scrollbar track at {w}x{h}"
+                );
+                let status = row_text(h - 1);
+                assert!(
+                    status.contains("Scroll") && status.contains("Proc") && status.contains("Sort"),
+                    "unexpected inspector status hints at {w}x{h}: {status:?}"
+                );
+            }
+
+            // Scrolling to bottom shows the wrapped command marker and flips badge arrow to ↑.
+            ui.proc_ui.inspector_scroll = usize::MAX;
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..w).map(|x| buf[(x, y)].symbol()).collect() };
+            let insp_hdr_y = ui.proc_ui.inspector_area.y - 1;
+            let hdr = row_text(insp_hdr_y);
+            assert!(
+                hdr.contains('↑'),
+                "expected ↑ badge at bottom of inspector at {w}x{h}: {hdr:?}"
+            );
+            let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+            assert!(
+                full.contains("--tail-marker-xyz"),
+                "expected scrolled inspector to show bottom command text at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_table_shows_scrollbar_and_new_sort_headers() {
+        let mut state = sample_state();
+        let procs: Vec<retch_sysinfo::ProcessSnapshot> = (0..40u32)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "pid": 100 + i, "ppid": 1, "uid": 1000, "user": format!("u{i}"),
+                    "name": format!("proc-{i}"), "cmdline": format!("/usr/bin/proc-{i}"),
+                    "state": "Running", "cpu_pct": i as f32, "mem_rss_bytes": 1024 * (i as u64 + 1),
+                    "mem_virt_bytes": 2048, "mem_pct": 0.5,
+                    "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                    "threads": 1, "nice": 0, "uptime_secs": i as u64 * 10, "start_id": i as u64 + 1
+                }))
+                .unwrap()
+            })
+            .collect();
+        state.snapshot.processes = Some(procs);
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+
+        for (col, expected_hdr) in [
+            (views::processes::SortColumn::User, "USER▲"),
+            (views::processes::SortColumn::State, "S▲"),
+            (views::processes::SortColumn::Uptime, "UP▼"),
+        ] {
+            ui.proc_ui.select_sort(col);
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_frame(
+                        frame.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+            let proc_hdr = row_text(2);
+            assert!(
+                proc_hdr.contains("/40 ↓"),
+                "expected right-aligned scroll badge on Processes header: {proc_hdr:?}"
+            );
+            let table_hdr = row_text(ui.proc_ui.header_row);
+            assert!(
+                table_hdr.contains(expected_hdr),
+                "expected {expected_hdr:?} in header: {table_hdr:?}"
+            );
+            let sb_x = ui.proc_ui.table_area.right() - 1;
+            assert!(
+                (ui.proc_ui.table_area.y..ui.proc_ui.table_area.bottom())
+                    .any(|y| buf[(sb_x, y)].symbol() == "┃"),
+                "expected scrollbar thumb on overflowing process table"
+            );
+        }
+    }
+
+    #[test]
+    fn net_disk_tab_shows_scrollbars_badges_clamps_and_scrolls_all_panes() {
+        let mut state = sample_state();
+        state.snapshot.net_io = Some(
+            (0..15u32)
+                .map(|i| {
+                    let mut n = retch_sysinfo::NetIoSnapshot::default();
+                    n.interface = format!("eth{i:02}");
+                    n.is_up = true;
+                    n.is_active = i == 0;
+                    n.rx_total_bytes = 1_000_000 - u64::from(i) * 10_000;
+                    n.tx_total_bytes = 500_000;
+                    n
+                })
+                .collect(),
+        );
+        state.snapshot.disk_io = Some(
+            (0..10u32)
+                .map(|i| {
+                    let mut d = retch_sysinfo::DiskIoSnapshot::default();
+                    d.device = format!("nvme{i}n1");
+                    d.read_bytes_per_sec = 1024.0;
+                    d.busy_pct = Some(20.0);
+                    d
+                })
+                .collect(),
+        );
+        state.snapshot.filesystems = Some(
+            (0..15u32)
+                .map(|i| {
+                    let mut fs = retch_sysinfo::FilesystemSnapshot::default();
+                    fs.mount_point = format!("/mnt/vol{i:02}");
+                    fs.fs_type = "ext4".to_string();
+                    fs.total_bytes = 100 * 1024 * 1024 * 1024;
+                    fs.used_bytes = 20 * 1024 * 1024 * 1024;
+                    fs.usage_pct = 20.0;
+                    fs
+                })
+                .collect(),
+        );
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let mut ui = UiState {
+            active_tab: 3,
+            mirrored: true,
+            ..Default::default()
+        };
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        assert!(ui.io_ui.net_overflow && ui.io_ui.disk_overflow && ui.io_ui.fs_overflow);
+        {
+            let buf = terminal.backend().buffer();
+            let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+            let net_hdr = row_text(ui.io_ui.net_area.y);
+            let disk_hdr = row_text(ui.io_ui.disk_area.y);
+            let fs_hdr = row_text(ui.io_ui.fs_area.y);
+            assert!(
+                net_hdr.contains("● ") && net_hdr.contains("/15 ↓"),
+                "expected focused badge on Interfaces: {net_hdr:?}"
+            );
+            assert!(
+                disk_hdr.contains("/10 ↓"),
+                "missing Devices badge: {disk_hdr:?}"
+            );
+            assert!(
+                fs_hdr.contains("/15 ↓"),
+                "missing Filesystems badge: {fs_hdr:?}"
+            );
+            for pane in [ui.io_ui.net_area, ui.io_ui.disk_area, ui.io_ui.fs_area] {
+                let sb_x = pane.right() - 1;
+                assert!(
+                    (pane.y + 1..pane.bottom()).any(|y| buf[(sb_x, y)].symbol() == "┃"),
+                    "expected scrollbar thumb in pane {pane:?}"
+                );
+            }
+            let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+            assert!(!full.contains("eth14"));
+            assert!(!full.contains("nvme9n1"));
+            assert!(!full.contains("/mnt/vol14"));
+        }
+
+        // Scroll all three panes to the bottom and verify clamping plus revealed tail rows.
+        ui.io_ui.net_scroll = usize::MAX;
+        ui.io_ui.disk_scroll = usize::MAX;
+        ui.io_ui.fs_scroll = usize::MAX;
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        assert!(ui.io_ui.net_scroll < 15);
+        assert!(ui.io_ui.disk_scroll < 10);
+        assert!(ui.io_ui.fs_scroll < 15);
+        let buf = terminal.backend().buffer();
+        let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+        assert!(row_text(ui.io_ui.net_area.y).contains('↑'));
+        assert!(row_text(ui.io_ui.disk_area.y).contains('↑'));
+        assert!(row_text(ui.io_ui.fs_area.y).contains('↑'));
+        let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(full.contains("eth14"));
+        assert!(full.contains("nvme9n1"));
+        assert!(full.contains("/mnt/vol14"));
+    }
+
+    #[test]
+    fn status_bar_hints_only_show_applicable_shortcuts_per_tab_and_modal() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mk_nets = |n: usize| -> Vec<retch_sysinfo::NetIoSnapshot> {
+            (0..n)
+                .map(|i| {
+                    let mut net = retch_sysinfo::NetIoSnapshot::default();
+                    net.interface = format!("eth{i:02}");
+                    net.is_up = true;
+                    net
+                })
+                .collect()
+        };
+        let mk_disks = |n: usize| -> Vec<retch_sysinfo::DiskIoSnapshot> {
+            (0..n)
+                .map(|i| {
+                    let mut d = retch_sysinfo::DiskIoSnapshot::default();
+                    d.device = format!("nvme{i}n1");
+                    d
+                })
+                .collect()
+        };
+
+        let status_for = |w: u16, h: u16, st: &TelemetryState, ui: &mut UiState| -> String {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(frame.buffer_mut(), area, st, ui, &theme, Instant::now());
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            (0..w).map(|x| buf[(x, h - 1)].symbol()).collect()
+        };
+
+        for (w, h) in [(80u16, 24u16), (120, 36)] {
+            let mut state = sample_state();
+            state.snapshot.net_io = Some(Vec::new());
+            state.snapshot.disk_io = Some(Vec::new());
+            state.snapshot.filesystems = Some(Vec::new());
+            let mut ui = UiState::default();
+
+            // 1 Overview: Mirror and Quit (active_tab defaults to 0).
+            let s0 = status_for(w, h, &state, &mut ui);
+            assert!(
+                s0.contains("Mirror") && s0.contains("Quit"),
+                "{w}x{h}: {s0:?}"
+            );
+
+            // 2 CPU & 3 GPU/NPU: Refresh and Quit, never Mirror.
+            for tab in [1usize, 2] {
+                ui.active_tab = tab;
+                let s = status_for(w, h, &state, &mut ui);
+                assert!(!s.contains("Mirror"), "tab {tab} {w}x{h}: {s:?}");
+                assert!(
+                    s.contains("Refresh") && s.contains("Quit"),
+                    "tab {tab} {w}x{h}: {s:?}"
+                );
+            }
+
+            // 4 Net/Disk: Mirror always; Scroll/Pane reflect overflow count.
+            ui.active_tab = 3;
+            let s3_none = status_for(w, h, &state, &mut ui);
+            assert!(
+                s3_none.contains("Mirror") && s3_none.contains("Quit"),
+                "{w}x{h}: {s3_none:?}"
+            );
+            assert!(
+                !s3_none.contains("Scroll") && !s3_none.contains("Pane"),
+                "{w}x{h}: {s3_none:?}"
+            );
+
+            state.snapshot.net_io = Some(mk_nets(18));
+            let s3_one = status_for(w, h, &state, &mut ui);
+            assert!(
+                s3_one.contains("Mirror") && s3_one.contains("Scroll"),
+                "{w}x{h}: {s3_one:?}"
+            );
+            assert!(!s3_one.contains("Pane"), "{w}x{h}: {s3_one:?}");
+
+            state.snapshot.disk_io = Some(mk_disks(12));
+            let s3_multi = status_for(w, h, &state, &mut ui);
+            assert!(
+                s3_multi.contains("Mirror")
+                    && s3_multi.contains("Scroll")
+                    && s3_multi.contains("Pane"),
+                "{w}x{h}: {s3_multi:?}"
+            );
+
+            // 5 Processes: table, filter, inspector, and signal modal.
+            ui.active_tab = 4;
+            let s4_tbl = status_for(w, h, &state, &mut ui);
+            assert!(!s4_tbl.contains("Mirror"), "{w}x{h}: {s4_tbl:?}");
+            assert!(
+                s4_tbl.contains("Sort") && s4_tbl.contains("Order") && s4_tbl.contains("Quit"),
+                "{w}x{h}: {s4_tbl:?}"
+            );
+
+            ui.proc_ui.filter_active = true;
+            let s4_flt = status_for(w, h, &state, &mut ui);
+            assert!(
+                s4_flt.contains("Keep") && s4_flt.contains("Clear"),
+                "{w}x{h}: {s4_flt:?}"
+            );
+            assert!(
+                !s4_flt.contains("Sort") && !s4_flt.contains("Mirror"),
+                "{w}x{h}: {s4_flt:?}"
+            );
+            ui.proc_ui.filter_active = false;
+
+            ui.proc_ui.show_inspector = true;
+            let s4_insp = status_for(w, h, &state, &mut ui);
+            assert!(!s4_insp.contains("Mirror"), "{w}x{h}: {s4_insp:?}");
+            assert!(
+                s4_insp.contains("Close")
+                    && s4_insp.contains("Scroll")
+                    && s4_insp.contains("Proc")
+                    && s4_insp.contains("Sort"),
+                "{w}x{h}: {s4_insp:?}"
+            );
+
+            ui.proc_ui.signal_modal = Some((1234, 5678, "test".to_string(), 0));
+            let s_sig = status_for(w, h, &state, &mut ui);
+            assert!(
+                s_sig.contains("Signal") && s_sig.contains("Send") && s_sig.contains("Cancel"),
+                "{w}x{h}: {s_sig:?}"
+            );
+            ui.proc_ui.signal_modal = None;
+            ui.proc_ui.show_inspector = false;
+
+            // 6 Sensors: Scroll and Quit, never Mirror.
+            ui.active_tab = 5;
+            let s5 = status_for(w, h, &state, &mut ui);
+            assert!(!s5.contains("Mirror"), "{w}x{h}: {s5:?}");
+            assert!(
+                s5.contains("Scroll") && s5.contains("Quit"),
+                "{w}x{h}: {s5:?}"
+            );
+
+            // Help modal: Close only, never Mirror.
+            ui.show_help = true;
+            let s_help = status_for(w, h, &state, &mut ui);
+            assert!(
+                s_help.contains("Close") && !s_help.contains("Mirror"),
+                "{w}x{h}: {s_help:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_badges_never_overwrite_headers_at_80x24() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut state = sample_state();
+        state.snapshot.net_io = Some(
+            (0..15u32)
+                .map(|i| {
+                    let mut n = retch_sysinfo::NetIoSnapshot::default();
+                    n.interface = format!("eth{i:02}");
+                    n.is_up = true;
+                    n
+                })
+                .collect(),
+        );
+        state.snapshot.processes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "pid": 4200, "ppid": 1, "uid": 1000, "user": "alice",
+                "name": "very-long-process-name", "cmdline": "/usr/bin/very-long-process-name",
+                "state": "Running", "cpu_pct": 37.5, "mem_rss_bytes": 100_000_000,
+                "mem_virt_bytes": 200_000_000, "mem_pct": 1.0,
+                "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 4, "nice": 0, "uptime_secs": 3600, "start_id": 42000
+            }))
+            .unwrap(),
+        ]);
+
+        // 4 Net/Disk at 80x24 drops the decorative subtitle rather than overwriting "Packets".
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut ui = UiState {
+            active_tab: 3,
+            mirrored: true,
+            ..Default::default()
+        };
+        term.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let net_hdr: String = (0..40)
+            .map(|x| term.backend().buffer()[(x, ui.io_ui.net_area.y)].symbol())
+            .collect();
+        assert!(
+            net_hdr.starts_with("▎ Interfaces ─"),
+            "expected clean rule after title on 80x24 Interfaces: {net_hdr:?}"
+        );
+        assert!(
+            net_hdr.contains("/15 ↓") && !net_hdr.contains("Pac "),
+            "badge overwrote subtitle on 80x24 Interfaces: {net_hdr:?}"
+        );
+
+        // 5 Processes Inspector at 80x24 keeps title, badge, and [Esc/i] separated without overlap.
+        ui.active_tab = 4;
+        ui.proc_ui.show_inspector = true;
+        term.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let insp_hdr_y = ui.proc_ui.inspector_area.y - 1;
+        let insp_hdr: String = (0..80)
+            .map(|x| term.backend().buffer()[(x, insp_hdr_y)].symbol())
+            .collect();
+        assert!(
+            insp_hdr.contains("Inspector — PID 4200")
+                && insp_hdr.contains('↓')
+                && insp_hdr.ends_with("[Esc/i]"),
+            "unexpected 80x24 inspector header: {insp_hdr:?}"
+        );
+        assert!(
+            insp_hdr.contains("… ") || insp_hdr.contains("─ "),
+            "expected clean separator before inspector right badge: {insp_hdr:?}"
+        );
     }
 }
