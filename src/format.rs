@@ -71,7 +71,7 @@ pub fn format_bit_rate(bytes_per_sec: f64) -> String {
     }
     let mut val = bits / 1000.0;
     let mut idx = 0usize;
-    while val >= 999.95 && idx < UNITS.len() - 1 {
+    while val >= 999.5 && idx < UNITS.len() - 1 {
         val /= 1000.0;
         idx += 1;
     }
@@ -135,7 +135,7 @@ pub fn format_count(n: u64) -> String {
     const UNITS: [&str; 3] = ["K", "M", "G"];
     let mut val = n as f64 / 1_000.0;
     let mut idx = 0usize;
-    while val >= 999.95 && idx < UNITS.len() - 1 {
+    while val >= 999.5 && idx < UNITS.len() - 1 {
         val /= 1_000.0;
         idx += 1;
     }
@@ -323,6 +323,8 @@ mod tests {
         assert_eq!(format_bit_rate(999.5 / 8.0), "1.00 Kbps");
         assert_eq!(format_bit_rate(125_000.0), "1.00 Mbps");
         assert_eq!(format_bit_rate(1_550_000.0), "12.4 Mbps");
+        assert_eq!(format_bit_rate(999_499.0 / 8.0), "999 Kbps");
+        assert_eq!(format_bit_rate(999_500.0 / 8.0), "1.00 Mbps");
         assert_eq!(format_bit_rate(999_950.0 / 8.0), "1.00 Mbps");
         assert_eq!(format_bit_rate(125_000_000.0), "1.00 Gbps");
 
@@ -369,6 +371,8 @@ mod tests {
         assert_eq!(format_count(0), "0");
         assert_eq!(format_count(820), "820");
         assert_eq!(format_count(12_400), "12.4K");
+        assert_eq!(format_count(999_499), "999K");
+        assert_eq!(format_count(999_500), "1.00M");
         assert_eq!(format_count(1_250_000), "1.25M");
         assert_eq!(format_count(3_400_000_000), "3.40G");
     }

@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.0" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.1" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -99,7 +99,7 @@ Cycle through built\-in color theme presets (and back to any active custom or ex
 .RE
 \fB`\f[CR]m\fP`\fP
 .RS
-Toggle between mirrored dual\-horizon and stacked I/O wave layouts\.
+Toggle between mirrored dual\-horizon and stacked I/O wave layouts (Overview and Net/Disk tabs)\.
 .RE
 \fB`\f[CR]r\fP`\fP
 .RS
@@ -114,10 +114,20 @@ Toggle the help overlay\.
 Quit \fBtach\fP\.
 .RE
 
-.SS "Processes Tab (5)"
-\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
+.SS "Net/Disk Tab (4)"
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
-Move row selection down, up, by page, or to top/bottom (mouse click and scroll wheel are also supported)\. When the Process Inspector is open, `\f[CR]j\fP`/`\f[CR]k\fP` step across processes while `\f[CR]PgUp\fP`/`\f[CR]PgDn\fP`/`\f[CR]Home\fP`/`\f[CR]End\fP` and mouse wheel scroll inspector details\.
+Scroll the focused overflowing pane (`\f[CR]Interfaces\fP`, `\f[CR]Devices\fP`, or `\f[CR]Filesystems\fP`)\. Mouse hover scrolling targets the pane under the cursor directly\.
+.RE
+\fB`\f[CR]Left\fP` / `\f[CR]Right\fP`, `\f[CR][\fP` / `\f[CR]]\fP`, or click\fP
+.RS
+Switch scroll focus between `\f[CR]Interfaces\fP`, `\f[CR]Devices\fP`, and `\f[CR]Filesystems\fP`\. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`\f[CR]*\fP`)\.
+.RE
+
+.SS "Processes Tab (5)"
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
+.RS
+Move row selection down, up, by half\-page/page, or to top/bottom in the table (mouse click and scroll wheel are also supported)\. When the Process Inspector is open, these keys scroll the inspector data pane directly (`\f[CR]Left\fP`/`\f[CR]Right\fP`, `\f[CR][\fP`/`\f[CR]]\fP`, or clicking/wheeling the 3\-row continuity strip switch processes)\.
 .RE
 \fB`\f[CR]/\fP`\fP
 .RS
@@ -127,17 +137,17 @@ Enter live filter mode (`\f[CR]Enter\fP` keeps filter, `\f[CR]Esc\fP` clears and
 .RS
 Toggle between process tree view and flat table view\.
 .RE
-\fB`\f[CR]s\fP`\fP
+\fB`\f[CR]s\fP` / `\f[CR]>\fP` (`\f[CR]S\fP` / `\f[CR]<\fP`), `\f[CR]Left\fP` / `\f[CR]Right\fP`\fP
 .RS
-Cycle sort column\.
+Cycle sort column forward or backward across all table columns (`\f[CR]PID\fP`, `\f[CR]USER\fP`, `\f[CR]S\fP`, `\f[CR]CPU%\fP`, `\f[CR]MEM%\fP`/`\f[CR]RSS\fP`, `\f[CR]IO/s\fP`, `\f[CR]UP\fP`, `\f[CR]COMMAND\fP`)\. Click any column header to sort directly; `\f[CR]s\fP`/`\f[CR]S\fP`/`\f[CR]<\fP`/`\f[CR]>\fP` also work while the Process Inspector is open\.
 .RE
-\fB`\f[CR]c\fP`, `\f[CR]M\fP`, `\f[CR]p\fP`, `\f[CR]n\fP`, `\f[CR]d\fP`\fP
+\fB`\f[CR]c\fP`, `\f[CR]M\fP`, `\f[CR]p\fP`, `\f[CR]u\fP`, `\f[CR]U\fP`, `\f[CR]n\fP`, `\f[CR]d\fP`\fP
 .RS
-Sort directly by CPU, Memory, PID, Name, or Disk I/O (repeat the active key to reverse sort order)\.
+Sort directly by CPU, Memory, PID, User, Uptime, Name, or Disk I/O (repeat the active key to reverse sort order; works in both table and inspector views)\.
 .RE
 \fB`\f[CR]r\fP`, `\f[CR]R\fP`\fP
 .RS
-Reverse sort direction\.
+Reverse sort direction (works in both table and inspector views)\.
 .RE
 \fB`\f[CR]i\fP`, `\f[CR]Enter\fP`\fP
 .RS
@@ -149,7 +159,7 @@ Open the PID\-reuse\-safe signal confirmation modal (`\f[CR]j\fP`/`\f[CR]k\fP` o
 .RE
 
 .SS "Sensors Tab (6)"
-\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
 Scroll sensor groups down, up, by page, or back to top/bottom (mouse scroll wheel is also supported)\.
 .RE

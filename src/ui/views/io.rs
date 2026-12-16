@@ -15,7 +15,10 @@ use crate::collector::TelemetryState;
 use crate::format::{format_bit_rate, format_bytes, format_pct, format_rate, truncate_ellipsis};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::braille_wave::{DualWavePanel, RateUnit};
-use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
+use crate::ui::widgets::chrome::{
+    draw_section_header, draw_section_header_right, draw_section_header_spans,
+    draw_vertical_scrollbar, format_scroll_badge,
+};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
 /// Orders network interfaces so active and traffic-bearing links appear before idle virtual ones.
@@ -41,6 +44,115 @@ pub(crate) fn ordered_net_interfaces(
     ordered
 }
 
+/// Selectable scrollable panes on the `4 Net/Disk` tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IoPane {
+    #[default]
+    Interfaces,
+    Devices,
+    Filesystems,
+}
+
+impl IoPane {
+    /// Advances focus to the next pane (`Interfaces -> Devices -> Filesystems`).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Interfaces => Self::Devices,
+            Self::Devices => Self::Filesystems,
+            Self::Filesystems => Self::Interfaces,
+        }
+    }
+
+    /// Moves focus to the previous pane (`Interfaces -> Filesystems -> Devices`).
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Interfaces => Self::Filesystems,
+            Self::Devices => Self::Interfaces,
+            Self::Filesystems => Self::Devices,
+        }
+    }
+}
+
+/// Interactive scroll offsets, focus state, and hitboxes for the `4 Net/Disk` tab.
+#[derive(Debug, Clone, Default)]
+pub struct IoUiState {
+    pub focused: IoPane,
+    pub net_scroll: usize,
+    pub disk_scroll: usize,
+    pub fs_scroll: usize,
+    pub net_area: Rect,
+    pub disk_area: Rect,
+    pub fs_area: Rect,
+    pub net_overflow: bool,
+    pub disk_overflow: bool,
+    pub fs_overflow: bool,
+}
+
+impl IoUiState {
+    /// Advances keyboard scroll focus to the next pane.
+    pub fn focus_next(&mut self) {
+        self.focused = self.focused.next();
+    }
+
+    /// Moves keyboard scroll focus to the previous pane.
+    pub fn focus_prev(&mut self) {
+        self.focused = self.focused.prev();
+    }
+
+    /// Counts how many `Net/Disk` panes currently have off-screen rows.
+    pub fn overflow_count(&self) -> usize {
+        usize::from(self.net_overflow)
+            + usize::from(self.disk_overflow)
+            + usize::from(self.fs_overflow)
+    }
+
+    /// Returns whether the currently focused pane has off-screen rows.
+    pub fn focused_overflows(&self) -> bool {
+        match self.focused {
+            IoPane::Interfaces => self.net_overflow,
+            IoPane::Devices => self.disk_overflow,
+            IoPane::Filesystems => self.fs_overflow,
+        }
+    }
+
+    /// Moves focus to the first overflowing pane when the focused pane already fits.
+    pub fn ensure_scrollable_focus(&mut self) {
+        if self.focused_overflows() {
+            return;
+        }
+        if self.net_overflow {
+            self.focused = IoPane::Interfaces;
+        } else if self.disk_overflow {
+            self.focused = IoPane::Devices;
+        } else if self.fs_overflow {
+            self.focused = IoPane::Filesystems;
+        }
+    }
+
+    /// Adjusts `pane`'s scroll offset by signed `delta` with saturating arithmetic.
+    pub fn scroll_pane(&mut self, pane: IoPane, delta: isize) {
+        let slot = self.scroll_slot_mut(pane);
+        if delta < 0 {
+            *slot = slot.saturating_sub(delta.unsigned_abs());
+        } else {
+            *slot = slot.saturating_add(delta as usize);
+        }
+    }
+
+    /// Sets `pane`'s scroll offset directly (clamped during render).
+    pub fn scroll_pane_to(&mut self, pane: IoPane, pos: usize) {
+        *self.scroll_slot_mut(pane) = pos;
+    }
+
+    fn scroll_slot_mut(&mut self, pane: IoPane) -> &mut usize {
+        match pane {
+            IoPane::Interfaces => &mut self.net_scroll,
+            IoPane::Devices => &mut self.disk_scroll,
+            IoPane::Filesystems => &mut self.fs_scroll,
+        }
+    }
+}
+
 /// Renders the `4 Net/Disk` deep-dive view (Network left, Disk right, matching `1 Overview`).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -49,11 +161,18 @@ pub fn render(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    io_ui: &mut IoUiState,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
 ) {
     if area.width < 16 || area.height < 10 {
+        io_ui.net_area = Rect::default();
+        io_ui.disk_area = Rect::default();
+        io_ui.fs_area = Rect::default();
+        io_ui.net_overflow = false;
+        io_ui.disk_overflow = false;
+        io_ui.fs_overflow = false;
         return;
     }
     let halves = Layout::default()
@@ -61,39 +180,156 @@ pub fn render(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
-    render_net_side(buf, halves[0], state, scroll_frac, mirrored, now, theme);
     let d_area = Rect::new(
         halves[1].x + 1,
         halves[1].y,
         halves[1].width.saturating_sub(1),
         halves[1].height,
     );
-    render_disk_side(buf, d_area, state, scroll_frac, mirrored, anims, now, theme);
+
+    // Precompute overflow flags across all three scrollable panes so header focus dots agree.
+    let net_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length((halves[0].height / 3).clamp(5, 10)),
+            Constraint::Length(1),
+            Constraint::Min(4),
+        ])
+        .split(halves[0]);
+    let disk_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length((d_area.height / 3).clamp(5, 10)),
+            Constraint::Length(1),
+            Constraint::Length((d_area.height / 4).clamp(3, 8)),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(d_area);
+
+    let net_ordered = state
+        .snapshot
+        .net_io
+        .as_deref()
+        .map(ordered_net_interfaces)
+        .unwrap_or_default();
+    let net_visible = (net_chunks[3].height / 2).max(1) as usize;
+    let net_max_scroll = net_ordered.len().saturating_sub(net_visible);
+    io_ui.net_scroll = io_ui.net_scroll.min(net_max_scroll);
+    io_ui.net_overflow = net_max_scroll > 0;
+    io_ui.net_area = Rect::new(
+        net_chunks[2].x,
+        net_chunks[2].y,
+        net_chunks[2].width,
+        net_chunks[2].height + net_chunks[3].height,
+    );
+
+    let disks = state.snapshot.disk_io.as_deref().unwrap_or(&[]);
+    let disk_visible = disk_chunks[3].height as usize;
+    let disk_max_scroll = disks.len().saturating_sub(disk_visible);
+    io_ui.disk_scroll = io_ui.disk_scroll.min(disk_max_scroll);
+    io_ui.disk_overflow = disk_max_scroll > 0;
+    io_ui.disk_area = Rect::new(
+        disk_chunks[2].x,
+        disk_chunks[2].y,
+        disk_chunks[2].width,
+        disk_chunks[2].height + disk_chunks[3].height,
+    );
+
+    let fses = state.snapshot.filesystems.as_deref().unwrap_or(&[]);
+    let fs_visible = disk_chunks[5].height as usize;
+    let fs_max_scroll = fses.len().saturating_sub(fs_visible);
+    io_ui.fs_scroll = io_ui.fs_scroll.min(fs_max_scroll);
+    io_ui.fs_overflow = fs_max_scroll > 0;
+    io_ui.fs_area = Rect::new(
+        disk_chunks[4].x,
+        disk_chunks[4].y,
+        disk_chunks[4].width,
+        disk_chunks[4].height + disk_chunks[5].height,
+    );
+
+    let multi_overflow = io_ui.overflow_count() > 1;
+    render_net_side(
+        buf,
+        &net_chunks,
+        &net_ordered,
+        net_visible,
+        state,
+        scroll_frac,
+        mirrored,
+        io_ui,
+        multi_overflow,
+        now,
+        theme,
+    );
+    render_disk_side(
+        buf,
+        &disk_chunks,
+        disks,
+        disk_visible,
+        fses,
+        fs_visible,
+        state,
+        scroll_frac,
+        mirrored,
+        io_ui,
+        multi_overflow,
+        anims,
+        now,
+        theme,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pane_scroll_badge(
+    buf: &mut Buffer,
+    header_area: Rect,
+    offset: usize,
+    visible: usize,
+    total: usize,
+    is_focused: bool,
+    multi_overflow: bool,
+    theme: &Theme,
+) {
+    let Some(badge) = format_scroll_badge(offset, visible, total) else {
+        return;
+    };
+    if multi_overflow && is_focused {
+        draw_section_header_right(
+            buf,
+            header_area,
+            &[("● ", theme.accent), (&badge, theme.accent)],
+            theme,
+        );
+    } else {
+        let color = if multi_overflow {
+            theme.fg_muted
+        } else {
+            theme.accent
+        };
+        draw_section_header_right(buf, header_area, &[(&badge, color)], theme);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_disk_side(
     buf: &mut Buffer,
-    area: Rect,
+    chunks: &[Rect],
+    disks: &[retch_sysinfo::DiskIoSnapshot],
+    disk_visible: usize,
+    fses: &[retch_sysinfo::FilesystemSnapshot],
+    fs_visible: usize,
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    io_ui: &IoUiState,
+    multi_overflow: bool,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
 ) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length((area.height / 3).clamp(5, 10)),
-            Constraint::Length(1),
-            Constraint::Length((area.height / 4).clamp(3, 8)),
-            Constraint::Length(1),
-            Constraint::Min(3),
-        ])
-        .split(area);
-
     let r_now = state.history.disk_read_total.latest().unwrap_or(0.0);
     let w_now = state.history.disk_write_total.latest().unwrap_or(0.0);
     let r_str = format!("R {}", format_rate(r_now));
@@ -149,126 +385,187 @@ fn render_disk_side(
         theme.disk_w,
         theme,
     );
-    if let Some(ref disks) = state.snapshot.disk_io {
-        for (i, d) in disks.iter().take(chunks[3].height as usize).enumerate() {
-            let y = chunks[3].y + i as u16;
-            let iops = match (d.read_iops, d.write_iops) {
-                (Some(r), Some(w)) => format!("{:>4.0}/{:<4.0} ", r, w),
-                _ => "          ".to_string(),
-            };
-            let has_busy = d.busy_pct.is_some();
-            let avail = if has_busy && chunks[3].width > 54 {
-                chunks[3].width.saturating_sub(14)
-            } else {
-                chunks[3].width
-            };
-            let line = Line::from(vec![
-                Span::styled(
-                    format!(" {:<10} ", truncate_ellipsis(&d.device, 10)),
-                    Style::default().fg(theme.fg),
-                ),
-                Span::styled(
-                    format!("R {:>8}", format_rate(d.read_bytes_per_sec)),
-                    Style::default().fg(theme.disk_r),
-                ),
-                Span::styled(" ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    format!("W {:>8}", format_rate(d.write_bytes_per_sec)),
-                    Style::default().fg(theme.disk_w),
-                ),
-                Span::styled(format!(" {iops}"), Style::default().fg(theme.fg_muted)),
-            ]);
-            buf.set_line(chunks[3].x, y, &line, avail);
-            if let Some(busy) = d.busy_pct
-                && chunks[3].width > 54
-            {
-                let busy_anim = anims.sample(&format!("disk.{}.busy", d.device), busy, now);
-                let bx = chunks[3].right().saturating_sub(13);
-                GlowBar {
-                    pct: busy_anim,
-                    ramp: if busy_anim > 80.0 {
-                        theme.crit_ramp
-                    } else {
-                        theme.disk_r_ramp
-                    },
-                    track_style: Style::default().fg(theme.rule),
-                    no_color: theme.no_color,
-                }
-                .render(Rect::new(bx, y, 7, 1), buf);
-                buf.set_string(
-                    bx + 8,
-                    y,
-                    format!("{busy_anim:>3.0}%"),
-                    Style::default().fg(theme.fg_muted),
-                );
+    draw_pane_scroll_badge(
+        buf,
+        chunks[2],
+        io_ui.disk_scroll,
+        disk_visible,
+        disks.len(),
+        io_ui.focused == IoPane::Devices,
+        multi_overflow,
+        theme,
+    );
+    let dev_inner = if io_ui.disk_overflow {
+        Rect::new(
+            chunks[3].x,
+            chunks[3].y,
+            chunks[3].width.saturating_sub(2),
+            chunks[3].height,
+        )
+    } else {
+        chunks[3]
+    };
+    for (i, d) in disks
+        .iter()
+        .skip(io_ui.disk_scroll)
+        .take(disk_visible)
+        .enumerate()
+    {
+        let y = dev_inner.y + i as u16;
+        let iops = match (d.read_iops, d.write_iops) {
+            (Some(r), Some(w)) => format!("{:>4.0}/{:<4.0} ", r, w),
+            _ => "          ".to_string(),
+        };
+        let has_busy = d.busy_pct.is_some();
+        let avail = if has_busy && dev_inner.width > 54 {
+            dev_inner.width.saturating_sub(14)
+        } else {
+            dev_inner.width
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {:<10} ", truncate_ellipsis(&d.device, 10)),
+                Style::default().fg(theme.fg),
+            ),
+            Span::styled(
+                format!("R {:>8}", format_rate(d.read_bytes_per_sec)),
+                Style::default().fg(theme.disk_r),
+            ),
+            Span::styled(" ", Style::default().fg(theme.fg_muted)),
+            Span::styled(
+                format!("W {:>8}", format_rate(d.write_bytes_per_sec)),
+                Style::default().fg(theme.disk_w),
+            ),
+            Span::styled(format!(" {iops}"), Style::default().fg(theme.fg_muted)),
+        ]);
+        buf.set_line(dev_inner.x, y, &line, avail);
+        if let Some(busy) = d.busy_pct
+            && dev_inner.width > 54
+        {
+            let busy_anim = anims.sample(&format!("disk.{}.busy", d.device), busy, now);
+            let bx = dev_inner.right().saturating_sub(13);
+            GlowBar {
+                pct: busy_anim,
+                ramp: if busy_anim > 80.0 {
+                    theme.crit_ramp
+                } else {
+                    theme.disk_r_ramp
+                },
+                track_style: Style::default().fg(theme.rule),
+                no_color: theme.no_color,
             }
+            .render(Rect::new(bx, y, 7, 1), buf);
+            buf.set_string(
+                bx + 8,
+                y,
+                format!("{busy_anim:>3.0}%"),
+                Style::default().fg(theme.fg_muted),
+            );
         }
+    }
+    if io_ui.disk_overflow {
+        draw_vertical_scrollbar(
+            buf,
+            chunks[3],
+            io_ui.disk_scroll,
+            disk_visible,
+            disks.len(),
+            theme,
+        );
     }
 
     draw_section_header(buf, chunks[4], "Filesystems", "", theme.accent, theme);
-    if let Some(ref fses) = state.snapshot.filesystems {
-        for (i, fs) in fses.iter().take(chunks[5].height as usize).enumerate() {
-            let y = chunks[5].y + i as u16;
-            let pct_anim = anims.sample(&format!("fs.{}", fs.mount_point), fs.usage_pct, now);
-            let mp = truncate_ellipsis(&fs.mount_point, 14);
-            let size = format!(
-                "{}/{}",
-                format_bytes(fs.used_bytes),
-                format_bytes(fs.total_bytes)
-            );
-            let head = format!(" {mp:<14} {:<6} ", truncate_ellipsis(&fs.fs_type, 6));
-            buf.set_string(chunks[5].x, y, &head, Style::default().fg(theme.fg));
-            let tail = format!(" {} {size}", format_pct(pct_anim));
-            let bar_x = chunks[5].x + head.chars().count() as u16;
-            let bar_w = chunks[5]
-                .right()
-                .saturating_sub(bar_x + tail.chars().count() as u16 + 1);
-            if bar_w >= 4 {
-                GlowBar {
-                    pct: pct_anim,
-                    ramp: if pct_anim >= 90.0 {
-                        theme.crit_ramp
-                    } else if pct_anim >= 75.0 {
-                        theme.warn_ramp
-                    } else {
-                        theme.mem_ramp
-                    },
-                    track_style: Style::default().fg(theme.rule),
-                    no_color: theme.no_color,
-                }
-                .render(Rect::new(bar_x, y, bar_w, 1), buf);
-                buf.set_string(bar_x + bar_w, y, &tail, Style::default().fg(theme.fg_muted));
-            } else {
-                buf.set_string(
-                    bar_x,
-                    y,
-                    truncate_ellipsis(&tail, chunks[5].right().saturating_sub(bar_x) as usize),
-                    Style::default().fg(theme.fg_muted),
-                );
+    draw_pane_scroll_badge(
+        buf,
+        chunks[4],
+        io_ui.fs_scroll,
+        fs_visible,
+        fses.len(),
+        io_ui.focused == IoPane::Filesystems,
+        multi_overflow,
+        theme,
+    );
+    let fs_inner = if io_ui.fs_overflow {
+        Rect::new(
+            chunks[5].x,
+            chunks[5].y,
+            chunks[5].width.saturating_sub(2),
+            chunks[5].height,
+        )
+    } else {
+        chunks[5]
+    };
+    for (i, fs) in fses
+        .iter()
+        .skip(io_ui.fs_scroll)
+        .take(fs_visible)
+        .enumerate()
+    {
+        let y = fs_inner.y + i as u16;
+        let pct_anim = anims.sample(&format!("fs.{}", fs.mount_point), fs.usage_pct, now);
+        let mp = truncate_ellipsis(&fs.mount_point, 14);
+        let size = format!(
+            "{}/{}",
+            format_bytes(fs.used_bytes),
+            format_bytes(fs.total_bytes)
+        );
+        let head = format!(" {mp:<14} {:<6} ", truncate_ellipsis(&fs.fs_type, 6));
+        buf.set_string(fs_inner.x, y, &head, Style::default().fg(theme.fg));
+        let tail = format!(" {} {size}", format_pct(pct_anim));
+        let bar_x = fs_inner.x + head.chars().count() as u16;
+        let bar_w = fs_inner
+            .right()
+            .saturating_sub(bar_x + tail.chars().count() as u16 + 1);
+        if bar_w >= 4 {
+            GlowBar {
+                pct: pct_anim,
+                ramp: if pct_anim >= 90.0 {
+                    theme.crit_ramp
+                } else if pct_anim >= 75.0 {
+                    theme.warn_ramp
+                } else {
+                    theme.mem_ramp
+                },
+                track_style: Style::default().fg(theme.rule),
+                no_color: theme.no_color,
             }
+            .render(Rect::new(bar_x, y, bar_w, 1), buf);
+            buf.set_string(bar_x + bar_w, y, &tail, Style::default().fg(theme.fg_muted));
+        } else {
+            buf.set_string(
+                bar_x,
+                y,
+                truncate_ellipsis(&tail, fs_inner.right().saturating_sub(bar_x) as usize),
+                Style::default().fg(theme.fg_muted),
+            );
         }
+    }
+    if io_ui.fs_overflow {
+        draw_vertical_scrollbar(
+            buf,
+            chunks[5],
+            io_ui.fs_scroll,
+            fs_visible,
+            fses.len(),
+            theme,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_net_side(
     buf: &mut Buffer,
-    area: Rect,
+    chunks: &[Rect],
+    net_ordered: &[&retch_sysinfo::NetIoSnapshot],
+    net_visible: usize,
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    io_ui: &IoUiState,
+    multi_overflow: bool,
     now: Instant,
     theme: &Theme,
 ) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length((area.height / 3).clamp(5, 10)),
-            Constraint::Length(1),
-            Constraint::Min(4),
-        ])
-        .split(area);
-
     let horizon = Some(crate::format::graph_horizon_secs(
         state.history.capacity(),
         state.sample_interval,
@@ -324,76 +621,104 @@ fn render_net_side(
         theme.net_tx,
         theme,
     );
+    draw_pane_scroll_badge(
+        buf,
+        chunks[2],
+        io_ui.net_scroll,
+        net_visible,
+        net_ordered.len(),
+        io_ui.focused == IoPane::Interfaces,
+        multi_overflow,
+        theme,
+    );
 
-    if let Some(ref nets) = state.snapshot.net_io {
-        let mut y = chunks[3].y;
-        for iface in ordered_net_interfaces(nets) {
-            if y >= chunks[3].bottom() {
-                break;
-            }
-            let badge = if iface.is_active {
-                "● UP"
-            } else if iface.is_up {
-                "○ UP"
-            } else {
-                "· DN"
-            };
-            let badge_style = if iface.is_active {
-                Style::default().fg(theme.good).add_modifier(Modifier::BOLD)
-            } else if iface.is_up {
-                Style::default().fg(theme.fg_muted)
-            } else {
-                Style::default().fg(theme.fg_dim)
-            };
-            let speed = iface
-                .link_speed_mbps
-                .map(|m| format!("{m}M"))
-                .unwrap_or_default();
-            buf.set_string(chunks[3].x + 1, y, badge, badge_style);
-            let line = Line::from(vec![
-                Span::styled(
-                    format!(
-                        " {:<12} {:>6}  ",
-                        truncate_ellipsis(&iface.interface, 12),
-                        speed
-                    ),
-                    Style::default().fg(theme.fg),
-                ),
-                Span::styled(
-                    format!("↓ {:>10}", format_bit_rate(iface.rx_bytes_per_sec)),
-                    Style::default().fg(theme.net_rx),
-                ),
-                Span::styled("  ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    format!("↑ {:>10}", format_bit_rate(iface.tx_bytes_per_sec)),
-                    Style::default().fg(theme.net_tx),
-                ),
-            ]);
-            buf.set_line(chunks[3].x + 5, y, &line, chunks[3].width.saturating_sub(6));
-            y += 1;
-            if y < chunks[3].bottom() {
-                let mut sub_parts = Vec::new();
-                if let (Some(r), Some(t)) = (iface.rx_packets_per_sec, iface.tx_packets_per_sec) {
-                    sub_parts.push(format!("pkt {r:.0}/{t:.0} pps"));
-                }
-                if let (Some(r), Some(t)) = (iface.rx_errors, iface.tx_errors) {
-                    sub_parts.push(format!("err {r}/{t}"));
-                }
-                sub_parts.push(format!(
-                    "tot ↓{} ↑{}",
-                    format_bytes(iface.rx_total_bytes),
-                    format_bytes(iface.tx_total_bytes)
-                ));
-                let sub = format!("      {}", sub_parts.join("  "));
-                buf.set_string(
-                    chunks[3].x + 1,
-                    y,
-                    truncate_ellipsis(&sub, chunks[3].width.saturating_sub(2) as usize),
-                    Style::default().fg(theme.fg_dim),
-                );
-                y += 1;
-            }
+    let net_inner = if io_ui.net_overflow {
+        Rect::new(
+            chunks[3].x,
+            chunks[3].y,
+            chunks[3].width.saturating_sub(2),
+            chunks[3].height,
+        )
+    } else {
+        chunks[3]
+    };
+    let mut y = net_inner.y;
+    for iface in net_ordered.iter().skip(io_ui.net_scroll).take(net_visible) {
+        if y >= net_inner.bottom() {
+            break;
         }
+        let badge = if iface.is_active {
+            "● UP"
+        } else if iface.is_up {
+            "○ UP"
+        } else {
+            "· DN"
+        };
+        let badge_style = if iface.is_active {
+            Style::default().fg(theme.good).add_modifier(Modifier::BOLD)
+        } else if iface.is_up {
+            Style::default().fg(theme.fg_muted)
+        } else {
+            Style::default().fg(theme.fg_dim)
+        };
+        let speed = iface
+            .link_speed_mbps
+            .map(|m| format!("{m}M"))
+            .unwrap_or_default();
+        buf.set_string(net_inner.x + 1, y, badge, badge_style);
+        let line = Line::from(vec![
+            Span::styled(
+                format!(
+                    " {:<12} {:>6}  ",
+                    truncate_ellipsis(&iface.interface, 12),
+                    speed
+                ),
+                Style::default().fg(theme.fg),
+            ),
+            Span::styled(
+                format!("↓ {:>10}", format_bit_rate(iface.rx_bytes_per_sec)),
+                Style::default().fg(theme.net_rx),
+            ),
+            Span::styled("  ", Style::default().fg(theme.fg_muted)),
+            Span::styled(
+                format!("↑ {:>10}", format_bit_rate(iface.tx_bytes_per_sec)),
+                Style::default().fg(theme.net_tx),
+            ),
+        ]);
+        buf.set_line(net_inner.x + 5, y, &line, net_inner.width.saturating_sub(6));
+        y += 1;
+        if y < net_inner.bottom() {
+            let mut sub_parts = Vec::new();
+            if let (Some(r), Some(t)) = (iface.rx_packets_per_sec, iface.tx_packets_per_sec) {
+                sub_parts.push(format!("pkt {r:.0}/{t:.0} pps"));
+            }
+            if let (Some(r), Some(t)) = (iface.rx_errors, iface.tx_errors) {
+                sub_parts.push(format!("err {r}/{t}"));
+            }
+            sub_parts.push(format!(
+                "tot ↓{} ↑{}",
+                format_bytes(iface.rx_total_bytes),
+                format_bytes(iface.tx_total_bytes)
+            ));
+            let sub = format!("      {}", sub_parts.join("  "));
+            buf.set_string(
+                net_inner.x + 1,
+                y,
+                truncate_ellipsis(&sub, net_inner.width.saturating_sub(2) as usize),
+                Style::default().fg(theme.fg_dim),
+            );
+            y += 1;
+        }
+    }
+    if io_ui.net_overflow {
+        draw_vertical_scrollbar(
+            buf,
+            chunks[3],
+            io_ui.net_scroll,
+            net_visible,
+            net_ordered.len(),
+            theme,
+        );
     }
 }
 
