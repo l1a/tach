@@ -6,19 +6,19 @@ Combining `btop`-class system depth with smooth-scrolling 2×4 braille area wave
 
 ## Status
 
-Current `v0.2.1` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.3`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.0` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.6`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
-- **Unified Overview (`1`)**: CPU wave + P/E-aware core grid, segmented Memory + ZRAM/Swap bar, GPU wave + slim VRAM meter/compact inline engine readout/D3cold status, side-by-side mirrored Net TX/RX and Disk R/W waves, and top processes table.
-- **CPU (`2`)**: Breakdown waves (user/sys/iowait), per-core matrix with MHz and P/E badges, load average, uptime, and RAPL power.
+- **Unified Overview (`1`)**: CPU wave + P/E-aware core grid, segmented Memory + ZRAM/Swap bar, GPU wave + slim VRAM meter/compact inline engine readout/D3cold status, side-by-side mirrored Net TX/RX (`bps`/`Kbps`/`Mbps`/`Gbps`) and Disk R/W (`B/s`/`KiB/s`/`MiB/s`) waves, and top processes table.
+- **CPU (`2`)**: Breakdown waves (user/sys/iowait), per-core matrix with MHz and P/E badges, load average, uptime, RAPL power, and a conditional mini Top Processes table when vertical space permits (`Enter` jumps to `5 Processes`).
 - **GPU/NPU (`3`)**: Per-GPU utilization and VRAM waves, per-engine utilization breakdown (`GFX`, `Compute`, `Copy`, `Video`, etc.), clocks, temp, power, memory bus busy %, D3cold indicator, live NPU utilization wave/telemetry, and battery telemetry.
-- **Disk/Net (`4`)**: Per-device mirrored Disk R/W with IOPS and `busy%`, filesystem glow bars, per-interface mirrored Net TX/RX with packet rates, errors, and link speed.
-- **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), column sorting (`s`/`c`/`M`/`p`/`n`/`d`, `r` to reverse), detail inspector (`i`/`Enter`), and PID-reuse-safe signaling (`K`/`x`).
+- **Net/Disk (`4`)**: Consistent with `Overview` (Network left, Disk right): per-interface mirrored Net TX/RX in bits/sec with packet rates, errors, and link speed, and per-device mirrored Disk R/W in bytes/sec with IOPS, `busy%`, and filesystem glow bars.
+- **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), column sorting (`s`/`c`/`M`/`p`/`n`/`d`, `r` to reverse), full-tab `rustnet`-style Process Inspector (`i`/`Enter`) backed by on-demand `retch_sysinfo::inspect_process` (identity, scheduling/CPU, memory/faults/OOM, disk I/O & FDs/handles, lineage & direct-children subtree totals, paths & wrapped command line, 3-row continuity strip, `PgUp`/`PgDn`/wheel scrolling), and PID-reuse-safe signaling (`K`/`x`).
 - **Sensors (`6`)**: Grouped thermal readings with sparklines and thresholds, fan RPM glow bars, RAPL/hwmon power draw, and battery telemetry.
 - **Headless modes**: `--json` (single warmed snapshot) and `--jsonl` (streaming NDJSON).
 - **Shell completions & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted) and `man tach` (`man/tach.1`).
-- **Themes**: `catppuccin-mocha` (default), `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, `none` (inherits terminal default background/foreground), plus external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, and `NO_COLOR` / `--no-color`.
+- **Themes**: `none` (default — inherits terminal default background/foreground with ANSI accents), `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, plus external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, and `NO_COLOR` / `--no-color`.
 
 ## Build & Run
 
@@ -49,7 +49,7 @@ theme = "none" # fallback when optional include is absent
 
 ## Controls
 
-- `1`–`6`: Switch tabs (`Overview`, `CPU`, `GPU/NPU`, `Disk/Net`, `Processes`, `Sensors`)
+- `1`–`6`: Switch tabs (`Overview`, `CPU`, `GPU/NPU`, `Net/Disk`, `Processes`, `Sensors`)
 - `Space`: Pause / resume sampling
 - `+` / `-`: Faster / slower sampling interval (`200 ms`–`10 s`)
 - `T`: Cycle theme

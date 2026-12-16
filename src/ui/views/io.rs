@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Ken Tobias
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Detailed Disk & Network tab (`4`): per-device mirrored R/W, filesystems, per-interface RX/TX.
+//! Detailed Network & Disk tab (`4`): per-interface mirrored TX/RX, per-device R/W, filesystems.
 
 use std::time::Instant;
 
@@ -12,33 +12,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
-use crate::format::{format_bytes, format_pct, format_rate, truncate_ellipsis};
+use crate::format::{format_bit_rate, format_bytes, format_pct, format_rate, truncate_ellipsis};
 use crate::ui::theme::Theme;
-use crate::ui::widgets::braille_wave::DualWavePanel;
+use crate::ui::widgets::braille_wave::{DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
-
-/// Filters redundant APFS `/System/Volumes/Data` duplicate mounts when `/` mirrors the same volume.
-pub(crate) fn visible_filesystems(
-    fses: &[retch_sysinfo::FilesystemSnapshot],
-) -> Vec<&retch_sysinfo::FilesystemSnapshot> {
-    let root = fses.iter().find(|fs| fs.mount_point == "/");
-    fses.iter()
-        .filter(|fs| {
-            if fs.mount_point != "/System/Volumes/Data" {
-                return true;
-            }
-            let Some(r) = root else {
-                return true;
-            };
-            let same_apfs = r.fs_type.eq_ignore_ascii_case("apfs")
-                && fs.fs_type.eq_ignore_ascii_case("apfs")
-                && r.total_bytes == fs.total_bytes;
-            let same_dev = r.device.is_empty() || fs.device.is_empty() || r.device == fs.device;
-            !(same_apfs && same_dev)
-        })
-        .collect()
-}
 
 /// Orders network interfaces so active and traffic-bearing links appear before idle virtual ones.
 pub(crate) fn ordered_net_interfaces(
@@ -63,7 +41,7 @@ pub(crate) fn ordered_net_interfaces(
     ordered
 }
 
-/// Renders the `4 Disk/Net` deep-dive view.
+/// Renders the `4 Net/Disk` deep-dive view (Network left, Disk right, matching `1 Overview`).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     buf: &mut Buffer,
@@ -83,17 +61,14 @@ pub fn render(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
-    render_disk_side(
-        buf,
-        halves[0],
-        state,
-        scroll_frac,
-        mirrored,
-        anims,
-        now,
-        theme,
+    render_net_side(buf, halves[0], state, scroll_frac, mirrored, now, theme);
+    let d_area = Rect::new(
+        halves[1].x + 1,
+        halves[1].y,
+        halves[1].width.saturating_sub(1),
+        halves[1].height,
     );
-    render_net_side(buf, halves[1], state, scroll_frac, mirrored, now, theme);
+    render_disk_side(buf, d_area, state, scroll_frac, mirrored, anims, now, theme);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,6 +133,7 @@ fn render_disk_side(
         lower_ramp: theme.disk_w_ramp,
         scroll_frac,
         mirrored,
+        rate_unit: RateUnit::BytesPerSec,
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         divider_style: Style::default().fg(theme.rule),
@@ -231,11 +207,7 @@ fn render_disk_side(
 
     draw_section_header(buf, chunks[4], "Filesystems", "", theme.accent, theme);
     if let Some(ref fses) = state.snapshot.filesystems {
-        for (i, fs) in visible_filesystems(fses)
-            .into_iter()
-            .take(chunks[5].height as usize)
-            .enumerate()
-        {
+        for (i, fs) in fses.iter().take(chunks[5].height as usize).enumerate() {
             let y = chunks[5].y + i as u16;
             let pct_anim = anims.sample(&format!("fs.{}", fs.mount_point), fs.usage_pct, now);
             let mp = truncate_ellipsis(&fs.mount_point, 14);
@@ -303,8 +275,8 @@ fn render_net_side(
     ));
     let rx_now = state.history.net_rx_total.latest().unwrap_or(0.0);
     let tx_now = state.history.net_tx_total.latest().unwrap_or(0.0);
-    let tx_str = format!("↑ {}", format_rate(tx_now));
-    let rx_str = format!("↓ {}", format_rate(rx_now));
+    let tx_str = format!("↑ {}", format_bit_rate(tx_now));
+    let rx_str = format!("↓ {}", format_bit_rate(rx_now));
     draw_section_header_spans(
         buf,
         chunks[0],
@@ -336,6 +308,7 @@ fn render_net_side(
         lower_ramp: theme.net_rx_ramp,
         scroll_frac,
         mirrored,
+        rate_unit: RateUnit::BitsPerSec,
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         divider_style: Style::default().fg(theme.rule),
@@ -387,12 +360,12 @@ fn render_net_side(
                     Style::default().fg(theme.fg),
                 ),
                 Span::styled(
-                    format!("↓ {:>9}", format_rate(iface.rx_bytes_per_sec)),
+                    format!("↓ {:>10}", format_bit_rate(iface.rx_bytes_per_sec)),
                     Style::default().fg(theme.net_rx),
                 ),
                 Span::styled("  ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
-                    format!("↑ {:>9}", format_rate(iface.tx_bytes_per_sec)),
+                    format!("↑ {:>10}", format_bit_rate(iface.tx_bytes_per_sec)),
                     Style::default().fg(theme.net_tx),
                 ),
             ]);
@@ -428,20 +401,6 @@ fn render_net_side(
 mod tests {
     use super::*;
 
-    fn mk_fs(
-        mount: &str,
-        device: &str,
-        fs_type: &str,
-        total: u64,
-    ) -> retch_sysinfo::FilesystemSnapshot {
-        let mut fs = retch_sysinfo::FilesystemSnapshot::default();
-        fs.mount_point = mount.to_string();
-        fs.device = device.to_string();
-        fs.fs_type = fs_type.to_string();
-        fs.total_bytes = total;
-        fs
-    }
-
     fn mk_net(
         name: &str,
         is_up: bool,
@@ -458,33 +417,6 @@ mod tests {
         n.rx_total_bytes = rx_tot;
         n.tx_total_bytes = tx_tot;
         n
-    }
-
-    #[test]
-    fn visible_filesystems_deduplicates_matching_apfs_data_volume() {
-        let fses = vec![
-            mk_fs("/", "Macintosh HD", "apfs", 1_000_000),
-            mk_fs("/System/Volumes/Data", "Macintosh HD", "apfs", 1_000_000),
-            mk_fs("/Volumes/External", "External", "apfs", 2_000_000),
-        ];
-        let mounts: Vec<&str> = visible_filesystems(&fses)
-            .into_iter()
-            .map(|f| f.mount_point.as_str())
-            .collect();
-        assert_eq!(mounts, vec!["/", "/Volumes/External"]);
-
-        // Non-matching device or size keeps `/System/Volumes/Data`.
-        let distinct = vec![
-            mk_fs("/", "Root", "apfs", 1_000_000),
-            mk_fs("/System/Volumes/Data", "Data", "apfs", 1_000_000),
-        ];
-        assert_eq!(visible_filesystems(&distinct).len(), 2);
-
-        let diff_size = vec![
-            mk_fs("/", "Disk", "apfs", 1_000_000),
-            mk_fs("/System/Volumes/Data", "Disk", "apfs", 2_000_000),
-        ];
-        assert_eq!(visible_filesystems(&diff_size).len(), 2);
     }
 
     #[test]

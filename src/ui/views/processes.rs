@@ -4,20 +4,23 @@
 //! Interactive Processes tab (`5`) with tree/flat views, live filter, sort, inspector, and signal dialog.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
-use retch_sysinfo::{ProcessSignal, ProcessSnapshot, ProcessState};
+use retch_sysinfo::{ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState};
 
 use crate::format::{
-    format_bytes_compact, format_duration, format_rate_compact, truncate_ellipsis,
+    format_bytes, format_bytes_compact, format_count, format_cpu_time_ms, format_duration,
+    format_rate_compact, truncate_ellipsis,
 };
-use crate::ui::theme::Theme;
-use crate::ui::widgets::chrome::draw_section_header;
+use crate::ui::theme::{GradientRamp, Theme};
+use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
+use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
 /// Supported sort columns for the process table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,6 +82,9 @@ pub struct ProcessUiState {
     pub scroll: usize,
     pub selected_pid: Option<u32>,
     pub show_inspector: bool,
+    pub inspector_scroll: usize,
+    pub inspector_area: Rect,
+    pub last_inspect_target: Option<(u32, u64)>,
     pub signal_modal: Option<(u32, u64, String, usize)>, // (pid, start_id, name, signal_idx)
     pub table_area: Rect,
     pub header_row: u16,
@@ -128,6 +134,9 @@ impl Default for ProcessUiState {
             scroll: 0,
             selected_pid: None,
             show_inspector: false,
+            inspector_scroll: 0,
+            inspector_area: Rect::default(),
+            last_inspect_target: None,
             signal_modal: None,
             table_area: Rect::default(),
             header_row: 0,
@@ -282,12 +291,158 @@ fn compare_procs(
     ord.then_with(|| a.pid.cmp(&b.pid))
 }
 
-/// Renders the `5 Processes` view and updates selection/table hitboxes.
+/// Ancestor-to-target lineage chain (`root -> ... -> target`), cycle-safe and depth-capped.
+pub(crate) fn build_process_lineage(
+    target: &ProcessSnapshot,
+    procs: &[ProcessSnapshot],
+) -> Vec<(u32, String)> {
+    let by_pid: HashMap<u32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut chain = vec![(target.pid, target.name.clone())];
+    let mut visited = HashSet::new();
+    visited.insert(target.pid);
+    let mut cur_ppid = target.ppid;
+    for _ in 0..32 {
+        if cur_ppid == 0 || !visited.insert(cur_ppid) {
+            break;
+        }
+        let Some(parent) = by_pid.get(&cur_ppid) else {
+            break;
+        };
+        chain.push((parent.pid, parent.name.clone()));
+        cur_ppid = parent.ppid;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Aggregated direct-children list and subtree resource totals rooted at a process.
+#[derive(Debug)]
+pub(crate) struct SubtreeStats<'a> {
+    pub direct_children: Vec<&'a ProcessSnapshot>,
+    pub total_descendants: usize,
+    pub total_cpu_pct: f32,
+    pub total_rss_bytes: u64,
+    pub total_threads: u32,
+}
+
+/// Computes direct children (sorted CPU desc, RSS desc, PID asc) and cycle-safe subtree totals.
+pub(crate) fn compute_subtree_stats<'a>(
+    root: &'a ProcessSnapshot,
+    procs: &'a [ProcessSnapshot],
+) -> SubtreeStats<'a> {
+    let mut children_map: HashMap<u32, Vec<&'a ProcessSnapshot>> = HashMap::new();
+    for p in procs {
+        if p.ppid != 0 && p.ppid != p.pid {
+            children_map.entry(p.ppid).or_default().push(p);
+        }
+    }
+    let mut direct_children = children_map.get(&root.pid).cloned().unwrap_or_default();
+    direct_children.sort_by(|a, b| compare_procs(a, b, SortColumn::Cpu, true));
+
+    let mut visited = HashSet::new();
+    visited.insert(root.pid);
+    let mut queue = VecDeque::new();
+    queue.push_back(root.pid);
+    let mut total_descendants = 0usize;
+    let mut total_cpu_pct = root.cpu_pct;
+    let mut total_rss_bytes = root.mem_rss_bytes;
+    let mut total_threads = root.threads;
+    while let Some(pid) = queue.pop_front() {
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid.pid) {
+                    total_descendants += 1;
+                    total_cpu_pct += kid.cpu_pct;
+                    total_rss_bytes = total_rss_bytes.saturating_add(kid.mem_rss_bytes);
+                    total_threads = total_threads.saturating_add(kid.threads);
+                    queue.push_back(kid.pid);
+                }
+            }
+        }
+    }
+    SubtreeStats {
+        direct_children,
+        total_descendants,
+        total_cpu_pct,
+        total_rss_bytes,
+        total_threads,
+    }
+}
+
+/// Word-wraps `text` to at most `width` Unicode scalar values per line, hard-wrapping long tokens.
+pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut cur_len = 0usize;
+        for word in para.split_whitespace() {
+            let word_len = word.chars().count();
+            if cur_len == 0 {
+                if word_len <= width {
+                    current.push_str(word);
+                    cur_len = word_len;
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    for chunk in chars.chunks(width) {
+                        if chunk.len() == width {
+                            lines.push(chunk.iter().collect());
+                        } else {
+                            current = chunk.iter().collect();
+                            cur_len = chunk.len();
+                        }
+                    }
+                }
+            } else if cur_len + 1 + word_len <= width {
+                current.push(' ');
+                current.push_str(word);
+                cur_len += 1 + word_len;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                cur_len = 0;
+                if word_len <= width {
+                    current.push_str(word);
+                    cur_len = word_len;
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    for chunk in chars.chunks(width) {
+                        if chunk.len() == width {
+                            lines.push(chunk.iter().collect());
+                        } else {
+                            current = chunk.iter().collect();
+                            cur_len = chunk.len();
+                        }
+                    }
+                }
+            }
+        }
+        if !current.is_empty() || lines.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Renders the `5 Processes` view (table or full-tab inspector) and updates hitboxes.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     buf: &mut Buffer,
     area: Rect,
     procs: &[ProcessSnapshot],
+    detail: Option<&ProcessDetail>,
+    detail_target: Option<(u32, u64)>,
     ui: &mut ProcessUiState,
+    anims: &mut BarAnimations,
+    now: Instant,
     theme: &Theme,
 ) {
     if area.width < 20 || area.height < 5 {
@@ -308,11 +463,89 @@ pub fn render(
         ui.selected_pid = Some(rows[ui.selected].proc.pid);
     }
 
-    let inspector_h = if ui.show_inspector && area.height >= 12 {
-        6u16
+    let mode = if ui.tree_view && ui.filter.trim().is_empty() {
+        "tree"
     } else {
-        0u16
+        "flat"
     };
+    let arrow = if ui.descending { "▼" } else { "▲" };
+
+    if ui.show_inspector
+        && let Some(sel_row) = rows.get(ui.selected)
+    {
+        let show_strip = area.height >= 16;
+        let strip_h = if show_strip {
+            rows.len().min(3) as u16
+        } else {
+            0
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(strip_h),
+                Constraint::Min(3),
+            ])
+            .split(area);
+
+        draw_section_header(
+            buf,
+            chunks[0],
+            "Processes",
+            &format!(
+                "{}/{}  sort {} {arrow}  [{mode}]  inspector",
+                rows.len(),
+                procs.len(),
+                ui.sort.label()
+            ),
+            theme.accent,
+            theme,
+        );
+
+        ui.header_row = 0;
+        if strip_h > 0 {
+            let strip_area = chunks[1];
+            let count = strip_h as usize;
+            let start = ui
+                .selected
+                .saturating_sub(1)
+                .min(rows.len().saturating_sub(count));
+            ui.table_area = strip_area;
+            ui.scroll = start;
+            for (offset, row) in rows.iter().skip(start).take(count).enumerate() {
+                let idx = start + offset;
+                let y = strip_area.y + offset as u16;
+                render_process_row(buf, strip_area, y, row, idx == ui.selected, theme);
+            }
+        } else {
+            ui.table_area = Rect::default();
+        }
+
+        let p = sel_row.proc;
+        let active_detail = detail.filter(|d| {
+            d.pid == p.pid
+                && d.start_id == p.start_id
+                && detail_target.is_none_or(|t| t == (p.pid, p.start_id))
+        });
+        render_full_inspector(
+            buf,
+            chunks[2],
+            p,
+            procs,
+            active_detail,
+            ui,
+            anims,
+            now,
+            theme,
+        );
+
+        if let Some((pid, _start_id, ref name, sig_idx)) = ui.signal_modal {
+            render_signal_modal(buf, area, pid, name, sig_idx, theme);
+        }
+        return;
+    }
+
+    ui.inspector_area = Rect::default();
     let filter_h = u16::from(ui.filter_active || !ui.filter.is_empty());
 
     let chunks = Layout::default()
@@ -322,16 +555,9 @@ pub fn render(
             Constraint::Length(filter_h),
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(inspector_h),
         ])
         .split(area);
 
-    let mode = if ui.tree_view && ui.filter.trim().is_empty() {
-        "tree"
-    } else {
-        "flat"
-    };
-    let arrow = if ui.descending { "▼" } else { "▲" };
     draw_section_header(
         buf,
         chunks[0],
@@ -366,7 +592,7 @@ pub fn render(
     ui.header_row = chunks[2].y;
     let hdr_style = if theme.no_color {
         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else if theme.surface == ratatui::style::Color::Reset {
+    } else if theme.surface == Color::Reset {
         Style::default()
             .fg(theme.fg_muted)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -381,7 +607,7 @@ pub fn render(
     }
     let active_hdr_style = if theme.no_color {
         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED)
-    } else if theme.surface == ratatui::style::Color::Reset {
+    } else if theme.surface == Color::Reset {
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -450,85 +676,7 @@ pub fn render(
     for (offset, row) in rows.iter().skip(ui.scroll).take(visible).enumerate() {
         let idx = ui.scroll + offset;
         let y = body.y + offset as u16;
-        let is_sel = idx == ui.selected;
-        let p = row.proc;
-        let row_style = if is_sel {
-            if theme.no_color {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else if theme.selection_bg == ratatui::style::Color::Reset {
-                Style::default()
-                    .fg(theme.selection_fg)
-                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else {
-                Style::default()
-                    .bg(theme.selection_bg)
-                    .fg(theme.selection_fg)
-                    .add_modifier(Modifier::BOLD)
-            }
-        } else {
-            Style::default().fg(theme.fg)
-        };
-        if is_sel {
-            for x in body.x..body.right() {
-                buf[(x, y)].set_char(' ').set_style(row_style);
-            }
-        }
-
-        let st = match p.state {
-            ProcessState::Running => 'R',
-            ProcessState::Sleeping => 'S',
-            ProcessState::DiskSleep => 'D',
-            ProcessState::Stopped => 'T',
-            ProcessState::Zombie => 'Z',
-            ProcessState::Idle => 'I',
-            ProcessState::Dead => 'X',
-            _ => '?',
-        };
-        let io_bps =
-            p.disk_read_bytes_per_sec.unwrap_or(0.0) + p.disk_write_bytes_per_sec.unwrap_or(0.0);
-        let io_str = if p.disk_read_bytes_per_sec.is_some() || p.disk_write_bytes_per_sec.is_some()
-        {
-            format_rate_compact(io_bps)
-        } else {
-            "--".to_string()
-        };
-        let cmd_text = if p.cmdline.is_empty() {
-            &p.name
-        } else {
-            &p.cmdline
-        };
-        let line = format!(
-            " {:>7} {:<10}  {} {:>5.1}% {:>5.1}% {:>6} {:>9} {:>7}  {}{}",
-            p.pid,
-            truncate_ellipsis(&p.user, 10),
-            st,
-            p.cpu_pct,
-            p.mem_pct,
-            format_bytes_compact(p.mem_rss_bytes),
-            io_str,
-            format_duration(p.uptime_secs),
-            row.prefix,
-            cmd_text
-        );
-        let style = if !is_sel && p.cpu_pct >= 50.0 && !theme.no_color {
-            Style::default().fg(theme.warn)
-        } else if !is_sel && p.state == ProcessState::Zombie && !theme.no_color {
-            Style::default().fg(theme.crit)
-        } else {
-            row_style
-        };
-        buf.set_string(
-            body.x,
-            y,
-            truncate_ellipsis(&line, body.width as usize),
-            style,
-        );
-    }
-
-    if inspector_h > 0
-        && let Some(row) = rows.get(ui.selected)
-    {
-        render_inspector(buf, chunks[4], row.proc, theme);
+        render_process_row(buf, body, y, row, idx == ui.selected, theme);
     }
 
     if let Some((pid, _start_id, ref name, sig_idx)) = ui.signal_modal {
@@ -536,72 +684,862 @@ pub fn render(
     }
 }
 
-fn render_inspector(buf: &mut Buffer, area: Rect, p: &ProcessSnapshot, theme: &Theme) {
-    draw_section_header(
+fn process_state_char(state: ProcessState) -> char {
+    match state {
+        ProcessState::Running => 'R',
+        ProcessState::Sleeping => 'S',
+        ProcessState::DiskSleep => 'D',
+        ProcessState::Stopped => 'T',
+        ProcessState::Zombie => 'Z',
+        ProcessState::Idle => 'I',
+        ProcessState::Dead => 'X',
+        _ => '?',
+    }
+}
+
+fn process_state_label(state: ProcessState) -> &'static str {
+    match state {
+        ProcessState::Running => "Running",
+        ProcessState::Sleeping => "Sleeping",
+        ProcessState::DiskSleep => "Disk sleep",
+        ProcessState::Stopped => "Stopped",
+        ProcessState::Zombie => "Zombie",
+        ProcessState::Idle => "Idle",
+        ProcessState::Dead => "Dead",
+        _ => "Unknown",
+    }
+}
+
+fn render_process_row(
+    buf: &mut Buffer,
+    body: Rect,
+    y: u16,
+    row: &DisplayRow<'_>,
+    is_sel: bool,
+    theme: &Theme,
+) {
+    let p = row.proc;
+    let row_style = if is_sel {
+        if theme.no_color {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else if theme.selection_bg == Color::Reset {
+            Style::default()
+                .fg(theme.selection_fg)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(theme.selection_bg)
+                .fg(theme.selection_fg)
+                .add_modifier(Modifier::BOLD)
+        }
+    } else {
+        Style::default().fg(theme.fg)
+    };
+    if is_sel {
+        for x in body.x..body.right() {
+            buf[(x, y)].set_char(' ').set_style(row_style);
+        }
+    }
+    let st = process_state_char(p.state);
+    let io_bps =
+        p.disk_read_bytes_per_sec.unwrap_or(0.0) + p.disk_write_bytes_per_sec.unwrap_or(0.0);
+    let io_str = if p.disk_read_bytes_per_sec.is_some() || p.disk_write_bytes_per_sec.is_some() {
+        format_rate_compact(io_bps)
+    } else {
+        "--".to_string()
+    };
+    let cmd_text = if p.cmdline.is_empty() {
+        &p.name
+    } else {
+        &p.cmdline
+    };
+    let line = format!(
+        " {:>7} {:<10}  {} {:>5.1}% {:>5.1}% {:>6} {:>9} {:>7}  {}{}",
+        p.pid,
+        truncate_ellipsis(&p.user, 10),
+        st,
+        p.cpu_pct,
+        p.mem_pct,
+        format_bytes_compact(p.mem_rss_bytes),
+        io_str,
+        format_duration(p.uptime_secs),
+        row.prefix,
+        cmd_text
+    );
+    let style = if !is_sel && p.cpu_pct >= 50.0 && !theme.no_color {
+        Style::default().fg(theme.warn)
+    } else if !is_sel && p.state == ProcessState::Zombie && !theme.no_color {
+        Style::default().fg(theme.crit)
+    } else {
+        row_style
+    };
+    buf.set_string(
+        body.x,
+        y,
+        truncate_ellipsis(&line, body.width as usize),
+        style,
+    );
+}
+
+enum InspRow {
+    Blank,
+    Heading(&'static str),
+    Kv {
+        label: &'static str,
+        value: String,
+        value_color: Option<Color>,
+        bold_value: bool,
+    },
+    BarKv {
+        label: &'static str,
+        key: String,
+        pct: f32,
+        text: String,
+        ramp: GradientRamp,
+    },
+    Spans(Vec<(String, Style)>),
+    Text {
+        text: String,
+        style: Style,
+    },
+}
+
+enum LayoutLine {
+    Single(InspRow),
+    Pair(Option<InspRow>, Option<InspRow>),
+}
+
+const INSP_LABEL_W: usize = 11;
+
+fn kv_row(label: &'static str, value: String) -> InspRow {
+    InspRow::Kv {
+        label,
+        value,
+        value_color: None,
+        bold_value: false,
+    }
+}
+
+fn kv_row_colored(label: &'static str, value: String, color: Color, bold: bool) -> InspRow {
+    InspRow::Kv {
+        label,
+        value,
+        value_color: Some(color),
+        bold_value: bold,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_full_inspector(
+    buf: &mut Buffer,
+    area: Rect,
+    p: &ProcessSnapshot,
+    procs: &[ProcessSnapshot],
+    detail: Option<&ProcessDetail>,
+    ui: &mut ProcessUiState,
+    anims: &mut BarAnimations,
+    now: Instant,
+    theme: &Theme,
+) {
+    if area.height < 2 || area.width < 20 {
+        ui.inspector_area = Rect::default();
+        return;
+    }
+    let header_area = Rect::new(area.x, area.y, area.width, 1);
+    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let two_col = body.width >= 96;
+    let col_w = if two_col {
+        usize::from((body.width - 2) / 2)
+    } else {
+        usize::from(body.width)
+    };
+    let right_col_w = if two_col {
+        usize::from(body.width - 2 - col_w as u16)
+    } else {
+        col_w
+    };
+    let full_w = usize::from(body.width);
+
+    // Build card sections.
+    let identity = build_identity_card(p, procs, detail, theme);
+    let cpu_card = build_cpu_card(p, detail, theme);
+    let memory = build_memory_card(p, detail, theme);
+    let io_card = build_io_card(p, detail, theme);
+    let lineage_card = build_lineage_card(p, procs, full_w, theme);
+    let paths_card = build_paths_card(p, detail, full_w, theme);
+
+    let mut lines = Vec::new();
+    if two_col {
+        let mut left = identity;
+        left.push(InspRow::Blank);
+        left.extend(memory);
+
+        let mut right = cpu_card;
+        if !io_card.is_empty() {
+            right.push(InspRow::Blank);
+            right.extend(io_card);
+        }
+
+        let max_len = left.len().max(right.len());
+        let mut l_iter = left.into_iter();
+        let mut r_iter = right.into_iter();
+        for _ in 0..max_len {
+            lines.push(LayoutLine::Pair(l_iter.next(), r_iter.next()));
+        }
+    } else {
+        for r in identity {
+            lines.push(LayoutLine::Single(r));
+        }
+        lines.push(LayoutLine::Single(InspRow::Blank));
+        for r in cpu_card {
+            lines.push(LayoutLine::Single(r));
+        }
+        lines.push(LayoutLine::Single(InspRow::Blank));
+        for r in memory {
+            lines.push(LayoutLine::Single(r));
+        }
+        if !io_card.is_empty() {
+            lines.push(LayoutLine::Single(InspRow::Blank));
+            for r in io_card {
+                lines.push(LayoutLine::Single(r));
+            }
+        }
+    }
+
+    lines.push(LayoutLine::Single(InspRow::Blank));
+    for r in lineage_card {
+        lines.push(LayoutLine::Single(r));
+    }
+    lines.push(LayoutLine::Single(InspRow::Blank));
+    for r in paths_card {
+        lines.push(LayoutLine::Single(r));
+    }
+
+    let visible = body.height as usize;
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(visible);
+    ui.inspector_scroll = ui.inspector_scroll.min(max_scroll);
+    ui.inspector_area = body;
+
+    let state_color = match p.state {
+        ProcessState::Running => theme.good,
+        ProcessState::DiskSleep | ProcessState::Stopped => theme.warn,
+        ProcessState::Zombie => theme.crit,
+        _ => theme.fg_muted,
+    };
+    let state_str = format!("{} ", process_state_label(p.state));
+    let meta_str = format!("{} thr  up {}", p.threads, format_duration(p.uptime_secs));
+    let scroll_str = if max_scroll > 0 {
+        format!(
+            "  {}–{}/{}",
+            ui.inspector_scroll + 1,
+            (ui.inspector_scroll + visible).min(total),
+            total
+        )
+    } else {
+        String::new()
+    };
+    draw_section_header_spans(
         buf,
-        Rect::new(area.x, area.y, area.width, 1),
-        &format!("Inspector — PID {} ({})", p.pid, p.name),
-        &format!("start_id {}", p.start_id),
+        header_area,
+        &format!(
+            "Inspector — PID {} ({})",
+            p.pid,
+            truncate_ellipsis(&p.name, 20)
+        ),
+        &[
+            (&state_str, state_color),
+            (&meta_str, theme.fg_muted),
+            (&scroll_str, theme.fg_dim),
+            ("  [Esc/i]", theme.fg_dim),
+        ],
         theme.accent,
         theme,
     );
-    let mut line1_parts = vec![format!("PPID {}", p.ppid)];
-    if let Some(u) = p.uid {
-        line1_parts.push(format!("UID {u} ({})", p.user));
-    } else if !p.user.is_empty() {
-        line1_parts.push(format!("User {}", p.user));
-    }
-    line1_parts.push(format!("State {:?}", p.state));
-    line1_parts.push(format!("Threads {}", p.threads));
-    if let Some(n) = p.nice {
-        line1_parts.push(format!("Nice {n}"));
-    }
 
-    let mut line2_parts = vec![
-        format!("CPU {:>5.1}%", p.cpu_pct),
-        format!("RSS {}", format_bytes_compact(p.mem_rss_bytes)),
-        format!(
-            "Virt {} ({:.1}%)",
-            format_bytes_compact(p.mem_virt_bytes),
-            p.mem_pct
-        ),
-    ];
-    match (p.disk_read_bytes_per_sec, p.disk_write_bytes_per_sec) {
-        (Some(r), Some(w)) => line2_parts.push(format!(
-            "Disk R {} / W {}",
-            format_rate_compact(r),
-            format_rate_compact(w)
-        )),
-        (Some(r), None) => line2_parts.push(format!("Disk R {} / W 0B/s", format_rate_compact(r))),
-        (None, Some(w)) => line2_parts.push(format!("Disk R 0B/s / W {}", format_rate_compact(w))),
-        (None, None) => {}
-    }
-    line2_parts.push(format!("Up {}", format_duration(p.uptime_secs)));
-
-    let lines = [
-        format!(" {}", line1_parts.join("  ")),
-        format!(" {}", line2_parts.join("  ")),
-        format!(
-            " Cmd: {}",
-            if p.cmdline.is_empty() {
-                &p.name
-            } else {
-                &p.cmdline
+    for (row_off, entry) in lines
+        .iter()
+        .skip(ui.inspector_scroll)
+        .take(visible)
+        .enumerate()
+    {
+        let y = body.y + row_off as u16;
+        match entry {
+            LayoutLine::Single(r) => {
+                draw_insp_row(buf, body.x, y, full_w, r, anims, now, theme);
             }
-        ),
-    ];
-    for (i, line) in lines.iter().enumerate() {
-        let y = area.y + 1 + i as u16;
-        if y >= area.bottom() {
-            break;
+            LayoutLine::Pair(l, r) => {
+                if let Some(row) = l {
+                    draw_insp_row(buf, body.x, y, col_w, row, anims, now, theme);
+                }
+                if let Some(row) = r {
+                    draw_insp_row(
+                        buf,
+                        body.x + col_w as u16 + 2,
+                        y,
+                        right_col_w,
+                        row,
+                        anims,
+                        now,
+                        theme,
+                    );
+                }
+            }
         }
-        buf.set_string(
-            area.x,
-            y,
-            truncate_ellipsis(line, area.width as usize),
-            Style::default().fg(theme.fg_muted),
-        );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_insp_row(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: usize,
+    row: &InspRow,
+    anims: &mut BarAnimations,
+    now: Instant,
+    theme: &Theme,
+) {
+    if width < 4 {
+        return;
+    }
+    let dim = Style::default().fg(theme.fg_dim);
+    let fg = Style::default().fg(theme.fg);
+    let accent_bold = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    match row {
+        InspRow::Blank => {}
+        InspRow::Heading(title) => {
+            let text = format!(" ▸ {title}");
+            buf.set_string(x, y, truncate_ellipsis(&text, width), accent_bold);
+        }
+        InspRow::Kv {
+            label,
+            value,
+            value_color,
+            bold_value,
+        } => {
+            let lbl = format!("  {label:<w$} ", w = INSP_LABEL_W);
+            let lbl_w = lbl.chars().count();
+            buf.set_string(x, y, truncate_ellipsis(&lbl, width), dim);
+            if lbl_w < width {
+                let mut style = Style::default().fg(value_color.unwrap_or(theme.fg));
+                if *bold_value {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                buf.set_string(
+                    x + lbl_w as u16,
+                    y,
+                    truncate_ellipsis(value, width - lbl_w),
+                    style,
+                );
+            }
+        }
+        InspRow::BarKv {
+            label,
+            key,
+            pct,
+            text,
+            ramp,
+        } => {
+            let lbl = format!("  {label:<w$} ", w = INSP_LABEL_W);
+            let lbl_w = lbl.chars().count();
+            buf.set_string(x, y, truncate_ellipsis(&lbl, width), dim);
+            if lbl_w >= width {
+                return;
+            }
+            let anim_pct = anims.sample(key, pct.clamp(0.0, 100.0), now);
+            let avail = width - lbl_w;
+            let text_w = text.chars().count();
+            let bar_w = avail.saturating_sub(text_w + 2).min(18);
+            if bar_w >= 4 {
+                GlowBar {
+                    pct: anim_pct,
+                    ramp: *ramp,
+                    track_style: Style::default().fg(theme.rule),
+                    no_color: theme.no_color,
+                }
+                .render(Rect::new(x + lbl_w as u16, y, bar_w as u16, 1), buf);
+                buf.set_string(
+                    x + (lbl_w + bar_w + 1) as u16,
+                    y,
+                    truncate_ellipsis(text, avail.saturating_sub(bar_w + 1)),
+                    fg,
+                );
+            } else {
+                buf.set_string(x + lbl_w as u16, y, truncate_ellipsis(text, avail), fg);
+            }
+        }
+        InspRow::Spans(items) => {
+            let line = Line::from(
+                items
+                    .iter()
+                    .map(|(t, s)| Span::styled(t.as_str(), *s))
+                    .collect::<Vec<_>>(),
+            );
+            buf.set_line(x, y, &line, width as u16);
+        }
+        InspRow::Text { text, style } => {
+            buf.set_string(x, y, truncate_ellipsis(text, width), *style);
+        }
+    }
+}
+
+fn build_identity_card(
+    p: &ProcessSnapshot,
+    procs: &[ProcessSnapshot],
+    detail: Option<&ProcessDetail>,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let mut rows = vec![InspRow::Heading("Identity & Ownership")];
+    let parent_name = procs
+        .iter()
+        .find(|cand| cand.pid == p.ppid)
+        .map(|cand| cand.name.as_str());
+    let pid_val = match parent_name {
+        Some(pname) => format!("{}  (PPID {} {pname})", p.pid, p.ppid),
+        None => format!("{}  (PPID {})", p.pid, p.ppid),
+    };
+    rows.push(kv_row("PID", pid_val));
+
+    if let Some(d) = detail {
+        let mut ids = Vec::new();
+        if let Some(pgid) = d.pgid {
+            ids.push(format!("PGID {pgid}"));
+        }
+        if let Some(sid) = d.sid {
+            ids.push(format!("SID {sid}"));
+        }
+        if !ids.is_empty() {
+            rows.push(kv_row("Group/Sess", ids.join("  ")));
+        }
+    }
+
+    let uid = detail.and_then(|d| d.uid).or(p.uid);
+    match (p.user.is_empty(), uid) {
+        (false, Some(u)) => rows.push(kv_row("User", format!("{} (UID {u})", p.user))),
+        (false, None) => rows.push(kv_row("User", p.user.clone())),
+        (true, Some(u)) => rows.push(kv_row("User", format!("UID {u}"))),
+        (true, None) => {}
+    }
+
+    if let Some(d) = detail {
+        match (d.group.as_deref(), d.gid) {
+            (Some(g), Some(gid)) => rows.push(kv_row("Group", format!("{g} (GID {gid})"))),
+            (Some(g), None) => rows.push(kv_row("Group", g.to_string())),
+            (None, Some(gid)) => rows.push(kv_row("Group", format!("GID {gid}"))),
+            (None, None) => {}
+        }
+        if let Some(ref tty) = d.tty {
+            rows.push(kv_row("Terminal", tty.clone()));
+        }
+        if let Some(ref sec) = d.seccomp {
+            rows.push(kv_row("Seccomp", sec.clone()));
+        }
+        if let Some(tracer) = d.tracer_pid {
+            rows.push(kv_row_colored(
+                "Tracer",
+                format!("PID {tracer}"),
+                theme.warn,
+                true,
+            ));
+        }
+        if let Some(ref cg) = d.cgroup {
+            rows.push(kv_row("Cgroup", cg.clone()));
+        }
+    }
+
+    rows.push(kv_row("Start ID", p.start_id.to_string()));
+    rows
+}
+
+fn build_cpu_card(
+    p: &ProcessSnapshot,
+    detail: Option<&ProcessDetail>,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let mut rows = vec![
+        InspRow::Heading("Scheduling & CPU"),
+        InspRow::BarKv {
+            label: "CPU",
+            key: format!("insp.{}.cpu", p.pid),
+            pct: p.cpu_pct,
+            text: format!("{:.1}%", p.cpu_pct),
+            ramp: theme.cpu_ramp,
+        },
+    ];
+    let state_val = match detail.and_then(|d| d.wchan.as_deref()) {
+        Some(w) => format!("{}  ({w})", process_state_label(p.state)),
+        None => process_state_label(p.state).to_string(),
+    };
+    let state_color = match p.state {
+        ProcessState::Running => theme.good,
+        ProcessState::DiskSleep | ProcessState::Stopped => theme.warn,
+        ProcessState::Zombie => theme.crit,
+        _ => theme.fg,
+    };
+    rows.push(kv_row_colored("State", state_val, state_color, false));
+    rows.push(kv_row("Threads", p.threads.to_string()));
+    rows.push(kv_row("Uptime", format_duration(p.uptime_secs)));
+
+    let prio = detail.and_then(|d| d.priority);
+    let nice = detail.and_then(|d| d.nice).or(p.nice);
+    let mut pn = Vec::new();
+    if let Some(pr) = prio {
+        pn.push(format!("prio {pr}"));
+    }
+    if let Some(n) = nice {
+        pn.push(format!("nice {n}"));
+    }
+    if !pn.is_empty() {
+        rows.push(kv_row("Prio/Nice", pn.join("  ")));
+    }
+
+    if let Some(d) = detail {
+        let mut aff = Vec::new();
+        if let Some(core) = d.cpu_core {
+            aff.push(format!("core {core}"));
+        }
+        if let Some(ref mask) = d.cpu_affinity {
+            aff.push(format!("allowed {mask}"));
+        }
+        if !aff.is_empty() {
+            rows.push(kv_row("Affinity", aff.join("  ")));
+        }
+        let mut times = Vec::new();
+        if let Some(u) = d.cpu_user_ms {
+            times.push(format!("usr {}", format_cpu_time_ms(u)));
+        }
+        if let Some(s) = d.cpu_system_ms {
+            times.push(format!("sys {}", format_cpu_time_ms(s)));
+        }
+        if let (Some(u), Some(s)) = (d.cpu_user_ms, d.cpu_system_ms) {
+            times.push(format!("tot {}", format_cpu_time_ms(u.saturating_add(s))));
+        }
+        if !times.is_empty() {
+            rows.push(kv_row("CPU Time", times.join("  ")));
+        }
+        let mut csw = Vec::new();
+        if let Some(v) = d.voluntary_ctxt_switches {
+            csw.push(format!("vol {}", format_count(v)));
+        }
+        if let Some(nv) = d.nonvoluntary_ctxt_switches {
+            csw.push(format!("invol {}", format_count(nv)));
+        }
+        if csw.is_empty()
+            && let Some(tot) = d.total_ctxt_switches
+        {
+            csw.push(format!("total {}", format_count(tot)));
+        }
+        if !csw.is_empty() {
+            rows.push(kv_row("Ctxt Sw", csw.join("  ")));
+        }
+    }
+    rows
+}
+
+fn build_memory_card(
+    p: &ProcessSnapshot,
+    detail: Option<&ProcessDetail>,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let mut rows = vec![
+        InspRow::Heading("Memory"),
+        InspRow::BarKv {
+            label: "RSS",
+            key: format!("insp.{}.mem", p.pid),
+            pct: p.mem_pct,
+            text: format!("{} ({:.1}%)", format_bytes(p.mem_rss_bytes), p.mem_pct),
+            ramp: theme.mem_ramp,
+        },
+        kv_row("Virtual", format_bytes(p.mem_virt_bytes)),
+    ];
+    if let Some(d) = detail {
+        if let Some(peak) = d.mem_peak_rss_bytes {
+            rows.push(kv_row("Peak RSS", format_bytes(peak)));
+        }
+        if let Some(fp) = d.mem_phys_footprint_bytes {
+            rows.push(kv_row("Footprint", format_bytes(fp)));
+        }
+        let mut bd = Vec::new();
+        if let Some(a) = d.mem_anon_bytes {
+            bd.push(format!("anon {}", format_bytes_compact(a)));
+        }
+        if let Some(f) = d.mem_file_bytes {
+            bd.push(format!("file {}", format_bytes_compact(f)));
+        }
+        if let Some(s) = d.mem_shared_bytes {
+            bd.push(format!("shmem {}", format_bytes_compact(s)));
+        }
+        if !bd.is_empty() {
+            rows.push(kv_row("Breakdown", bd.join("  ")));
+        }
+        if let Some(sw) = d.mem_swap_bytes {
+            rows.push(kv_row("Swap", format_bytes(sw)));
+        }
+        let mut flt = Vec::new();
+        if let Some(min) = d.minor_faults {
+            flt.push(format!("minor {}", format_count(min)));
+        }
+        if let Some(maj) = d.major_faults {
+            flt.push(format!("major {}", format_count(maj)));
+        }
+        if !flt.is_empty() {
+            rows.push(kv_row("Faults", flt.join("  ")));
+        }
+        let mut oom = Vec::new();
+        if let Some(sc) = d.oom_score {
+            oom.push(format!("score {sc}"));
+        }
+        if let Some(adj) = d.oom_score_adj {
+            oom.push(format!("adj {adj}"));
+        }
+        if !oom.is_empty() {
+            let color = match d.oom_score {
+                Some(s) if s >= 800 => theme.crit,
+                Some(s) if s >= 500 => theme.warn,
+                _ => theme.fg,
+            };
+            rows.push(kv_row_colored("OOM", oom.join("  "), color, false));
+        }
+    }
+    rows
+}
+
+fn build_io_card(
+    p: &ProcessSnapshot,
+    detail: Option<&ProcessDetail>,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let mut body = Vec::new();
+    let dim = Style::default().fg(theme.fg_dim);
+    let r_style = Style::default().fg(theme.disk_r);
+    let w_style = Style::default().fg(theme.disk_w);
+
+    if p.disk_read_bytes_per_sec.is_some() || p.disk_write_bytes_per_sec.is_some() {
+        let mut spans = vec![(format!("  {:<w$} ", "Live Rate", w = INSP_LABEL_W), dim)];
+        if let Some(r) = p.disk_read_bytes_per_sec {
+            spans.push((format!("R {}", format_rate_compact(r)), r_style));
+        }
+        if p.disk_read_bytes_per_sec.is_some() && p.disk_write_bytes_per_sec.is_some() {
+            spans.push(("  ".to_string(), dim));
+        }
+        if let Some(w) = p.disk_write_bytes_per_sec {
+            spans.push((format!("W {}", format_rate_compact(w)), w_style));
+        }
+        body.push(InspRow::Spans(spans));
+    }
+
+    if let Some(d) = detail {
+        let mut phys = Vec::new();
+        if let Some(r) = d.io_read_bytes {
+            phys.push(format!("R {}", format_bytes(r)));
+        }
+        if let Some(w) = d.io_write_bytes {
+            phys.push(format!("W {}", format_bytes(w)));
+        }
+        if !phys.is_empty() {
+            body.push(kv_row("Physical", phys.join("  ")));
+        }
+
+        let mut logical = Vec::new();
+        if let Some(r) = d.io_rchar_bytes {
+            logical.push(format!("R {}", format_bytes(r)));
+        }
+        if let Some(w) = d.io_wchar_bytes {
+            logical.push(format!("W {}", format_bytes(w)));
+        }
+        if !logical.is_empty() {
+            body.push(kv_row("Logical", logical.join("  ")));
+        }
+
+        let mut ops = Vec::new();
+        if let Some(r) = d.io_read_syscalls {
+            ops.push(format!("R {}", format_count(r)));
+        }
+        if let Some(w) = d.io_write_syscalls {
+            ops.push(format!("W {}", format_count(w)));
+        }
+        if !ops.is_empty() {
+            body.push(kv_row("I/O Ops", ops.join("  ")));
+        }
+
+        if let Some(fds) = d.open_fds {
+            let label = if cfg!(windows) { "Handles" } else { "Open FDs" };
+            let limit_text = match (d.fd_soft_limit, d.fd_hard_limit) {
+                (Some(s), Some(h)) => format!(" (soft {s} / hard {h})"),
+                (Some(s), None) => format!(" (soft {s})"),
+                (None, Some(h)) => format!(" (hard {h})"),
+                (None, None) => String::new(),
+            };
+            if let Some(soft) = d.fd_soft_limit
+                && soft > 0
+            {
+                let pct = (f64::from(fds) / soft as f64 * 100.0).clamp(0.0, 100.0) as f32;
+                body.push(InspRow::BarKv {
+                    label,
+                    key: format!("insp.{}.fds", p.pid),
+                    pct,
+                    text: format!("{fds}/{soft}"),
+                    ramp: if pct >= 85.0 {
+                        theme.crit_ramp
+                    } else if pct >= 65.0 {
+                        theme.warn_ramp
+                    } else {
+                        theme.accent_ramp
+                    },
+                });
+            } else {
+                body.push(kv_row(label, format!("{fds}{limit_text}")));
+            }
+        }
+
+        if let Some(env_n) = d.env_count {
+            body.push(kv_row("Env Vars", format!("{env_n} entries")));
+        }
+    }
+
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![InspRow::Heading("Disk I/O & Open Files")];
+    rows.extend(body);
+    rows
+}
+
+fn build_lineage_card(
+    p: &ProcessSnapshot,
+    procs: &[ProcessSnapshot],
+    full_w: usize,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let mut rows = vec![InspRow::Heading("Process Lineage & Children")];
+    let chain = build_process_lineage(p, procs);
+    let content_w = full_w.saturating_sub(2).max(16);
+    let muted = Style::default().fg(theme.fg_muted);
+    let dim = Style::default().fg(theme.fg_dim);
+    let cur_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+
+    // Wrap lineage items cleanly on separator boundaries.
+    let mut line_spans: Vec<(String, Style)> = vec![("  ".to_string(), dim)];
+    let mut cur_len = 0usize;
+    let last_idx = chain.len().saturating_sub(1);
+    for (idx, (pid, name)) in chain.iter().enumerate() {
+        let token = format!("{name} ({pid})");
+        let sep = if idx > 0 { " › " } else { "" };
+        let needed = sep.chars().count() + token.chars().count();
+        if idx > 0 && cur_len + needed > content_w {
+            rows.push(InspRow::Spans(std::mem::take(&mut line_spans)));
+            line_spans.push(("    › ".to_string(), dim));
+            cur_len = 4;
+        } else if !sep.is_empty() {
+            line_spans.push((sep.to_string(), dim));
+            cur_len += sep.chars().count();
+        }
+        let style = if idx == last_idx { cur_style } else { muted };
+        line_spans.push((token.clone(), style));
+        cur_len += token.chars().count();
+    }
+    if line_spans.len() > 1 {
+        rows.push(InspRow::Spans(line_spans));
+    }
+
+    let stats = compute_subtree_stats(p, procs);
+    if stats.total_descendants > 0 {
+        rows.push(kv_row(
+            "Subtree",
+            format!(
+                "{} direct · {} desc · {:.1}% CPU · {} RSS · {} thr",
+                stats.direct_children.len(),
+                stats.total_descendants,
+                stats.total_cpu_pct,
+                format_bytes_compact(stats.total_rss_bytes),
+                stats.total_threads,
+            ),
+        ));
+    }
+    for child in stats.direct_children.iter().take(8) {
+        let st = process_state_char(child.state);
+        rows.push(InspRow::Text {
+            text: format!(
+                "  {:>7}  {:<16}  {:>5.1}%  {:>6}  {}",
+                child.pid,
+                truncate_ellipsis(&child.name, 16),
+                child.cpu_pct,
+                format_bytes_compact(child.mem_rss_bytes),
+                st
+            ),
+            style: muted,
+        });
+    }
+    if stats.direct_children.len() > 8 {
+        rows.push(InspRow::Text {
+            text: format!(
+                "  ... +{} more direct children",
+                stats.direct_children.len() - 8
+            ),
+            style: dim,
+        });
+    }
+    rows
+}
+
+fn build_paths_card(
+    p: &ProcessSnapshot,
+    detail: Option<&ProcessDetail>,
+    full_w: usize,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let mut rows = vec![InspRow::Heading("Paths & Command Line")];
+    let val_w = full_w.saturating_sub(INSP_LABEL_W + 4).max(16);
+    let dim = Style::default().fg(theme.fg_dim);
+    let fg = Style::default().fg(theme.fg);
+    let warn_bold = Style::default().fg(theme.warn).add_modifier(Modifier::BOLD);
+
+    let push_wrapped_kv = |rows: &mut Vec<InspRow>,
+                           label: &'static str,
+                           text: &str,
+                           suffix: Option<(&str, Style)>| {
+        let wrapped = wrap_text(text, val_w);
+        for (i, line) in wrapped.iter().enumerate() {
+            let mut spans = if i == 0 {
+                vec![(format!("  {label:<w$} ", w = INSP_LABEL_W), dim)]
+            } else {
+                vec![(" ".repeat(INSP_LABEL_W + 3), dim)]
+            };
+            spans.push((line.clone(), fg));
+            if i + 1 == wrapped.len()
+                && let Some((sfx, sfx_style)) = suffix
+            {
+                spans.push((sfx.to_string(), sfx_style));
+            }
+            rows.push(InspRow::Spans(spans));
+        }
+    };
+
+    if let Some(d) = detail {
+        if let Some(ref exe) = d.exe {
+            let sfx = d.exe_deleted.then_some((" [deleted]", warn_bold));
+            push_wrapped_kv(&mut rows, "Executable", exe, sfx);
+        }
+        if let Some(ref cwd) = d.cwd {
+            push_wrapped_kv(&mut rows, "Working Dir", cwd, None);
+        }
+        if let Some(ref root) = d.root {
+            push_wrapped_kv(&mut rows, "Root Dir", root, None);
+        }
+    }
+
+    let cmd = detail
+        .and_then(|d| d.cmdline.as_deref())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!p.cmdline.is_empty()).then_some(p.cmdline.as_str()))
+        .unwrap_or(p.name.as_str());
+    push_wrapped_kv(&mut rows, "Command", cmd, None);
+    rows
 }
 
 fn render_signal_modal(
@@ -818,5 +1756,46 @@ mod tests {
         ui.toggle_sort_order();
         assert!(ui.descending);
         assert_eq!((ui.selected, ui.scroll, ui.selected_pid), (0, 0, None));
+    }
+
+    #[test]
+    fn lineage_subtree_and_wrap_helpers_handle_cycles_and_long_tokens() {
+        let procs = vec![
+            mk_proc(1, 0, "init", 0.5, 100, 0.0),
+            mk_proc(10, 1, "shell", 2.0, 200, 0.0),
+            mk_proc(20, 10, "worker", 15.0, 500, 0.0),
+            mk_proc(21, 20, "child-a", 10.0, 300, 0.0),
+            mk_proc(22, 21, "grandchild", 5.0, 150, 0.0),
+            mk_proc(30, 31, "cyc-a", 1.0, 10, 0.0),
+            mk_proc(31, 30, "cyc-b", 1.0, 10, 0.0),
+        ];
+        let chain = build_process_lineage(&procs[2], &procs);
+        assert_eq!(
+            chain,
+            vec![
+                (1, "init".to_string()),
+                (10, "shell".to_string()),
+                (20, "worker".to_string())
+            ]
+        );
+        // Cycle terminates safely without repeating nodes.
+        let cyc = build_process_lineage(&procs[5], &procs);
+        assert_eq!(cyc.len(), 2);
+
+        let stats = compute_subtree_stats(&procs[2], &procs);
+        assert_eq!(stats.direct_children.len(), 1);
+        assert_eq!(stats.direct_children[0].pid, 21);
+        assert_eq!(stats.total_descendants, 2);
+        assert!((stats.total_cpu_pct - 30.0).abs() < 1e-4);
+        assert_eq!(stats.total_rss_bytes, 950);
+        assert_eq!(stats.total_threads, 6);
+
+        assert!(wrap_text("hello", 0).is_empty());
+        assert_eq!(
+            wrap_text("alpha beta gamma delta", 11),
+            vec!["alpha beta", "gamma delta"]
+        );
+        assert_eq!(wrap_text("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_text("αβγδεζ", 3), vec!["αβγ", "δεζ"]);
     }
 }

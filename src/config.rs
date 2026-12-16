@@ -60,8 +60,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeId::CatppuccinMocha,
-            resolved_theme: Theme::from_id(ThemeId::CatppuccinMocha, false),
+            theme: ThemeId::None,
+            resolved_theme: Theme::from_id(ThemeId::None, false),
             custom_theme: None,
             interval_ms: DEFAULT_INTERVAL_MS,
             initial_tab: 0,
@@ -164,7 +164,9 @@ fn parse_tab_name(s: &str) -> Option<TabArg> {
         "overview" | "1" => Some(TabArg::Overview),
         "cpu" | "2" => Some(TabArg::Cpu),
         "gpu" | "npu" | "gpu/npu" | "gpu-npu" | "3" => Some(TabArg::Gpu),
-        "io" | "disk" | "net" | "disk/net" | "4" => Some(TabArg::Io),
+        "io" | "disk" | "net" | "net/disk" | "net-disk" | "disk/net" | "disk-net" | "4" => {
+            Some(TabArg::Io)
+        }
         "processes" | "procs" | "proc" | "5" => Some(TabArg::Processes),
         "sensors" | "temps" | "6" => Some(TabArg::Sensors),
         _ => None,
@@ -267,7 +269,7 @@ fn resolve_theme(
         let (overrides, stem) = load_external_theme_file(&path)?;
         let base_id = match overrides.base.as_deref() {
             Some(b) => parse_base_theme(b)?,
-            None => ThemeId::CatppuccinMocha,
+            None => ThemeId::None,
         };
         let theme = Theme::with_overrides(
             Theme::from_id(base_id, false),
@@ -289,7 +291,7 @@ fn resolve_theme(
         } else if let Some(id) = file.theme.as_deref().and_then(ThemeId::parse_name) {
             id
         } else {
-            ThemeId::CatppuccinMocha
+            ThemeId::None
         };
         let theme = Theme::with_overrides(
             Theme::from_id(base_id, false),
@@ -319,7 +321,7 @@ fn resolve_theme(
             let colors = file.colors.clone().unwrap_or_default();
             let base_id = match colors.base.as_deref() {
                 Some(b) => parse_base_theme(b)?,
-                None => ThemeId::CatppuccinMocha,
+                None => ThemeId::None,
             };
             let theme =
                 Theme::with_overrides(Theme::from_id(base_id, false), &colors, None, no_color)?;
@@ -338,7 +340,7 @@ fn resolve_theme(
         }
         let base_id = match merged.base.as_deref() {
             Some(b) => parse_base_theme(b)?,
-            None => ThemeId::CatppuccinMocha,
+            None => ThemeId::None,
         };
         let theme = Theme::with_overrides(
             Theme::from_id(base_id, false),
@@ -352,14 +354,14 @@ fn resolve_theme(
     if let Some(ref colors) = file.colors {
         let base_id = match colors.base.as_deref() {
             Some(b) => parse_base_theme(b)?,
-            None => ThemeId::CatppuccinMocha,
+            None => ThemeId::None,
         };
         let theme = Theme::with_overrides(Theme::from_id(base_id, false), colors, None, no_color)?;
         let custom = (colors.has_color_overrides() || colors.name.is_some()).then(|| theme.clone());
         return Ok((theme, custom));
     }
 
-    Ok((Theme::from_id(ThemeId::CatppuccinMocha, no_color), None))
+    Ok((Theme::from_id(ThemeId::None, no_color), None))
 }
 
 /// Merges defaults, parsed file config, `NO_COLOR`, and CLI flags into an [`AppConfig`].
@@ -777,5 +779,26 @@ mod tests {
         assert!(find_named_theme_file("../noctalia", &[themes_dir]).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_theme_is_none_and_tab_aliases_accept_net_and_disk() {
+        let cfg = merge_config(
+            FileConfig::default(),
+            &Cli::parse_from(["tach"]),
+            false,
+            &[],
+        )
+        .expect("default config should resolve");
+        assert_eq!(cfg.theme, ThemeId::None);
+        assert_eq!(cfg.resolved_theme.display_name(), "none");
+        assert_eq!(cfg.resolved_theme.bg, ratatui::style::Color::Reset);
+        assert!(cfg.custom_theme.is_none());
+
+        for name in [
+            "io", "net", "disk", "net/disk", "net-disk", "disk/net", "disk-net", "4",
+        ] {
+            assert_eq!(parse_tab_name(name), Some(TabArg::Io), "tab alias {name}");
+        }
     }
 }

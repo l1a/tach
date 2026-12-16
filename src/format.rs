@@ -59,6 +59,95 @@ pub fn format_rate_compact(bps: f64) -> String {
     format!("{}/s", format_bytes_compact(bps.round() as u64))
 }
 
+/// Formats a byte-per-second network rate in SI bits/sec (`bps`, `Kbps`, `Mbps`, `Gbps`, `Tbps`).
+pub fn format_bit_rate(bytes_per_sec: f64) -> String {
+    const UNITS: [&str; 4] = ["Kbps", "Mbps", "Gbps", "Tbps"];
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 bps".to_string();
+    }
+    let bits = bytes_per_sec * 8.0;
+    if bits < 999.5 {
+        return format!("{bits:.0} bps");
+    }
+    let mut val = bits / 1000.0;
+    let mut idx = 0usize;
+    while val >= 999.95 && idx < UNITS.len() - 1 {
+        val /= 1000.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+/// Formats a byte-per-second network rate compactly in SI bits/sec (`<= 7` chars for graph axes).
+pub fn format_bit_rate_compact(bytes_per_sec: f64) -> String {
+    const UNITS: [&str; 4] = ["Kbps", "Mbps", "Gbps", "Tbps"];
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0bps".to_string();
+    }
+    let bits = bytes_per_sec * 8.0;
+    if bits < 999.5 {
+        return format!("{bits:.0}bps");
+    }
+    let mut val = bits / 1000.0;
+    let mut idx = 0usize;
+    while val >= 999.5 && idx < UNITS.len() - 1 {
+        val /= 1000.0;
+        idx += 1;
+    }
+    if val >= 9.95 {
+        format!("{val:.0}{}", UNITS[idx])
+    } else {
+        format!("{val:.1}{}", UNITS[idx])
+    }
+}
+
+/// Formats cumulative CPU execution time given in milliseconds (`420ms`, `12.4s`, `1m 23.4s`, `2h 04m`).
+pub fn format_cpu_time_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let total_secs = ms as f64 / 1_000.0;
+    if total_secs < 60.0 {
+        return format!("{total_secs:.1}s");
+    }
+    let whole_secs = ms / 1_000;
+    if whole_secs < 3_600 {
+        let mins = whole_secs / 60;
+        let rem_secs = (ms % 60_000) as f64 / 1_000.0;
+        return format!("{mins}m {rem_secs:04.1}s");
+    }
+    let hours = whole_secs / 3_600;
+    let mins = (whole_secs % 3_600) / 60;
+    format!("{hours}h {mins:02}m")
+}
+
+/// Formats large integer counts compactly (`820`, `12.4K`, `1.25M`, `3.40G`).
+pub fn format_count(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    const UNITS: [&str; 3] = ["K", "M", "G"];
+    let mut val = n as f64 / 1_000.0;
+    let mut idx = 0usize;
+    while val >= 999.95 && idx < UNITS.len() - 1 {
+        val /= 1_000.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0}{}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1}{}", UNITS[idx])
+    } else {
+        format!("{val:.2}{}", UNITS[idx])
+    }
+}
+
 /// Formats a duration in seconds (`3d 04:12:05` or `04:12:05`).
 pub fn format_duration(secs: u64) -> String {
     let days = secs / 86_400;
@@ -222,5 +311,65 @@ mod tests {
             "Not charging"
         );
         assert_eq!(format_battery_state(BatteryState::Unknown), "Unknown");
+    }
+
+    #[test]
+    fn format_bit_rate_scales_si_and_keeps_compact_within_axis_width() {
+        assert_eq!(format_bit_rate(0.0), "0 bps");
+        assert_eq!(format_bit_rate(-10.0), "0 bps");
+        assert_eq!(format_bit_rate(f64::NAN), "0 bps");
+        assert_eq!(format_bit_rate(100.0), "800 bps");
+        assert_eq!(format_bit_rate(999.4 / 8.0), "999 bps");
+        assert_eq!(format_bit_rate(999.5 / 8.0), "1.00 Kbps");
+        assert_eq!(format_bit_rate(125_000.0), "1.00 Mbps");
+        assert_eq!(format_bit_rate(1_550_000.0), "12.4 Mbps");
+        assert_eq!(format_bit_rate(999_950.0 / 8.0), "1.00 Mbps");
+        assert_eq!(format_bit_rate(125_000_000.0), "1.00 Gbps");
+
+        assert_eq!(format_bit_rate_compact(0.0), "0bps");
+        assert_eq!(format_bit_rate_compact(-1.0), "0bps");
+        assert_eq!(format_bit_rate_compact(f64::INFINITY), "0bps");
+        assert_eq!(format_bit_rate_compact(999.4 / 8.0), "999bps");
+        assert_eq!(format_bit_rate_compact(999.5 / 8.0), "1.0Kbps");
+        assert_eq!(format_bit_rate_compact(9_950.0 / 8.0), "10Kbps");
+        assert_eq!(format_bit_rate_compact(999_500.0 / 8.0), "1.0Mbps");
+        assert_eq!(format_bit_rate_compact(125_000_000.0), "1.0Gbps");
+        for bytes in [
+            0.0,
+            1.0,
+            100.0,
+            124.9,
+            125.0,
+            1_240.0,
+            1_245.0,
+            12_499.0,
+            124_900.0,
+            124_950.0,
+            125_000.0,
+            1_550_000.0,
+            125_000_000.0,
+            125_000_000_000.0,
+        ] {
+            let s = format_bit_rate_compact(bytes);
+            assert!(
+                s.chars().count() <= 7,
+                "format_bit_rate_compact({bytes}) = {s:?} exceeds 7 chars"
+            );
+        }
+    }
+
+    #[test]
+    fn format_cpu_time_and_count_scale_cleanly() {
+        assert_eq!(format_cpu_time_ms(0), "0ms");
+        assert_eq!(format_cpu_time_ms(420), "420ms");
+        assert_eq!(format_cpu_time_ms(12_400), "12.4s");
+        assert_eq!(format_cpu_time_ms(83_400), "1m 23.4s");
+        assert_eq!(format_cpu_time_ms(7_440_000), "2h 04m");
+
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(820), "820");
+        assert_eq!(format_count(12_400), "12.4K");
+        assert_eq!(format_count(1_250_000), "1.25M");
+        assert_eq!(format_count(3_400_000_000), "3.40G");
     }
 }

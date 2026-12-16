@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.2.1" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.0" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -19,7 +19,7 @@ All live system telemetry and PID\-reuse\-safe process signaling are provided by
 .SH "OPTIONS"
 \fB`\f[CR]\-\-theme\fP` \fITHEME\fP
 .RS
-Built\-in color theme preset (`\f[CR]catppuccin\-mocha\fP` default, `\f[CR]tokyo\-night\fP`, `\f[CR]nord\fP`, `\f[CR]gruvbox\fP`, `\f[CR]rose\-pine\fP`, `\f[CR]everforest\fP`, `\f[CR]ansi\fP`, or `\f[CR]none\fP`), an external theme name under `\f[CR]$XDG_CONFIG_HOME/tach/themes/<name>\.toml\fP`, or a path to a `\f[CR]\.toml\fP` theme file\. `\f[CR]none\fP` inherits the terminal's default background and foreground colors while keeping 16\-color ANSI accents\.
+Built\-in color theme preset (`\f[CR]none\fP` default, `\f[CR]catppuccin\-mocha\fP`, `\f[CR]tokyo\-night\fP`, `\f[CR]nord\fP`, `\f[CR]gruvbox\fP`, `\f[CR]rose\-pine\fP`, `\f[CR]everforest\fP`, or `\f[CR]ansi\fP`), an external theme name under `\f[CR]$XDG_CONFIG_HOME/tach/themes/<name>\.toml\fP`, or a path to a `\f[CR]\.toml\fP` theme file\. `\f[CR]none\fP` inherits the terminal's default background and foreground colors while keeping 16\-color ANSI accents\.
 .RE
 \fB`\f[CR]\-i\fP`, `\f[CR]\-\-interval\fP` \fIMS\fP
 .RS
@@ -27,7 +27,7 @@ Sampling interval in milliseconds (clamped to `\f[CR]200\.\.=10000\fP`; default 
 .RE
 \fB`\f[CR]\-t\fP`, `\f[CR]\-\-tab\fP` \fITAB\fP
 .RS
-Initial tab to display\. One of `\f[CR]overview\fP`, `\f[CR]cpu\fP`, `\f[CR]gpu\fP` (aliases `\f[CR]npu\fP`, `\f[CR]gpu\-npu\fP`), `\f[CR]io\fP`, `\f[CR]processes\fP`, or `\f[CR]sensors\fP`\.
+Initial tab to display\. One of `\f[CR]overview\fP`, `\f[CR]cpu\fP`, `\f[CR]gpu\fP` (aliases `\f[CR]npu\fP`, `\f[CR]gpu\-npu\fP`), `\f[CR]io\fP` (aliases `\f[CR]net\fP`, `\f[CR]disk\fP`, `\f[CR]net\-disk\fP`, `\f[CR]disk\-net\fP`), `\f[CR]processes\fP`, or `\f[CR]sensors\fP`\.
 .RE
 \fB`\f[CR]\-\-json\fP`\fP
 .RS
@@ -83,7 +83,7 @@ Print version information and exit\.
 .SS "Global"
 \fB`\f[CR]1\fP`\-`\f[CR]6\fP`, `\f[CR]Tab\fP`, `\f[CR]Shift\-Tab\fP`\fP
 .RS
-Switch tabs (`\f[CR]Overview\fP`, `\f[CR]CPU\fP`, `\f[CR]GPU/NPU\fP`, `\f[CR]Disk/Net\fP`, `\f[CR]Processes\fP`, `\f[CR]Sensors\fP`)\.
+Switch tabs (`\f[CR]Overview\fP`, `\f[CR]CPU\fP`, `\f[CR]GPU/NPU\fP`, `\f[CR]Net/Disk\fP`, `\f[CR]Processes\fP`, `\f[CR]Sensors\fP`)\.
 .RE
 \fB`\f[CR]Space\fP`\fP
 .RS
@@ -115,9 +115,9 @@ Quit \fBtach\fP\.
 .RE
 
 .SS "Processes Tab (5)"
-\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP`\fP
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
-Move row selection down, up, by page, or to top (mouse click and scroll wheel are also supported)\.
+Move row selection down, up, by page, or to top/bottom (mouse click and scroll wheel are also supported)\. When the Process Inspector is open, `\f[CR]j\fP`/`\f[CR]k\fP` step across processes while `\f[CR]PgUp\fP`/`\f[CR]PgDn\fP`/`\f[CR]Home\fP`/`\f[CR]End\fP` and mouse wheel scroll inspector details\.
 .RE
 \fB`\f[CR]/\fP`\fP
 .RS
@@ -141,7 +141,7 @@ Reverse sort direction\.
 .RE
 \fB`\f[CR]i\fP`, `\f[CR]Enter\fP`\fP
 .RS
-Toggle the process detail inspector panel\.
+Toggle the full\-tab process detail inspector (`\f[CR]Esc\fP`, `\f[CR]i\fP`, or `\f[CR]Enter\fP` closes it; `\f[CR]Enter\fP` on `\f[CR]Overview\fP` or `\f[CR]CPU\fP` jumps to `\f[CR]Processes\fP`)\.
 .RE
 \fB`\f[CR]K\fP`, `\f[CR]x\fP`\fP
 .RS
@@ -149,9 +149,9 @@ Open the PID\-reuse\-safe signal confirmation modal (`\f[CR]j\fP`/`\f[CR]k\fP` o
 .RE
 
 .SS "Sensors Tab (6)"
-\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP`\fP
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
-Scroll sensor groups down, up, by page, or back to top (mouse scroll wheel is also supported)\.
+Scroll sensor groups down, up, by page, or back to top/bottom (mouse scroll wheel is also supported)\.
 .RE
 
 .SH "CONFIGURATION"
@@ -171,7 +171,7 @@ By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typic
 .IP \(bu 4
 `\f[CR]interval_ms\fP` \-\- integer milliseconds (clamped to `\f[CR]200\.\.=10000\fP`)
 .IP \(bu 4
-`\f[CR]tab\fP` \-\- initial tab name or index (`\f[CR]1\fP`\-`\f[CR]6\fP`)
+`\f[CR]tab\fP` \-\- initial tab name or index (`\f[CR]1\fP`\-`\f[CR]6\fP`; accepts `\f[CR]net/disk\fP`, `\f[CR]net\-disk\fP`, `\f[CR]disk/net\fP`, `\f[CR]disk\-net\fP`, `\f[CR]net\fP`, `\f[CR]disk\fP`, `\f[CR]io\fP`)
 .IP \(bu 4
 `\f[CR]mirrored\fP` \-\- boolean (`\f[CR]true\fP` for dual\-horizon I/O waves)
 .IP \(bu 4

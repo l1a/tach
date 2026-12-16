@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 
-use crate::format::{format_horizon_label, format_rate_compact};
+use crate::format::{format_bit_rate_compact, format_horizon_label, format_rate_compact};
 use crate::ui::theme::GradientRamp;
 
 /// Unicode braille dot bits indexed by `[dx][dy]` (`dx ∈ 0..2`, `dy ∈ 0..4`).
@@ -338,6 +338,16 @@ impl Widget for BrailleWavePanel<'_> {
     }
 }
 
+/// Unit system used for Y-axis peak labels on [`DualWavePanel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RateUnit {
+    /// Binary bytes per second (`0B/s`, `4.0K/s`, `12M/s`).
+    #[default]
+    BytesPerSec,
+    /// Decimal SI bits per second (`0bps`, `10Kbps`, `1.0Mbps`).
+    BitsPerSec,
+}
+
 /// Renders a paired dual-series wave (upper TX/Read, lower RX/Write) in either mirrored
 /// dual-horizon mode or stacked mode.
 pub struct DualWavePanel<'a> {
@@ -352,6 +362,7 @@ pub struct DualWavePanel<'a> {
     pub lower_ramp: GradientRamp,
     pub scroll_frac: f64,
     pub mirrored: bool,
+    pub rate_unit: RateUnit,
     pub horizon_secs: Option<u64>,
     pub axis_style: Style,
     pub divider_style: Style,
@@ -471,8 +482,12 @@ impl Widget for DualWavePanel<'_> {
                     buf[(axis_x, y)].set_char('│').set_style(self.axis_style);
                 }
             }
-            let u_lbl = format_rate_compact(self.upper_max);
-            let l_lbl = format_rate_compact(self.lower_max);
+            let fmt = |v: f64| match self.rate_unit {
+                RateUnit::BytesPerSec => format_rate_compact(v),
+                RateUnit::BitsPerSec => format_bit_rate_compact(v),
+            };
+            let u_lbl = fmt(self.upper_max);
+            let l_lbl = fmt(self.lower_max);
             if upper_rect.height > 0 {
                 write_right_aligned(buf, area.x, upper_rect.y, max_w, &u_lbl, self.axis_style);
                 if upper_rect.height >= 2 {
@@ -808,6 +823,7 @@ mod tests {
             lower_ramp: test_ramp(),
             scroll_frac: -0.35,
             mirrored: true,
+            rate_unit: RateUnit::BytesPerSec,
             horizon_secs: Some(60),
             axis_style: Style::default(),
             divider_style: Style::default(),
@@ -928,6 +944,7 @@ mod tests {
             lower_ramp: test_ramp(),
             scroll_frac: 0.0,
             mirrored: true,
+            rate_unit: RateUnit::BytesPerSec,
             horizon_secs: Some(30),
             axis_style: Style::default(),
             divider_style: Style::default(),
@@ -973,6 +990,7 @@ mod tests {
             lower_ramp,
             scroll_frac: 0.0,
             mirrored: true,
+            rate_unit: RateUnit::BytesPerSec,
             horizon_secs: Some(30),
             axis_style: Style::default().fg(Color::DarkGray),
             divider_style: Style::default(),
@@ -1021,5 +1039,57 @@ mod tests {
                 "missing {token:?} in idle X-axis row: {x_axis:?}"
             );
         }
+    }
+
+    #[test]
+    fn dual_wave_formats_axis_labels_in_bits_or_bytes_per_sec() {
+        let area = Rect::new(0, 0, 40, 7);
+        let mut net_buf = Buffer::empty(area);
+        DualWavePanel {
+            upper: &[1_000.0, 125_000.0],
+            lower: &[2_000.0, 12_500.0],
+            window: 6,
+            upper_max: 125_000.0, // 1.0Mbps
+            lower_max: 12_500.0,  // 100Kbps
+            upper_tag: "TX",
+            lower_tag: "RX",
+            upper_ramp: test_ramp(),
+            lower_ramp: test_ramp(),
+            scroll_frac: 0.0,
+            mirrored: true,
+            rate_unit: RateUnit::BitsPerSec,
+            horizon_secs: Some(30),
+            axis_style: Style::default(),
+            divider_style: Style::default(),
+            no_color: false,
+        }
+        .render(area, &mut net_buf);
+        let net_txt: String = net_buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(net_txt.contains("1.0Mbps"), "missing 1.0Mbps: {net_txt:?}");
+        assert!(net_txt.contains("100Kbps"), "missing 100Kbps: {net_txt:?}");
+
+        let mut disk_buf = Buffer::empty(area);
+        DualWavePanel {
+            upper: &[1_000.0, 1_048_576.0],
+            lower: &[2_000.0, 4_096.0],
+            window: 6,
+            upper_max: 1_048_576.0, // 1.0M/s
+            lower_max: 4_096.0,     // 4.0K/s
+            upper_tag: "READ",
+            lower_tag: "WRITE",
+            upper_ramp: test_ramp(),
+            lower_ramp: test_ramp(),
+            scroll_frac: 0.0,
+            mirrored: true,
+            rate_unit: RateUnit::BytesPerSec,
+            horizon_secs: Some(30),
+            axis_style: Style::default(),
+            divider_style: Style::default(),
+            no_color: false,
+        }
+        .render(area, &mut disk_buf);
+        let disk_txt: String = disk_buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(disk_txt.contains("1.0M/s"), "missing 1.0M/s: {disk_txt:?}");
+        assert!(disk_txt.contains("4.0K/s"), "missing 4.0K/s: {disk_txt:?}");
     }
 }

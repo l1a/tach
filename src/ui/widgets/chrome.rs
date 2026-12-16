@@ -15,7 +15,7 @@ pub const TAB_TITLES: [&str; 6] = [
     "Overview",
     "CPU",
     "GPU/NPU",
-    "Disk/Net",
+    "Net/Disk",
     "Processes",
     "Sensors",
 ];

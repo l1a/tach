@@ -10,7 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use retch_sysinfo::{
-    GpuLiveSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, StaticHardware,
+    GpuLiveSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, ProcessDetail,
+    StaticHardware, inspect_process,
 };
 
 use crate::history::{GraphScroll, TelemetryHistory};
@@ -26,6 +27,8 @@ pub struct TelemetryState {
     pub sample_interval: Duration,
     pub sample_count: u64,
     pub paused: bool,
+    pub inspected_target: Option<(u32, u64)>,
+    pub inspected_detail: Option<ProcessDetail>,
 }
 
 /// Control messages sent from the UI thread to the background collector.
@@ -35,6 +38,7 @@ pub enum CollectorCommand {
     SetPaused(bool),
     ForceRefresh,
     SetActiveTab(usize),
+    SetInspectTarget(Option<(u32, u64)>),
     Shutdown,
 }
 
@@ -81,6 +85,8 @@ impl CollectorHandle {
                     sample_interval: interval,
                     sample_count: 0,
                     paused: false,
+                    inspected_target: None,
+                    inspected_detail: None,
                 });
                 let shared = Arc::new(Mutex::new(Arc::clone(&initial_state)));
                 let _ = ready_tx.send(Arc::clone(&shared));
@@ -138,6 +144,8 @@ fn collector_loop(
     let mut last_slow_at = Instant::now();
     let mut last_sample_at = initial.last_sample_at;
     let mut gpu_empty_grace: HashMap<String, u8> = HashMap::new();
+    let mut inspect_target: Option<(u32, u64)> = None;
+    let mut inspected_detail: Option<ProcessDetail> = None;
 
     loop {
         let target = if first_warm_pending {
@@ -160,6 +168,8 @@ fn collector_loop(
                     &mut interval,
                     &mut paused,
                     &mut active_tab,
+                    &mut inspect_target,
+                    &mut inspected_detail,
                     &mut force,
                     &mut scroll,
                     &mut state_changed,
@@ -172,6 +182,8 @@ fn collector_loop(
                         &mut interval,
                         &mut paused,
                         &mut active_tab,
+                        &mut inspect_target,
+                        &mut inspected_detail,
                         &mut force,
                         &mut scroll,
                         &mut state_changed,
@@ -195,6 +207,8 @@ fn collector_loop(
                 interval,
                 sample_count,
                 paused,
+                inspect_target,
+                inspected_detail.clone(),
             );
         }
 
@@ -232,6 +246,11 @@ fn collector_loop(
             stabilize_gpus(last_snapshot.gpus.as_deref(), gpus, &mut gpu_empty_grace);
         }
         record_history(&mut history, &merged);
+        if let Some((pid, start_id)) = inspect_target {
+            inspected_detail = inspect_process(pid, Some(start_id));
+        } else {
+            inspected_detail = None;
+        }
         last_snapshot = merged.clone();
         let sample_time = Instant::now();
         scroll.record_sample(sample_time, interval);
@@ -248,17 +267,22 @@ fn collector_loop(
             sample_interval: interval,
             sample_count,
             paused,
+            inspected_target: inspect_target,
+            inspected_detail: inspected_detail.clone(),
         });
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         *guard = next;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_cmd(
     cmd: CollectorCommand,
     interval: &mut Duration,
     paused: &mut bool,
     active_tab: &mut usize,
+    inspect_target: &mut Option<(u32, u64)>,
+    inspected_detail: &mut Option<ProcessDetail>,
     force: &mut bool,
     scroll: &mut GraphScroll,
     state_changed: &mut bool,
@@ -280,6 +304,13 @@ fn handle_cmd(
         }
         CollectorCommand::ForceRefresh => *force = true,
         CollectorCommand::SetActiveTab(tab) => *active_tab = tab,
+        CollectorCommand::SetInspectTarget(target) => {
+            if target != *inspect_target {
+                *inspect_target = target;
+                *inspected_detail = target.and_then(|(pid, sid)| inspect_process(pid, Some(sid)));
+                *state_changed = true;
+            }
+        }
         CollectorCommand::Shutdown => return true,
     }
     false
@@ -296,6 +327,8 @@ fn publish_state(
     sample_interval: Duration,
     sample_count: u64,
     paused: bool,
+    inspected_target: Option<(u32, u64)>,
+    inspected_detail: Option<ProcessDetail>,
 ) {
     let next = Arc::new(TelemetryState {
         static_hw: static_hw.clone(),
@@ -306,6 +339,8 @@ fn publish_state(
         sample_interval,
         sample_count,
         paused,
+        inspected_target,
+        inspected_detail,
     });
     *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
