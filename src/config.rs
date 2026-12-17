@@ -290,27 +290,45 @@ pub fn default_config_content() -> String {
     out
 }
 
+fn is_active_table_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let before_comment = trimmed.split('#').next().unwrap_or(trimmed).trim_end();
+    before_comment.ends_with(']')
+}
+
+fn strip_toml_key_prefix<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    if let Some(rest) = s.strip_prefix(key) {
+        return Some(rest);
+    }
+    if let Some(after_q) = s.strip_prefix('"')
+        && let Some(after_key) = after_q.strip_prefix(key)
+        && let Some(rest) = after_key.strip_prefix('"')
+    {
+        return Some(rest);
+    }
+    if let Some(after_q) = s.strip_prefix('\'')
+        && let Some(after_key) = after_q.strip_prefix(key)
+        && let Some(rest) = after_key.strip_prefix('\'')
+    {
+        return Some(rest);
+    }
+    None
+}
+
 fn contains_top_level_key(content: &str, key: &str) -> bool {
-    let mut in_table = false;
     for line in content.lines() {
-        let trimmed = line.trim();
-        let active_header = trimmed.starts_with('[') && trimmed.ends_with(']');
-        if active_header {
-            in_table = true;
-            continue;
+        if is_active_table_header(line) {
+            break;
         }
+        let trimmed = line.trim();
         let without_comment = trimmed
             .strip_prefix('#')
             .map(str::trim_start)
             .unwrap_or(trimmed);
-        if without_comment.starts_with('[') && without_comment.ends_with(']') {
-            in_table = true;
-            continue;
-        }
-        if in_table {
-            continue;
-        }
-        if let Some(rest) = without_comment.strip_prefix(key)
+        if let Some(rest) = strip_toml_key_prefix(without_comment, key)
             && rest.trim_start().starts_with('=')
         {
             return true;
@@ -320,18 +338,38 @@ fn contains_top_level_key(content: &str, key: &str) -> bool {
 }
 
 fn contains_colors_table(content: &str) -> bool {
+    let mut in_table = false;
     for line in content.lines() {
         let trimmed = line.trim();
         let without_comment = trimmed
             .strip_prefix('#')
             .map(str::trim_start)
             .unwrap_or(trimmed);
-        let compact: String = without_comment
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if compact.starts_with("[colors]") || compact.starts_with("[custom_theme]") {
-            return true;
+        if let Some(after_open) = without_comment.strip_prefix('[') {
+            let inner = after_open.split('#').next().unwrap_or(after_open);
+            let header_key = inner.trim_start();
+            for name in ["colors", "custom_theme"] {
+                if let Some(rest) = strip_toml_key_prefix(header_key, name) {
+                    let after = rest.trim_start();
+                    if after.starts_with(']') || after.starts_with('.') {
+                        return true;
+                    }
+                }
+            }
+        }
+        if is_active_table_header(line) {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            for name in ["colors", "custom_theme"] {
+                if let Some(rest) = strip_toml_key_prefix(without_comment, name) {
+                    let after = rest.trim_start();
+                    if after.starts_with('=') || after.starts_with('.') {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -370,10 +408,7 @@ pub fn merge_defaults(existing: &str) -> (String, Vec<&'static str>) {
     }
 
     let lines: Vec<&str> = existing.lines().collect();
-    let first_table_idx = lines.iter().position(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with('[') && !trimmed.starts_with('#')
-    });
+    let first_table_idx = lines.iter().position(|line| is_active_table_header(line));
 
     let mut out = String::new();
     let push_blocks = |buf: &mut String, blocks: &[(&'static str, &'static str)]| {
@@ -520,12 +555,6 @@ fn closest_match<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
 /// Returns non-fatal warnings for unrecognized top-level or `[colors]` / `[custom_theme]` keys.
 pub fn unknown_key_warnings(table: &toml::Table) -> Vec<String> {
     let mut warnings = Vec::new();
-    if table.contains_key("colors") && table.contains_key("custom_theme") {
-        warnings.push(
-            "warning: both [colors] and [custom_theme] are set; [custom_theme] is an alias for [colors]"
-                .to_string(),
-        );
-    }
     for (key, value) in table {
         if !KNOWN_CONFIG_KEYS.contains(&key.as_str()) {
             let msg = if let Some(suggestion) = closest_match(key, KNOWN_CONFIG_KEYS) {
@@ -592,6 +621,11 @@ pub fn load_file_config_with_diagnostics(explicit: Option<&Path>) -> Result<Load
     let table = load_toml_table(&path, 0, false, "root", &mut visiting, &mut trace)?
         .expect("required root config load always yields a table");
     let warnings = unknown_key_warnings(&table);
+    ensure!(
+        !(table.contains_key("colors") && table.contains_key("custom_theme")),
+        "failed to parse TOML config {}: both [colors] and [custom_theme] are set ([custom_theme] is an alias for [colors]; keep only one)",
+        path.display()
+    );
     let file = table
         .try_into::<FileConfig>()
         .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
@@ -701,6 +735,14 @@ pub fn build_config_report(cli: &Cli, env_no_color: bool) -> Result<ConfigReport
         let clamped = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
         warnings.push(format!(
             "warning: interval_ms {ms} is outside {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} (clamped to {clamped})"
+        ));
+    }
+    if let Some(ms) = cli.interval
+        && !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&ms)
+    {
+        let clamped = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+        warnings.push(format!(
+            "warning: --interval {ms} is outside {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} (clamped to {clamped})"
         ));
     }
     if let Some(len) = loaded.file.history_len
@@ -1531,6 +1573,78 @@ mod tests {
     }
 
     #[test]
+    fn merge_defaults_handles_commented_headers_quoted_keys_and_alternate_color_tables() {
+        // README-style snippet with commented `# [colors]` block and no active table header.
+        let readme_snippet = "include_optional = \"~/.config/tach/themes/noctalia.toml\"\ntheme = \"none\"\n\n# [colors]\n# accent = \"#89b4fa\"\n# bg = \"reset\"\n";
+        let (merged1, added1) = merge_defaults(readme_snippet);
+        assert!(!added1.is_empty());
+        assert!(!added1.contains(&"colors"));
+        assert!(!added1.contains(&"theme"));
+        assert!(!added1.contains(&"include_optional"));
+        let (merged2, added2) = merge_defaults(&merged1);
+        assert!(
+            added2.is_empty(),
+            "second merge on commented # [colors] must be idempotent, got {added2:?}"
+        );
+        assert_eq!(merged2, merged1);
+
+        // Removing a single commented block from default_config_content() and merging twice.
+        let default_text = default_config_content();
+        let trimmed = default_text.replace("# mirrored = true\n", "");
+        let (restored1, added_r1) = merge_defaults(&trimmed);
+        assert_eq!(added_r1, vec!["mirrored"]);
+        let (restored2, added_r2) = merge_defaults(&restored1);
+        assert!(added_r2.is_empty(), "second merge must be idempotent");
+        assert_eq!(restored2, restored1);
+
+        // Active table header with inline comment.
+        let inline_hdr = "theme = \"nord\"\n\n[colors] # custom overrides\naccent = \"#88c0d0\"\n";
+        let (hdr1, hdr_added1) = merge_defaults(inline_hdr);
+        let interval_pos = hdr1
+            .find("# interval_ms = 1000")
+            .expect("interval_ms block inserted");
+        let colors_pos = hdr1
+            .find("\n[colors] # custom overrides")
+            .expect("active [colors] header preserved");
+        assert!(
+            interval_pos < colors_pos,
+            "missing top-level keys must precede [colors] # comment:\n{hdr1}"
+        );
+        let parsed: FileConfig =
+            toml::from_str(&hdr1.replace("# interval_ms = 1000", "interval_ms = 1000"))
+                .expect("uncommented merged config must parse cleanly");
+        assert_eq!(parsed.interval_ms, Some(1000));
+        assert!(hdr_added1.contains(&"interval_ms"));
+        let (_hdr2, hdr_added2) = merge_defaults(&hdr1);
+        assert!(hdr_added2.is_empty(), "second merge must be idempotent");
+
+        // Quoted top-level keys are detected.
+        let quoted = "\"interval_ms\" = 500\n'tab' = \"cpu\"\n";
+        let (_q_merged, q_added) = merge_defaults(quoted);
+        assert!(!q_added.contains(&"interval_ms"), "quoted interval_ms");
+        assert!(!q_added.contains(&"tab"), "single-quoted tab");
+
+        // Inline, dotted, and quoted color tables suppress appending `[colors]`.
+        for snippet in [
+            "colors = { accent = \"#89b4fa\" }\n",
+            "custom_theme = { bg = \"reset\" }\n",
+            "colors.accent = \"#89b4fa\"\n",
+            "\"colors\".accent = \"#89b4fa\"\n",
+            "[\"colors\"]\naccent = \"#89b4fa\"\n",
+        ] {
+            let (_m, a) = merge_defaults(snippet);
+            assert!(
+                !a.contains(&"colors"),
+                "expected colors table detected in {snippet:?}, got {a:?}"
+            );
+        }
+
+        // Unrelated table with `colors` prefix does not suppress `[colors]`.
+        let (_extra_m, extra_a) = merge_defaults("[colors_extra]\nfoo = 1\n");
+        assert!(extra_a.contains(&"colors"));
+    }
+
+    #[test]
     fn unknown_key_warnings_and_config_report_catch_typos_and_range_issues() {
         let tbl: toml::Table = toml::from_str(
             "intervl_ms = 500\nunknown_flag = true\n[colors]\nacent = \"#ffffff\"\n",
@@ -1554,16 +1668,21 @@ mod tests {
             "expected typo suggestion for acent: {warnings:?}"
         );
 
-        let both: toml::Table =
-            toml::from_str("[colors]\naccent = \"#111111\"\n[custom_theme]\ngpu = \"#222222\"\n")
-                .unwrap();
+        let dir = temp_test_dir("report");
+        let both_path = dir.join("both.toml");
+        fs::write(
+            &both_path,
+            "[colors]\naccent = \"#111111\"\n[custom_theme]\ngpu = \"#222222\"\n",
+        )
+        .unwrap();
+        let both_err = load_file_config_with_diagnostics(Some(&both_path))
+            .expect_err("both [colors] and [custom_theme] must error")
+            .to_string();
         assert!(
-            unknown_key_warnings(&both)
-                .iter()
-                .any(|w| w.contains("both [colors] and [custom_theme]"))
+            both_err.contains("both [colors] and [custom_theme] are set"),
+            "unexpected error: {both_err}"
         );
 
-        let dir = temp_test_dir("report");
         let inc = dir.join("base.toml");
         fs::write(&inc, "mirrored = false\n").unwrap();
         let main = dir.join("config.toml");
@@ -1585,6 +1704,24 @@ mod tests {
         assert!(report.warnings.iter().any(|w| w.contains("bogus")));
         assert!(report.warnings.iter().any(|w| w.contains("interval_ms")));
         assert!(report.warnings.iter().any(|w| w.contains("history_len")));
+
+        let cli_bad_interval = Cli::parse_from([
+            "tach",
+            "--config",
+            main.to_str().unwrap(),
+            "--interval",
+            "50",
+        ]);
+        let bad_report = build_config_report(&cli_bad_interval, false).expect("report builds");
+        assert_eq!(bad_report.effective.interval_ms, MIN_INTERVAL_MS);
+        assert!(
+            bad_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("--interval") && w.contains("50")),
+            "expected CLI --interval warning: {:?}",
+            bad_report.warnings
+        );
 
         let text = format_config_report_text(&report);
         assert!(text.contains("Config file:"));
