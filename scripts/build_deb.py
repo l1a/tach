@@ -328,10 +328,17 @@ def _self_test() -> int:
         (root / "usr" / "share" / "doc" / "tach").mkdir(parents=True)
         (root / "usr" / "bin" / "tach").write_bytes(b"A" * 1500)
         (root / "usr" / "share" / "doc" / "tach" / "README.md").write_bytes(b"B" * 10)
-        (root / "usr" / "bin" / "link").symlink_to("tach")
+        has_symlink = False
+        try:
+            (root / "usr" / "bin" / "link").symlink_to("tach")
+            has_symlink = True
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
 
         size = installed_size_kib(root)
-        check("installed_size_kib", size == 4, f"expected 4, got {size}")
+        expected_size = 4 if has_symlink else 3
+        check("installed_size_kib", size == expected_size, f"expected {expected_size}, got {size}")
 
         sums = build_md5sums(root)
         lines = sums.splitlines()

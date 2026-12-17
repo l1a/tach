@@ -163,6 +163,24 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
+/// Formats a duration compactly for fixed-width table columns (`<= 8` characters).
+pub fn format_duration_compact(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let s = secs % 60;
+    if days >= 1_000 {
+        let raw = format!("{days}d");
+        truncate_ellipsis(&raw, 8)
+    } else if days > 0 {
+        format!("{days}d {hours:02}h")
+    } else if hours > 0 {
+        format!("{hours:02}:{mins:02}:{s:02}")
+    } else {
+        format!("{mins:02}:{s:02}")
+    }
+}
+
 /// Computes the full visible graph time horizon in seconds from ring capacity and interval.
 pub fn graph_horizon_secs(capacity: usize, interval: std::time::Duration) -> u64 {
     (capacity as f64 * interval.as_secs_f64()).round().max(1.0) as u64
@@ -295,6 +313,28 @@ mod tests {
         assert_eq!(format_horizon_label(90), "1.5 min");
         assert_eq!(format_horizon_label(240), "4 min");
         assert_eq!(format_horizon_label(3_600), "1h");
+    }
+
+    #[test]
+    fn format_duration_compact_stays_within_eight_chars() {
+        for (secs, expected) in [
+            (0, "00:00"),
+            (42, "00:42"),
+            (3_599, "59:59"),
+            (3_600, "01:00:00"),
+            (28_229, "07:50:29"),
+            (86_399, "23:59:59"),
+            (86_400, "1d 00h"),
+            (90_061, "1d 01h"),
+            (514_317, "5d 22h"),
+            (999 * 86_400 + 23 * 3_600, "999d 23h"),
+            (1_000 * 86_400, "1000d"),
+        ] {
+            let formatted = format_duration_compact(secs);
+            assert_eq!(formatted, expected, "secs={secs}");
+            assert!(formatted.chars().count() <= 8, "secs={secs}: {formatted:?}");
+        }
+        assert!(format_duration_compact(u64::MAX).chars().count() <= 8);
     }
 
     #[test]

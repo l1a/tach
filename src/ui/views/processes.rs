@@ -16,7 +16,7 @@ use retch_sysinfo::{ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState}
 
 use crate::format::{
     format_bytes, format_bytes_compact, format_count, format_cpu_time_ms, format_duration,
-    format_rate_compact, truncate_ellipsis,
+    format_duration_compact, format_rate_compact, truncate_ellipsis,
 };
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::widgets::chrome::{
@@ -737,9 +737,9 @@ pub fn render(
         format!("{:>9}", "IO/s")
     };
     let up_lbl = if ui.sort == SortColumn::Uptime {
-        format!("{:>7}", format!("UP{arrow}"))
+        format!("{:>8}", format!("UP{arrow}"))
     } else {
-        format!("{:>7}", "UP")
+        format!("{:>8}", "UP")
     };
     let cmd_lbl = if ui.sort == SortColumn::Name {
         format!("COMMAND {arrow}")
@@ -826,6 +826,19 @@ fn process_state_label(state: ProcessState) -> &'static str {
     }
 }
 
+fn format_pct_col(pct: f32) -> String {
+    let val = if pct.is_finite() && pct >= 0.0 {
+        pct
+    } else {
+        0.0
+    };
+    if val >= 999.95 {
+        truncate_ellipsis(&format!("{val:.0}%"), 6)
+    } else {
+        format!("{val:.1}%")
+    }
+}
+
 fn render_process_row(
     buf: &mut Buffer,
     body: Rect,
@@ -870,15 +883,15 @@ fn render_process_row(
         &p.cmdline
     };
     let line = format!(
-        " {:>7} {:<10}  {} {:>5.1}% {:>5.1}% {:>6} {:>9} {:>7}  {}{}",
+        " {:>7} {:<10}  {} {:>6} {:>6} {:>6} {:>9} {:>8}  {}{}",
         p.pid,
         truncate_ellipsis(&p.user, 10),
         st,
-        p.cpu_pct,
-        p.mem_pct,
+        format_pct_col(p.cpu_pct),
+        format_pct_col(p.mem_pct),
         format_bytes_compact(p.mem_rss_bytes),
         io_str,
-        format_duration(p.uptime_secs),
+        format_duration_compact(p.uptime_secs),
         row.prefix,
         cmd_text
     );
@@ -1746,8 +1759,8 @@ pub fn header_click_sort(x: u16, area_x: u16) -> Option<SortColumn> {
         23..=28 => Some(SortColumn::Cpu),
         29..=42 => Some(SortColumn::Memory),
         43..=52 => Some(SortColumn::DiskIo),
-        53..=61 => Some(SortColumn::Uptime),
-        62.. => Some(SortColumn::Name),
+        53..=62 => Some(SortColumn::Uptime),
+        63.. => Some(SortColumn::Name),
     }
 }
 
@@ -2127,5 +2140,56 @@ mod tests {
         );
         assert_eq!(wrap_text("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap_text("αβγδεζ", 3), vec!["αβγ", "δεζ"]);
+    }
+
+    #[test]
+    fn tree_view_connectors_align_across_mixed_uptimes_and_high_cpu() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let mut parent = mk_proc(1, 0, "parent", 5.0, 200, 0.0);
+        parent.uptime_secs = 514_317; // "5d 22h" (6 chars)
+        let mut child_a = mk_proc(10, 1, "child-a", 1250.0, 300, 0.0);
+        child_a.uptime_secs = 28_229; // "07:50:29" (8 chars) + 1250% CPU (5 chars)
+        let mut grandchild = mk_proc(20, 10, "grandchild", 2.0, 100, 0.0);
+        grandchild.uptime_secs = 42; // "00:42" (5 chars)
+        let mut child_b = mk_proc(30, 1, "child-b", 1.0, 150, 0.0);
+        child_b.uptime_secs = 3_600; // "01:00:00" (8 chars)
+        let procs = vec![parent, child_a, grandchild, child_b];
+
+        let area = Rect::new(0, 0, 120, 10);
+        let mut buf = Buffer::empty(area);
+        let mut ui = ProcessUiState {
+            tree_view: true,
+            ..Default::default()
+        };
+        let mut anims = BarAnimations::new();
+        render(
+            &mut buf,
+            area,
+            &procs,
+            None,
+            None,
+            &mut ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+
+        let line_at = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+        let col_of = |line: &str, ch: &str| -> usize {
+            let byte_idx = line
+                .find(ch)
+                .unwrap_or_else(|| panic!("missing {ch:?} in {line:?}"));
+            line[..byte_idx].chars().count()
+        };
+        let hdr = line_at(ui.header_row);
+        let cmd_col = col_of(&hdr, "COMMAND");
+        assert_eq!(cmd_col, 64);
+
+        let body_y = ui.table_area.y;
+        assert_eq!(col_of(&line_at(body_y), "/usr/bin/parent"), cmd_col);
+        assert_eq!(col_of(&line_at(body_y + 1), "├"), cmd_col);
+        assert_eq!(col_of(&line_at(body_y + 2), "│"), cmd_col);
+        assert_eq!(col_of(&line_at(body_y + 2), "└"), cmd_col + 3);
+        assert_eq!(col_of(&line_at(body_y + 3), "└"), cmd_col);
     }
 }
