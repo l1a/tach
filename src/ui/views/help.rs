@@ -41,12 +41,12 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("/", "Live filter processes (Esc clears)"),
     ("t", "Toggle process tree / flat view"),
     (
-        "s/S </> c/M/p/u/U/n/d",
-        "Sort processes (repeat or r/R to reverse; works in Inspector)",
+        "s/S </> c/g/M/p/u/U/n/d",
+        "Sort processes / GPU procs (repeat or R to reverse; works in Inspector)",
     ),
     (
         "i / Enter",
-        "Toggle full process inspector (or jump from Overview/CPU)",
+        "Open Inspector (also from GPU Processes) or jump from Overview/CPU",
     ),
     (
         "K / x",

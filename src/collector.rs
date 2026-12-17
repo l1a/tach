@@ -231,6 +231,7 @@ fn collector_loop(
         let mut mask = LiveMask::CPU
             | LiveMask::MEMORY
             | LiveMask::GPU
+            | LiveMask::GPU_PROCESSES
             | LiveMask::NPU
             | LiveMask::DISK_IO
             | LiveMask::NET_IO
@@ -390,6 +391,7 @@ fn is_empty_active_gpu(gpu: &GpuLiveSnapshot) -> bool {
         && gpu.mem_clock_mhz.is_none()
         && gpu.fan_rpm.is_none()
         && gpu.engines.is_empty()
+        && gpu.processes.is_empty()
 }
 
 /// Bridges a single-tick empty active GPU frame (such as first wake tick while `fdinfo`

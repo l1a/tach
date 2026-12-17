@@ -28,6 +28,7 @@ pub struct UiState {
     pub mirrored: bool,
     pub show_help: bool,
     pub sensors_scroll: usize,
+    pub gpu_ui: views::gpu::GpuUiState,
     pub io_ui: views::io::IoUiState,
     pub proc_ui: ProcessUiState,
     pub bar_anims: BarAnimations,
@@ -83,7 +84,16 @@ pub fn render_frame(
             theme,
         ),
         1 => views::cpu::render(buf, content, state, frac, &mut ui.bar_anims, now, theme),
-        2 => views::gpu::render(buf, content, state, frac, &mut ui.bar_anims, now, theme),
+        2 => views::gpu::render(
+            buf,
+            content,
+            state,
+            frac,
+            &mut ui.gpu_ui,
+            &mut ui.bar_anims,
+            now,
+            theme,
+        ),
         3 => views::io::render(
             buf,
             content,
@@ -97,10 +107,12 @@ pub fn render_frame(
         ),
         4 => {
             let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+            let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
             views::processes::render(
                 buf,
                 content,
                 procs,
+                gpus,
                 state.inspected_detail.as_ref(),
                 state.inspected_target,
                 &mut ui.proc_ui,
@@ -146,7 +158,25 @@ pub fn render_frame(
                 ("?", "Help"),
                 ("q", "Quit"),
             ],
-            1 | 2 => &[
+            1 => &[
+                ("1-6", "Tabs"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("r", "Refresh"),
+                ("T", "Theme"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            2 if ui.gpu_ui.has_processes() => &[
+                ("1-6", "Tabs"),
+                ("↑/↓", "Proc"),
+                ("s", "Sort"),
+                ("Enter", "Inspect"),
+                ("Space", "Pause"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
+            2 => &[
                 ("1-6", "Tabs"),
                 ("Space", "Pause"),
                 ("+/-", "Rate"),
@@ -2597,7 +2627,12 @@ mod tests {
                 "{w}x{h}: {s0:?}"
             );
 
-            // 2 CPU & 3 GPU/NPU: Refresh and Quit, never Mirror.
+            // 2 CPU & 3 GPU/NPU: Refresh and Quit, never Mirror (when GPU procs empty).
+            if let Some(ref mut gpus) = state.snapshot.gpus {
+                for g in gpus {
+                    g.processes.clear();
+                }
+            }
             for tab in [1usize, 2] {
                 ui.active_tab = tab;
                 let s = status_for(w, h, &state, &mut ui);
@@ -2606,6 +2641,28 @@ mod tests {
                     s.contains("Refresh") && s.contains("Quit"),
                     "tab {tab} {w}x{h}: {s:?}"
                 );
+            }
+
+            // 3 GPU/NPU with active GPU processes: Proc, Sort, Inspect, never Mirror.
+            {
+                let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
+                gp.pid = 4242;
+                gp.kind = retch_sysinfo::GpuProcessKind::Graphics;
+                gp.util_pct = Some(15.0);
+                let mut g = retch_sysinfo::GpuLiveSnapshot::default();
+                g.name = "Hint GPU".to_string();
+                g.processes = vec![gp];
+                let saved_gpus = state.snapshot.gpus.replace(vec![g]);
+                ui.active_tab = 2;
+                let s2_procs = status_for(w, h, &state, &mut ui);
+                assert!(!s2_procs.contains("Mirror"), "{w}x{h}: {s2_procs:?}");
+                assert!(
+                    s2_procs.contains("Proc")
+                        && s2_procs.contains("Sort")
+                        && s2_procs.contains("Inspect"),
+                    "{w}x{h}: {s2_procs:?}"
+                );
+                state.snapshot.gpus = saved_gpus;
             }
 
             // 4 Net/Disk: Mirror always; Scroll/Pane reflect overflow count.
@@ -2783,5 +2840,208 @@ mod tests {
             insp_hdr.contains("… ") || insp_hdr.contains("─ "),
             "expected clean separator before inspector right badge: {insp_hdr:?}"
         );
+    }
+
+    #[test]
+    fn gpu_processes_table_and_process_inspector_gpu_card_render_cleanly() {
+        let mut state = sample_state();
+        state.snapshot.npus = None;
+        state.static_hw.npus.clear();
+        state.snapshot.battery = None;
+        let procs: Vec<retch_sysinfo::ProcessSnapshot> = vec![
+            serde_json::from_value(serde_json::json!({
+                "pid": 1001, "ppid": 1, "uid": 1000, "user": "alice",
+                "name": "renderer", "cmdline": "/usr/bin/renderer --gpu",
+                "state": "Running", "cpu_pct": 18.5, "mem_rss_bytes": 512_000_000,
+                "mem_virt_bytes": 1_000_000_000, "mem_pct": 3.2,
+                "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 8, "nice": 0, "uptime_secs": 300, "start_id": 10010
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "pid": 1002, "ppid": 1, "uid": 1000, "user": "alice",
+                "name": "compute", "cmdline": "/usr/bin/compute",
+                "state": "Running", "cpu_pct": 45.0, "mem_rss_bytes": 256_000_000,
+                "mem_virt_bytes": 512_000_000, "mem_pct": 1.6,
+                "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 4, "nice": 0, "uptime_secs": 120, "start_id": 10020
+            }))
+            .unwrap(),
+        ];
+        state.snapshot.processes = Some(procs);
+
+        let mut e0 = retch_sysinfo::GpuEngineSnapshot::default();
+        e0.kind = retch_sysinfo::GpuEngineKind::Graphics;
+        e0.name = "GFX".to_string();
+        e0.util_pct = 42.5;
+        let mut gp0 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp0.pid = 1001;
+        gp0.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp0.util_pct = Some(42.5);
+        gp0.mem_bytes = Some(700_000_000);
+        gp0.engines = vec![e0];
+        let mut gpu0 = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu0.name = "Alpha GPU".to_string();
+        gpu0.card_id = Some("card0".to_string());
+        gpu0.vendor = Some("AMD".to_string());
+        gpu0.suspended = false;
+        gpu0.util_pct = Some(55);
+        gpu0.mem_util_pct = Some(30);
+        gpu0.vram_used_bytes = Some(1_200_000_000);
+        gpu0.vram_total_bytes = Some(4_000_000_000);
+        gpu0.processes = vec![gp0];
+
+        let mut e1 = retch_sysinfo::GpuEngineSnapshot::default();
+        e1.kind = retch_sysinfo::GpuEngineKind::Compute;
+        e1.name = "Compute".to_string();
+        e1.util_pct = 68.0;
+        let mut gp1 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp1.pid = 1002;
+        gp1.kind = retch_sysinfo::GpuProcessKind::Compute;
+        gp1.util_pct = Some(68.0);
+        gp1.mem_bytes = Some(3_000_000_000);
+        gp1.engines = vec![e1];
+        let mut gpu1 = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu1.name = "Beta GPU".to_string();
+        gpu1.card_id = Some("card1".to_string());
+        gpu1.vendor = Some("NVIDIA".to_string());
+        gpu1.suspended = false;
+        gpu1.util_pct = Some(70);
+        gpu1.mem_util_pct = Some(50);
+        gpu1.vram_used_bytes = Some(4_000_000_000);
+        gpu1.vram_total_bytes = Some(8_000_000_000);
+        gpu1.processes = vec![gp1];
+
+        for theme_id in [ThemeId::None, ThemeId::CatppuccinMocha] {
+            let theme = Theme::from_id(theme_id, false);
+            for (w, h) in [(80u16, 24u16), (120, 36), (200, 55)] {
+                // Single-GPU Tab 3 + Tab 5 GPU% column & Inspector GPU card.
+                state.snapshot.gpus = Some(vec![gpu0.clone()]);
+                let mut ui = UiState {
+                    active_tab: 2,
+                    ..Default::default()
+                };
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| {
+                    let area = f.area();
+                    render_frame(
+                        f.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+                let buf_text: String = term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(
+                    buf_text.contains("GPU Processes"),
+                    "missing GPU Processes table at {w}x{h} ({theme_id:?})"
+                );
+                let status3: String = (0..w)
+                    .map(|x| term.backend().buffer()[(x, h - 1)].symbol())
+                    .collect();
+                assert!(
+                    status3.contains("Inspect") && status3.contains("Sort"),
+                    "missing GPU process status hints at {w}x{h}: {status3:?}"
+                );
+
+                // Multi-GPU Tab 3.
+                state.snapshot.gpus = Some(vec![gpu0.clone(), gpu1.clone()]);
+                term.draw(|f| {
+                    let area = f.area();
+                    render_frame(
+                        f.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+                let multi_text: String = term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(
+                    multi_text.contains("GPU Processes"),
+                    "missing multi-GPU Processes table at {w}x{h}"
+                );
+                assert!(
+                    multi_text.contains("gpu1"),
+                    "missing multi-GPU adapter indicator cell at {w}x{h}"
+                );
+
+                // Tab 5 GPU% column (width >= 96) and Inspector GPU card.
+                ui.active_tab = 4;
+                ui.proc_ui.selected_pid = Some(1001);
+                term.draw(|f| {
+                    let area = f.area();
+                    render_frame(
+                        f.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+                let hdr5: String = (0..w)
+                    .map(|x| term.backend().buffer()[(x, ui.proc_ui.header_row)].symbol())
+                    .collect();
+                if w >= 96 {
+                    assert!(
+                        hdr5.contains("GPU%"),
+                        "expected GPU% column at {w}x{h}: {hdr5:?}"
+                    );
+                } else {
+                    assert!(
+                        !hdr5.contains("GPU%"),
+                        "GPU% should hide at {w}x{h}: {hdr5:?}"
+                    );
+                }
+
+                ui.proc_ui.show_inspector = true;
+                if w < 96 {
+                    // Single-column layout at 80x24 places the GPU card below the fold.
+                    ui.proc_ui.inspector_scroll = usize::MAX;
+                }
+                term.draw(|f| {
+                    let area = f.area();
+                    render_frame(
+                        f.buffer_mut(),
+                        area,
+                        &state,
+                        &mut ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+                let insp_text: String = term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(
+                    insp_text.contains("▸ GPU") && insp_text.contains("Alpha GPU"),
+                    "expected Inspector GPU card at {w}x{h} ({theme_id:?})"
+                );
+            }
+        }
     }
 }

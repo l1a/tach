@@ -12,13 +12,16 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
-use retch_sysinfo::{ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState};
+use retch_sysinfo::{GpuLiveSnapshot, ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState};
 
 use crate::format::{
     format_bytes, format_bytes_compact, format_count, format_cpu_time_ms, format_duration,
     format_duration_compact, format_rate_compact, truncate_ellipsis,
 };
 use crate::ui::theme::{GradientRamp, Theme};
+use crate::ui::views::gpu::{
+    PidGpuSummary, build_pid_gpu_summary, engine_ramp, format_gpu_proc_kind,
+};
 use crate::ui::widgets::chrome::{
     draw_section_header, draw_section_header_full, draw_vertical_scrollbar, format_scroll_badge,
 };
@@ -32,6 +35,7 @@ pub enum SortColumn {
     State,
     #[default]
     Cpu,
+    Gpu,
     Memory,
     DiskIo,
     Uptime,
@@ -40,11 +44,12 @@ pub enum SortColumn {
 
 impl SortColumn {
     /// All sortable columns in visual left-to-right table order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Pid,
         Self::User,
         Self::State,
         Self::Cpu,
+        Self::Gpu,
         Self::Memory,
         Self::DiskIo,
         Self::Uptime,
@@ -57,7 +62,8 @@ impl SortColumn {
             Self::Pid => Self::User,
             Self::User => Self::State,
             Self::State => Self::Cpu,
-            Self::Cpu => Self::Memory,
+            Self::Cpu => Self::Gpu,
+            Self::Gpu => Self::Memory,
             Self::Memory => Self::DiskIo,
             Self::DiskIo => Self::Uptime,
             Self::Uptime => Self::Name,
@@ -72,7 +78,8 @@ impl SortColumn {
             Self::User => Self::Pid,
             Self::State => Self::User,
             Self::Cpu => Self::State,
-            Self::Memory => Self::Cpu,
+            Self::Gpu => Self::Cpu,
+            Self::Memory => Self::Gpu,
             Self::DiskIo => Self::Memory,
             Self::Uptime => Self::DiskIo,
             Self::Name => Self::Uptime,
@@ -86,6 +93,7 @@ impl SortColumn {
             Self::User => "USER",
             Self::State => "STATE",
             Self::Cpu => "CPU%",
+            Self::Gpu => "GPU%",
             Self::Memory => "MEM",
             Self::DiskIo => "IO/s",
             Self::Uptime => "UP",
@@ -127,12 +135,17 @@ pub struct ProcessUiState {
     pub signal_modal: Option<(u32, u64, String, usize)>, // (pid, start_id, name, signal_idx)
     pub table_area: Rect,
     pub header_row: u16,
+    pub show_gpu_col: bool,
+    pub has_gpu_procs: bool,
 }
 
 impl ProcessUiState {
     /// Selects `col` (reversing direction if already active), resetting scroll to the top in
     /// table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn select_sort(&mut self, col: SortColumn) {
+        if col == SortColumn::Gpu {
+            self.show_gpu_col = true;
+        }
         if self.sort == col {
             self.descending = !self.descending;
         } else {
@@ -145,7 +158,11 @@ impl ProcessUiState {
     /// Advances to the next sort column with its default direction, resetting scroll to the top
     /// in table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn cycle_sort(&mut self) {
-        self.sort = self.sort.next();
+        let mut next = self.sort.next();
+        if next == SortColumn::Gpu && !self.show_gpu_col && !self.has_gpu_procs {
+            next = next.next();
+        }
+        self.sort = next;
         self.descending = self.sort.default_descending();
         self.reset_after_sort();
     }
@@ -153,7 +170,11 @@ impl ProcessUiState {
     /// Steps to the previous sort column with its default direction, resetting scroll to the top
     /// in table view while preserving `selected_pid` and `inspector_scroll` when inspecting.
     pub fn cycle_sort_prev(&mut self) {
-        self.sort = self.sort.prev();
+        let mut prev = self.sort.prev();
+        if prev == SortColumn::Gpu && !self.show_gpu_col && !self.has_gpu_procs {
+            prev = prev.prev();
+        }
+        self.sort = prev;
         self.descending = self.sort.default_descending();
         self.reset_after_sort();
     }
@@ -193,6 +214,8 @@ impl Default for ProcessUiState {
             signal_modal: None,
             table_area: Rect::default(),
             header_row: 0,
+            show_gpu_col: false,
+            has_gpu_procs: false,
         }
     }
 }
@@ -207,8 +230,10 @@ pub struct DisplayRow<'a> {
 /// Builds the filtered, sorted, optionally tree-structured list of processes.
 pub fn build_display_rows<'a>(
     procs: &'a [ProcessSnapshot],
+    gpus: &[GpuLiveSnapshot],
     ui: &ProcessUiState,
 ) -> Vec<DisplayRow<'a>> {
+    let gpu_map = build_pid_gpu_summary(gpus);
     let query = ui.filter.trim().to_ascii_lowercase();
     let filtered: Vec<&'a ProcessSnapshot> = procs
         .iter()
@@ -225,7 +250,7 @@ pub fn build_display_rows<'a>(
 
     if !ui.tree_view || !query.is_empty() {
         let mut sorted = filtered;
-        sorted.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending));
+        sorted.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
         return sorted
             .into_iter()
             .map(|proc| DisplayRow {
@@ -246,9 +271,9 @@ pub fn build_display_rows<'a>(
             roots.push(p);
         }
     }
-    roots.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending));
+    roots.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
     for kids in children.values_mut() {
-        kids.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending));
+        kids.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
     }
 
     let mut out = Vec::with_capacity(filtered.len());
@@ -261,7 +286,7 @@ pub fn build_display_rows<'a>(
         .into_iter()
         .filter(|p| !visited.contains(&p.pid))
         .collect();
-    leftovers.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending));
+    leftovers.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
     for p in leftovers {
         if !visited.contains(&p.pid) {
             dfs_tree(p, "", true, true, &children, &mut visited, &mut out);
@@ -312,11 +337,22 @@ fn dfs_tree<'a>(
     }
 }
 
+fn gpu_sort_key(summary: Option<&PidGpuSummary>) -> (u8, f32, u64) {
+    match summary {
+        Some(s) => match s.util_pct.filter(|v| v.is_finite()) {
+            Some(u) => (2, u, s.mem_bytes.unwrap_or(0)),
+            None => (1, 0.0, s.mem_bytes.unwrap_or(0)),
+        },
+        None => (0, 0.0, 0),
+    }
+}
+
 fn compare_procs(
     a: &ProcessSnapshot,
     b: &ProcessSnapshot,
     col: SortColumn,
     desc: bool,
+    gpu_map: &HashMap<u32, PidGpuSummary>,
 ) -> Ordering {
     let ord = match col {
         SortColumn::Pid => a.pid.cmp(&b.pid),
@@ -329,6 +365,14 @@ fn compare_procs(
             .cpu_pct
             .total_cmp(&b.cpu_pct)
             .then_with(|| a.mem_rss_bytes.cmp(&b.mem_rss_bytes)),
+        SortColumn::Gpu => {
+            let ka = gpu_sort_key(gpu_map.get(&a.pid));
+            let kb = gpu_sort_key(gpu_map.get(&b.pid));
+            ka.0.cmp(&kb.0)
+                .then_with(|| ka.1.total_cmp(&kb.1))
+                .then_with(|| ka.2.cmp(&kb.2))
+                .then_with(|| a.cpu_pct.total_cmp(&b.cpu_pct))
+        }
         SortColumn::Memory => a
             .mem_rss_bytes
             .cmp(&b.mem_rss_bytes)
@@ -396,7 +440,8 @@ pub(crate) fn compute_subtree_stats<'a>(
         }
     }
     let mut direct_children = children_map.get(&root.pid).cloned().unwrap_or_default();
-    direct_children.sort_by(|a, b| compare_procs(a, b, SortColumn::Cpu, true));
+    let empty_gpu = HashMap::new();
+    direct_children.sort_by(|a, b| compare_procs(a, b, SortColumn::Cpu, true, &empty_gpu));
 
     let mut visited = HashSet::new();
     visited.insert(root.pid);
@@ -497,6 +542,7 @@ pub fn render(
     buf: &mut Buffer,
     area: Rect,
     procs: &[ProcessSnapshot],
+    gpus: &[GpuLiveSnapshot],
     detail: Option<&ProcessDetail>,
     detail_target: Option<(u32, u64)>,
     ui: &mut ProcessUiState,
@@ -507,7 +553,12 @@ pub fn render(
     if area.width < 20 || area.height < 5 {
         return;
     }
-    let rows = build_display_rows(procs, ui);
+    let gpu_map = build_pid_gpu_summary(gpus);
+    ui.has_gpu_procs = !gpu_map.is_empty();
+    let show_gpu_col = (ui.has_gpu_procs && area.width >= 96) || ui.sort == SortColumn::Gpu;
+    ui.show_gpu_col = show_gpu_col;
+
+    let rows = build_display_rows(procs, gpus, ui);
     if let Some(pid) = ui.selected_pid
         && let Some(pos) = rows.iter().position(|r| r.proc.pid == pid)
     {
@@ -576,7 +627,16 @@ pub fn render(
             for (offset, row) in rows.iter().skip(start).take(count).enumerate() {
                 let idx = start + offset;
                 let y = strip_area.y + offset as u16;
-                render_process_row(buf, strip_area, y, row, idx == ui.selected, theme);
+                render_process_row(
+                    buf,
+                    strip_area,
+                    y,
+                    row,
+                    gpu_map.get(&row.proc.pid).copied(),
+                    show_gpu_col,
+                    idx == ui.selected,
+                    theme,
+                );
             }
         } else {
             ui.table_area = Rect::default();
@@ -593,6 +653,7 @@ pub fn render(
             chunks[2],
             p,
             procs,
+            gpus,
             active_detail,
             ui,
             anims,
@@ -726,6 +787,11 @@ pub fn render(
     } else {
         format!("{:>6}", "CPU%")
     };
+    let gpu_lbl = if ui.sort == SortColumn::Gpu {
+        format!("{:>6}", format!("GPU%{arrow}"))
+    } else {
+        format!("{:>6}", "GPU%")
+    };
     let mem_lbl = if ui.sort == SortColumn::Memory {
         format!("{:>6}", format!("MEM%{arrow}"))
     } else {
@@ -746,7 +812,7 @@ pub fn render(
     } else {
         "COMMAND".to_string()
     };
-    let header = Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(" ", hdr_style),
         Span::styled(pid_lbl, col_style(SortColumn::Pid)),
         Span::styled(" ", hdr_style),
@@ -755,6 +821,12 @@ pub fn render(
         Span::styled(state_lbl, col_style(SortColumn::State)),
         Span::styled(" ", hdr_style),
         Span::styled(cpu_lbl, col_style(SortColumn::Cpu)),
+    ];
+    if show_gpu_col {
+        header_spans.push(Span::styled(" ", hdr_style));
+        header_spans.push(Span::styled(gpu_lbl, col_style(SortColumn::Gpu)));
+    }
+    header_spans.extend([
         Span::styled(" ", hdr_style),
         Span::styled(mem_lbl, col_style(SortColumn::Memory)),
         Span::styled(format!(" {:>6} ", "RSS"), hdr_style),
@@ -764,6 +836,7 @@ pub fn render(
         Span::styled("  ", hdr_style),
         Span::styled(cmd_lbl, col_style(SortColumn::Name)),
     ]);
+    let header = Line::from(header_spans);
     buf.set_line(chunks[2].x, chunks[2].y, &header, chunks[2].width);
 
     // Process rows.
@@ -776,7 +849,16 @@ pub fn render(
     for (offset, row) in rows.iter().skip(ui.scroll).take(visible).enumerate() {
         let idx = ui.scroll + offset;
         let y = body.y + offset as u16;
-        render_process_row(buf, row_area, y, row, idx == ui.selected, theme);
+        render_process_row(
+            buf,
+            row_area,
+            y,
+            row,
+            gpu_map.get(&row.proc.pid).copied(),
+            show_gpu_col,
+            idx == ui.selected,
+            theme,
+        );
     }
     if has_scroll {
         draw_vertical_scrollbar(buf, body, ui.scroll, visible, rows.len(), theme);
@@ -839,11 +921,14 @@ fn format_pct_col(pct: f32) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_process_row(
     buf: &mut Buffer,
     body: Rect,
     y: u16,
     row: &DisplayRow<'_>,
+    gpu_summary: Option<PidGpuSummary>,
+    show_gpu_col: bool,
     is_sel: bool,
     theme: &Theme,
 ) {
@@ -882,12 +967,24 @@ fn render_process_row(
     } else {
         &p.cmdline
     };
+    let gpu_str = if show_gpu_col {
+        match gpu_summary {
+            Some(s) => match s.util_pct.filter(|v| v.is_finite()) {
+                Some(u) => format!(" {:>6}", format_pct_col(u)),
+                None => format!(" {:>6}", "--"),
+            },
+            None => format!(" {:>6}", "-"),
+        }
+    } else {
+        String::new()
+    };
     let line = format!(
-        " {:>7} {:<10}  {} {:>6} {:>6} {:>6} {:>9} {:>8}  {}{}",
+        " {:>7} {:<10}  {} {:>6}{} {:>6} {:>6} {:>9} {:>8}  {}{}",
         p.pid,
         truncate_ellipsis(&p.user, 10),
         st,
         format_pct_col(p.cpu_pct),
+        gpu_str,
         format_pct_col(p.mem_pct),
         format_bytes_compact(p.mem_rss_bytes),
         io_str,
@@ -964,6 +1061,7 @@ fn render_full_inspector(
     area: Rect,
     p: &ProcessSnapshot,
     procs: &[ProcessSnapshot],
+    gpus: &[GpuLiveSnapshot],
     detail: Option<&ProcessDetail>,
     ui: &mut ProcessUiState,
     anims: &mut BarAnimations,
@@ -1000,6 +1098,7 @@ fn render_full_inspector(
     let cpu_card = build_cpu_card(p, detail, theme);
     let memory = build_memory_card(p, detail, theme);
     let io_card = build_io_card(p, detail, theme);
+    let gpu_card = build_gpu_card(p, gpus, theme);
     let lineage_card = build_lineage_card(p, procs, full_w, theme);
     let paths_card = build_paths_card(p, detail, full_w, theme);
 
@@ -1013,6 +1112,10 @@ fn render_full_inspector(
         if !io_card.is_empty() {
             right.push(InspRow::Blank);
             right.extend(io_card);
+        }
+        if !gpu_card.is_empty() {
+            right.push(InspRow::Blank);
+            right.extend(gpu_card);
         }
 
         let max_len = left.len().max(right.len());
@@ -1036,6 +1139,12 @@ fn render_full_inspector(
         if !io_card.is_empty() {
             lines.push(LayoutLine::Single(InspRow::Blank));
             for r in io_card {
+                lines.push(LayoutLine::Single(r));
+            }
+        }
+        if !gpu_card.is_empty() {
+            lines.push(LayoutLine::Single(InspRow::Blank));
+            for r in gpu_card {
                 lines.push(LayoutLine::Single(r));
             }
         }
@@ -1539,6 +1648,79 @@ fn build_io_card(
     rows
 }
 
+fn build_gpu_card(p: &ProcessSnapshot, gpus: &[GpuLiveSnapshot], theme: &Theme) -> Vec<InspRow> {
+    let mut body = Vec::new();
+    for (idx, gpu) in gpus.iter().enumerate() {
+        if gpu.suspended {
+            continue;
+        }
+        for gp in gpu.processes.iter().filter(|entry| entry.pid == p.pid) {
+            let kind_lbl = format_gpu_proc_kind(gp.kind);
+            let adapter_val = if kind_lbl == "--" {
+                format!("GPU {idx}: {}", gpu.name)
+            } else {
+                format!("GPU {idx}: {}  [{kind_lbl}]", gpu.name)
+            };
+            body.push(kv_row("Adapter", adapter_val));
+            if let Some(util) = gp.util_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                body.push(InspRow::BarKv {
+                    label: "GPU",
+                    key: format!("insp.{}.gpu.{idx}", p.pid),
+                    pct: util,
+                    text: format!("{util:.1}%"),
+                    ramp: theme.gpu_ramp,
+                });
+            }
+            if let Some(mem) = gp.mem_bytes {
+                if let Some(total) = gpu.vram_total_bytes.filter(|&t| t > 0) {
+                    let pct = (mem as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32;
+                    body.push(InspRow::BarKv {
+                        label: "VRAM",
+                        key: format!("insp.{}.vram.{idx}", p.pid),
+                        pct,
+                        text: format!("{} ({:.1}%)", format_bytes(mem), pct),
+                        ramp: theme.vram_ramp,
+                    });
+                } else {
+                    body.push(kv_row("VRAM", format_bytes(mem)));
+                }
+            }
+            for eng in gp.engines.iter().take(4) {
+                let lbl: &'static str = match eng.name.as_str() {
+                    "GFX" => "GFX",
+                    "Compute" => "Compute",
+                    "Copy" => "Copy",
+                    "Video" => "Video",
+                    "Decode" => "Decode",
+                    "Encode" => "Encode",
+                    "Enhance" => "Enhance",
+                    "JPEG" => "JPEG",
+                    "Tiler" => "Tiler",
+                    _ => "Engine",
+                };
+                let text = if lbl == "Engine" {
+                    format!("{} {:.1}%", eng.name, eng.util_pct)
+                } else {
+                    format!("{:.1}%", eng.util_pct)
+                };
+                body.push(InspRow::BarKv {
+                    label: lbl,
+                    key: format!("insp.{}.gpu.{idx}.eng.{}", p.pid, eng.name),
+                    pct: eng.util_pct,
+                    text,
+                    ramp: engine_ramp(eng.kind, theme),
+                });
+            }
+        }
+    }
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![InspRow::Heading("GPU")];
+    rows.extend(body);
+    rows
+}
+
 fn build_lineage_card(
     p: &ProcessSnapshot,
     procs: &[ProcessSnapshot],
@@ -1750,23 +1932,37 @@ fn render_signal_modal(
 }
 
 /// Maps a clicked X column on the process header row to a [`SortColumn`].
-pub fn header_click_sort(x: u16, area_x: u16) -> Option<SortColumn> {
+pub fn header_click_sort(x: u16, area_x: u16, show_gpu_col: bool) -> Option<SortColumn> {
     let rel = x.checked_sub(area_x)?;
+    if !show_gpu_col {
+        return match rel {
+            0..=8 => Some(SortColumn::Pid),
+            9..=19 => Some(SortColumn::User),
+            20..=22 => Some(SortColumn::State),
+            23..=28 => Some(SortColumn::Cpu),
+            29..=42 => Some(SortColumn::Memory),
+            43..=52 => Some(SortColumn::DiskIo),
+            53..=62 => Some(SortColumn::Uptime),
+            63.. => Some(SortColumn::Name),
+        };
+    }
     match rel {
         0..=8 => Some(SortColumn::Pid),
         9..=19 => Some(SortColumn::User),
         20..=22 => Some(SortColumn::State),
         23..=28 => Some(SortColumn::Cpu),
-        29..=42 => Some(SortColumn::Memory),
-        43..=52 => Some(SortColumn::DiskIo),
-        53..=62 => Some(SortColumn::Uptime),
-        63.. => Some(SortColumn::Name),
+        29..=35 => Some(SortColumn::Gpu),
+        36..=49 => Some(SortColumn::Memory),
+        50..=59 => Some(SortColumn::DiskIo),
+        60..=69 => Some(SortColumn::Uptime),
+        70.. => Some(SortColumn::Name),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retch_sysinfo::{GpuEngineKind, GpuEngineSnapshot, GpuProcessKind, GpuProcessSnapshot};
 
     fn mk_proc(pid: u32, ppid: u32, name: &str, cpu: f32, rss: u64, io_r: f64) -> ProcessSnapshot {
         serde_json::from_value(serde_json::json!({
@@ -1805,7 +2001,7 @@ mod tests {
             tree_view: true,
             ..Default::default()
         };
-        let rows = build_display_rows(&procs, &ui);
+        let rows = build_display_rows(&procs, &[], &ui);
         assert_eq!(rows.len(), procs.len());
         let worker = rows.iter().find(|r| r.proc.pid == 11).unwrap();
         assert!(worker.prefix.contains("└─"));
@@ -1828,18 +2024,18 @@ mod tests {
             descending: true,
             ..Default::default()
         };
-        let mem_sorted = build_display_rows(&procs, &ui);
+        let mem_sorted = build_display_rows(&procs, &[], &ui);
         assert_eq!(mem_sorted[0].proc.pid, 30);
 
         ui.sort = SortColumn::DiskIo;
-        assert_eq!(build_display_rows(&procs, &ui)[0].proc.pid, 20);
+        assert_eq!(build_display_rows(&procs, &[], &ui)[0].proc.pid, 20);
 
         ui.sort = SortColumn::Name;
         ui.descending = false;
-        assert_eq!(build_display_rows(&procs, &ui)[0].proc.name, "alpha");
+        assert_eq!(build_display_rows(&procs, &[], &ui)[0].proc.name, "alpha");
 
         ui.filter = "20".to_string();
-        let filtered = build_display_rows(&procs, &ui);
+        let filtered = build_display_rows(&procs, &[], &ui);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].proc.pid, 20);
     }
@@ -1964,7 +2160,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_display_rows(&procs, &ui)
+            build_display_rows(&procs, &[], &ui)
                 .iter()
                 .map(|r| r.proc.pid)
                 .collect::<Vec<_>>(),
@@ -1972,7 +2168,7 @@ mod tests {
         );
         ui.descending = true;
         assert_eq!(
-            build_display_rows(&procs, &ui)
+            build_display_rows(&procs, &[], &ui)
                 .iter()
                 .map(|r| r.proc.pid)
                 .collect::<Vec<_>>(),
@@ -1982,7 +2178,7 @@ mod tests {
         ui.sort = SortColumn::State;
         ui.descending = false;
         assert_eq!(
-            build_display_rows(&procs, &ui)
+            build_display_rows(&procs, &[], &ui)
                 .iter()
                 .map(|r| r.proc.pid)
                 .collect::<Vec<_>>(),
@@ -1990,7 +2186,7 @@ mod tests {
         );
         ui.descending = true;
         assert_eq!(
-            build_display_rows(&procs, &ui)
+            build_display_rows(&procs, &[], &ui)
                 .iter()
                 .map(|r| r.proc.pid)
                 .collect::<Vec<_>>(),
@@ -2000,7 +2196,7 @@ mod tests {
         ui.sort = SortColumn::Uptime;
         ui.descending = true;
         assert_eq!(
-            build_display_rows(&procs, &ui)
+            build_display_rows(&procs, &[], &ui)
                 .iter()
                 .map(|r| r.proc.pid)
                 .collect::<Vec<_>>(),
@@ -2008,7 +2204,7 @@ mod tests {
         );
         ui.descending = false;
         assert_eq!(
-            build_display_rows(&procs, &ui)
+            build_display_rows(&procs, &[], &ui)
                 .iter()
                 .map(|r| r.proc.pid)
                 .collect::<Vec<_>>(),
@@ -2028,6 +2224,7 @@ mod tests {
             &mut buf,
             area,
             &procs,
+            &[],
             None,
             None,
             &mut ui,
@@ -2056,15 +2253,76 @@ mod tests {
             let x = col_x(needle) + trim_left;
             let len = (needle.chars().count() as u16).saturating_sub(trim_left + trim_right);
             assert_eq!(
-                header_click_sort(x, 0),
+                header_click_sort(x, 0, false),
                 Some(expected),
                 "click at start of {needle:?} (x={x}) in {hdr:?}"
             );
             let end_x = x + len.saturating_sub(1);
             assert_eq!(
-                header_click_sort(end_x, 0),
+                header_click_sort(end_x, 0, false),
                 Some(expected),
                 "click at end of {needle:?} (x={end_x}) in {hdr:?}"
+            );
+        }
+
+        // With GPU% column shown, all shifted column hitboxes remain aligned.
+        let mut gp = GpuProcessSnapshot::default();
+        gp.pid = 1;
+        gp.kind = GpuProcessKind::Graphics;
+        gp.util_pct = Some(25.0);
+        gp.mem_bytes = Some(1024);
+        let mut gpu = GpuLiveSnapshot::default();
+        gpu.name = "Test GPU".to_string();
+        gpu.suspended = false;
+        gpu.processes = vec![gp];
+        let mut buf_gpu = Buffer::empty(area);
+        let mut ui_gpu = ProcessUiState::default();
+        render(
+            &mut buf_gpu,
+            area,
+            &procs,
+            &[gpu],
+            None,
+            None,
+            &mut ui_gpu,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        assert!(ui_gpu.show_gpu_col);
+        let hdr_gpu: String = (0..100)
+            .map(|x| buf_gpu[(x, ui_gpu.header_row)].symbol())
+            .collect();
+        let col_x_gpu = |needle: &str| -> u16 {
+            let idx = hdr_gpu
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in header: {hdr_gpu:?}"));
+            hdr_gpu[..idx].chars().count() as u16
+        };
+        for (needle, trim_left, trim_right, expected) in [
+            ("PID", 0, 0, SortColumn::Pid),
+            ("USER", 0, 0, SortColumn::User),
+            (" S ", 1, 1, SortColumn::State),
+            ("CPU%", 0, 0, SortColumn::Cpu),
+            ("GPU%", 0, 0, SortColumn::Gpu),
+            ("MEM%", 0, 0, SortColumn::Memory),
+            ("RSS", 0, 0, SortColumn::Memory),
+            ("IO/s", 0, 0, SortColumn::DiskIo),
+            ("UP", 0, 0, SortColumn::Uptime),
+            ("COMMAND", 0, 0, SortColumn::Name),
+        ] {
+            let x = col_x_gpu(needle) + trim_left;
+            let len = (needle.chars().count() as u16).saturating_sub(trim_left + trim_right);
+            assert_eq!(
+                header_click_sort(x, 0, true),
+                Some(expected),
+                "click at start of {needle:?} (x={x}) in {hdr_gpu:?}"
+            );
+            let end_x = x + len.saturating_sub(1);
+            assert_eq!(
+                header_click_sort(end_x, 0, true),
+                Some(expected),
+                "click at end of {needle:?} (x={end_x}) in {hdr_gpu:?}"
             );
         }
     }
@@ -2166,6 +2424,7 @@ mod tests {
             &mut buf,
             area,
             &procs,
+            &[],
             None,
             None,
             &mut ui,
@@ -2191,5 +2450,71 @@ mod tests {
         assert_eq!(col_of(&line_at(body_y + 2), "│"), cmd_col);
         assert_eq!(col_of(&line_at(body_y + 2), "└"), cmd_col + 3);
         assert_eq!(col_of(&line_at(body_y + 3), "└"), cmd_col);
+    }
+
+    #[test]
+    fn gpu_sort_and_inspector_gpu_card_behave_cleanly() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let procs = vec![
+            mk_proc(10, 1, "idle-cpu", 5.0, 100, 0.0),
+            mk_proc(20, 1, "gpu-no-pct", 10.0, 200, 0.0),
+            mk_proc(30, 1, "gpu-hot", 1.0, 300, 0.0),
+            mk_proc(40, 1, "gpu-warm", 2.0, 400, 0.0),
+        ];
+        let mut gp20 = GpuProcessSnapshot::default();
+        gp20.pid = 20;
+        gp20.kind = GpuProcessKind::Compute;
+        gp20.util_pct = None;
+        gp20.mem_bytes = Some(512 * 1024 * 1024);
+
+        let mut e_gfx = GpuEngineSnapshot::default();
+        e_gfx.kind = GpuEngineKind::Graphics;
+        e_gfx.name = "GFX".to_string();
+        e_gfx.util_pct = 50.0;
+        let mut e_comp = GpuEngineSnapshot::default();
+        e_comp.kind = GpuEngineKind::Compute;
+        e_comp.name = "Compute".to_string();
+        e_comp.util_pct = 14.5;
+
+        let mut gp30 = GpuProcessSnapshot::default();
+        gp30.pid = 30;
+        gp30.kind = GpuProcessKind::GraphicsAndCompute;
+        gp30.util_pct = Some(64.5);
+        gp30.mem_bytes = Some(1024 * 1024 * 1024);
+        gp30.engines = vec![e_gfx, e_comp];
+
+        let mut gp40 = GpuProcessSnapshot::default();
+        gp40.pid = 40;
+        gp40.kind = GpuProcessKind::Graphics;
+        gp40.util_pct = Some(12.0);
+        gp40.mem_bytes = Some(256 * 1024 * 1024);
+
+        let mut gpu = GpuLiveSnapshot::default();
+        gpu.name = "Test Adapter".to_string();
+        gpu.suspended = false;
+        gpu.vram_total_bytes = Some(4 * 1024 * 1024 * 1024);
+        gpu.processes = vec![gp20, gp30, gp40];
+
+        let mut ui = ProcessUiState::default();
+        // When no GPU processes exist, cycling skips SortColumn::Gpu.
+        ui.cycle_sort();
+        assert_eq!(ui.sort, SortColumn::Memory);
+        ui.cycle_sort_prev();
+        assert_eq!(ui.sort, SortColumn::Cpu);
+
+        // Selecting Gpu explicitly forces show_gpu_col and orders finite > active-None > non-GPU.
+        ui.select_sort(SortColumn::Gpu);
+        assert!(ui.show_gpu_col);
+        let ordered: Vec<u32> = build_display_rows(&procs, &[gpu.clone()], &ui)
+            .iter()
+            .map(|r| r.proc.pid)
+            .collect();
+        assert_eq!(ordered, vec![30, 40, 20, 10]);
+
+        // Inspector GPU card renders for GPU PIDs and stays empty for non-GPU PIDs.
+        assert!(build_gpu_card(&procs[0], &[gpu.clone()], &theme).is_empty());
+        let card = build_gpu_card(&procs[2], &[gpu], &theme);
+        assert!(!card.is_empty());
+        assert!(matches!(card[0], InspRow::Heading("GPU")));
     }
 }
