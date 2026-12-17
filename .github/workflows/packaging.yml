@@ -10,6 +10,7 @@ on:
     branches: [ main ]
     paths:
       - 'packaging/**'
+      - 'assets/**'
       - '.copr/**'
       - 'scripts/*_check.py'
       - 'scripts/render_packaging.py'
@@ -111,6 +112,9 @@ jobs:
             /usr/share/zsh/site-functions/_tach \
             /usr/share/fish/vendor_completions.d/tach.fish \
             /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/applications/tach.desktop \
+            /usr/share/icons/hicolor/scalable/apps/tach.svg \
+            /usr/share/icons/hicolor/256x256/apps/tach.png \
             /usr/share/licenses/tach/LICENSE \
             /usr/share/doc/tach/README.md; do
             grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::the RPM is missing $f"; exit 1; }
@@ -161,6 +165,9 @@ jobs:
             /usr/share/zsh/site-functions/_tach \
             /usr/share/fish/vendor_completions.d/tach.fish \
             /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/applications/tach.desktop \
+            /usr/share/icons/hicolor/scalable/apps/tach.svg \
+            /usr/share/icons/hicolor/256x256/apps/tach.png \
             /usr/share/licenses/tach/LICENSE \
             /usr/share/doc/tach/README.md; do
             grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::RPM missing $f"; exit 1; }
@@ -230,6 +237,9 @@ jobs:
             /usr/share/zsh/site-functions/_tach \
             /usr/share/fish/vendor_completions.d/tach.fish \
             /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/applications/tach.desktop \
+            /usr/share/icons/hicolor/scalable/apps/tach.svg \
+            /usr/share/icons/hicolor/256x256/apps/tach.png \
             /usr/share/licenses/tach/LICENSE \
             /usr/share/doc/tach/README.md; do
             test -f "$p"
@@ -309,6 +319,9 @@ jobs:
             /usr/share/zsh/vendor-completions/_tach \
             /usr/share/fish/vendor_completions.d/tach.fish \
             /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/applications/tach.desktop \
+            /usr/share/icons/hicolor/scalable/apps/tach.svg \
+            /usr/share/icons/hicolor/256x256/apps/tach.png \
             /usr/share/doc/tach/copyright \
             /usr/share/doc/tach/README.md \
             /usr/share/doc/tach/changelog.Debian.gz; do

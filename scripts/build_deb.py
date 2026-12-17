@@ -250,6 +250,22 @@ def build_deb(
             0o644,
         )
 
+        _install_file(
+            repo_root / "assets" / "tach.desktop",
+            pkg / "usr" / "share" / "applications" / "tach.desktop",
+            0o644,
+        )
+        _install_file(
+            repo_root / "assets" / "tach.svg",
+            pkg / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "tach.svg",
+            0o644,
+        )
+        _install_file(
+            repo_root / "assets" / "tach.png",
+            pkg / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "tach.png",
+            0o644,
+        )
+
         for entry in [pkg, *pkg.rglob("*")]:
             if entry.is_dir():
                 entry.chmod(0o755)

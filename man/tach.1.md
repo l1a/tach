@@ -52,6 +52,21 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `--config` *PATH*
 : Path to an alternate TOML configuration file.
 
+`--generate-config`
+: Print a fully-commented default `config.toml` to stdout and exit.
+
+`--write-config` \[*PATH*\]
+: Write the default `config.toml` to *PATH*, `--config`, or `$XDG_CONFIG_HOME/tach/config.toml` (creating parent directories and overwriting any existing file).
+
+`--merge-config`
+: Insert commented default blocks for any missing options into the existing config file (`--config` or default path), placing new top-level keys above the first active `[table]` header. Creates the full default config if missing. Safe to re-run (idempotent).
+
+`--print-config`
+: Print the resolved config path, include chain, effective settings, theme search directories, and warnings without launching the TUI. Supports `--json` for machine-readable output.
+
+`--check-config`
+: Validate the active configuration file and CLI options, exiting non-zero on any error or warning (including unknown keys, typo suggestions, invalid tabs, or out-of-range numeric values). Supports `--json` on success.
+
 `--completions` *SHELL*
 : Generate shell completion scripts for *SHELL* to stdout and exit. Supported values: `bash`, `elvish`, `fish`, `power-shell` (alias `powershell`), `zsh`, `nushell`.
 
@@ -191,6 +206,13 @@ Stream five NDJSON snapshots:
 Install bash completions:
 
     tach --completions bash > ~/.local/share/bash-completion/completions/tach
+
+Generate, inspect, or validate configuration:
+
+    tach --generate-config
+    tach --merge-config
+    tach --print-config --json
+    tach --check-config
 
 # SEE ALSO
 

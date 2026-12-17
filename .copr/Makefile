@@ -42,7 +42,7 @@ srpm:
 	    grep -E "^tach-[^/]+/(target/|[.]git/|([.]claude/)?settings[.]local[.]json|WIP[.]md|[.]copr-build/)" $(BUILD)/listing.txt >&2; \
 	    exit 1; \
 	fi; \
-	for f in Cargo.toml Cargo.lock LICENSE README.md man/tach.1 src/main.rs; do \
+	for f in Cargo.toml Cargo.lock LICENSE README.md man/tach.1 src/main.rs assets/tach.desktop assets/tach.svg assets/tach.png; do \
 	    grep -qx "tach-$$V/$$f" $(BUILD)/listing.txt \
 	        || { echo "error: the source archive is missing $$f" >&2; exit 1; }; \
 	done; \

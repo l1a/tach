@@ -55,4 +55,8 @@ package() {
   install -Dm644 "$srcdir/_tach"                "$pkgdir/usr/share/zsh/site-functions/_tach"
   install -Dm644 "$srcdir/tach.fish"            "$pkgdir/usr/share/fish/vendor_completions.d/tach.fish"
   install -Dm644 "$srcdir/50tach-completions.nu" "$pkgdir/usr/share/nushell/vendor/autoload/50tach-completions.nu"
+
+  install -Dm644 assets/tach.desktop "$pkgdir/usr/share/applications/tach.desktop"
+  install -Dm644 assets/tach.svg     "$pkgdir/usr/share/icons/hicolor/scalable/apps/tach.svg"
+  install -Dm644 assets/tach.png     "$pkgdir/usr/share/icons/hicolor/256x256/apps/tach.png"
 }

@@ -26,6 +26,7 @@ FILES = {
     "deb_copyright": "packaging/deb/copyright",
     "brew": "packaging/homebrew/tach.rb",
     "scoop": "packaging/scoop/tach.json",
+    "desktop": "assets/tach.desktop",
     "readme": "README.md",
 }
 
@@ -162,6 +163,8 @@ def check(root: Path = REPO_ROOT, overrides: dict[str, str] | None = None) -> li
     pairs.append(("Debian control Description", value, summary))
     value, err = grab("Debian copyright License", r"^License:\s*(.*?)\s*$", texts["deb_copyright"]); found += err
     pairs.append(("Debian copyright License", value, licence))
+    value, err = grab("Desktop entry Comment", r"^Comment=(.*)$", texts["desktop"]); found += err
+    pairs.append(("Desktop entry Comment", value, summary))
     pairs.append(("spec %description", spec_description(texts["spec"]), long_desc))
     try:
         scoop = json.loads(texts["scoop"])
@@ -211,6 +214,7 @@ def self_test() -> None:
     must_fail("Scoop license", corrupt("packaging/scoop/tach.json", '"license": "GPL-3.0-or-later"', '"license": "MIT"'), "Scoop license")
     must_fail("Debian control Description", corrupt("packaging/deb/control.in", f"Description: {summary}", "Description: System monitor"), "Debian control Description")
     must_fail("Debian copyright License", corrupt("packaging/deb/copyright", f"License: {licence}", "License: MIT"), "Debian copyright License")
+    must_fail("Desktop entry Comment", corrupt("assets/tach.desktop", f"Comment={summary}", "Comment=System monitor"), "Desktop entry Comment")
     must_fail("README tagline", corrupt("README.md", "animated glow bars.", "animated glow bars!"), "tagline")
 
     drift = corrupt(META, f'summary = "{summary}"', 'summary = "Pure-Rust terminal monitor"')
