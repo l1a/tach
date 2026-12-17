@@ -28,6 +28,7 @@ use serde::Serialize;
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::ui::theme::{Theme, ThemeId};
+use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
 use crate::ui::views::io::IoPane;
 use crate::ui::views::processes::{SIGNALS, SortColumn, build_display_rows, header_click_sort};
 use crate::ui::{UiState, render_frame};
@@ -560,6 +561,9 @@ fn handle_key(
                 } else if ui.active_tab == 4 {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
                     ui.proc_ui.selected_pid = None;
+                } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                    ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_sub(10);
+                    ui.gpu_ui.selected_pid = None;
                 } else if ui.active_tab == 3 {
                     ui.io_ui.ensure_scrollable_focus();
                     ui.io_ui.scroll_pane(ui.io_ui.focused, -5);
@@ -575,6 +579,9 @@ fn handle_key(
                 } else if ui.active_tab == 4 {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
                     ui.proc_ui.selected_pid = None;
+                } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                    ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_add(10);
+                    ui.gpu_ui.selected_pid = None;
                 } else if ui.active_tab == 3 {
                     ui.io_ui.ensure_scrollable_focus();
                     ui.io_ui.scroll_pane(ui.io_ui.focused, 5);
@@ -642,6 +649,9 @@ fn handle_key(
         KeyCode::Char('R') if ui.active_tab == 4 => {
             ui.proc_ui.toggle_sort_order();
         }
+        KeyCode::Char('R') if ui.active_tab == 2 && ui.gpu_ui.has_processes() => {
+            ui.gpu_ui.toggle_sort_order();
+        }
         KeyCode::Esc | KeyCode::Char('i') | KeyCode::Enter
             if ui.active_tab == 4 && ui.proc_ui.show_inspector =>
         {
@@ -660,11 +670,24 @@ fn handle_key(
         KeyCode::Char('s') | KeyCode::Char('>') if ui.active_tab == 4 => {
             ui.proc_ui.cycle_sort();
         }
+        KeyCode::Char('s') | KeyCode::Char('>')
+            if ui.active_tab == 2 && ui.gpu_ui.has_processes() =>
+        {
+            ui.gpu_ui.cycle_sort();
+        }
         KeyCode::Char('S') | KeyCode::Char('<') if ui.active_tab == 4 => {
             ui.proc_ui.cycle_sort_prev();
         }
+        KeyCode::Char('S') | KeyCode::Char('<')
+            if ui.active_tab == 2 && ui.gpu_ui.has_processes() =>
+        {
+            ui.gpu_ui.cycle_sort_prev();
+        }
         KeyCode::Char('c') if ui.active_tab == 4 => {
             ui.proc_ui.select_sort(SortColumn::Cpu);
+        }
+        KeyCode::Char('g') if ui.active_tab == 4 => {
+            ui.proc_ui.select_sort(SortColumn::Gpu);
         }
         KeyCode::Char('M') if ui.active_tab == 4 => {
             ui.proc_ui.select_sort(SortColumn::Memory);
@@ -685,12 +708,29 @@ fn handle_key(
             ui.proc_ui.select_sort(SortColumn::DiskIo);
         }
         KeyCode::Char('i') | KeyCode::Enter if ui.active_tab == 4 => {
+            let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
             let has_rows = state
                 .snapshot
                 .processes
                 .as_deref()
-                .is_some_and(|p| !build_display_rows(p, &ui.proc_ui).is_empty());
+                .is_some_and(|p| !build_display_rows(p, gpus, &ui.proc_ui).is_empty());
             if has_rows {
+                ui.proc_ui.show_inspector = true;
+                ui.proc_ui.inspector_scroll = 0;
+            }
+        }
+        KeyCode::Char('i') | KeyCode::Enter if ui.active_tab == 2 && ui.gpu_ui.has_processes() => {
+            let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+            let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+            if let Some(pid) = selected_gpu_proc_pid(gpus, procs, &ui.gpu_ui) {
+                switch_tab(ui, collector, 4);
+                let visible = build_display_rows(procs, gpus, &ui.proc_ui)
+                    .iter()
+                    .any(|r| r.proc.pid == pid);
+                if !visible && !ui.proc_ui.filter.is_empty() {
+                    ui.proc_ui.filter.clear();
+                }
+                ui.proc_ui.selected_pid = Some(pid);
                 ui.proc_ui.show_inspector = true;
                 ui.proc_ui.inspector_scroll = 0;
             }
@@ -700,7 +740,8 @@ fn handle_key(
         }
         KeyCode::Char('K') | KeyCode::Char('x') if ui.active_tab == 4 => {
             if let Some(procs) = state.snapshot.processes.as_deref() {
-                let rows = build_display_rows(procs, &ui.proc_ui);
+                let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                let rows = build_display_rows(procs, gpus, &ui.proc_ui);
                 if let Some(row) = rows.get(ui.proc_ui.selected) {
                     ui.proc_ui.signal_modal =
                         Some((row.proc.pid, row.proc.start_id, row.proc.name.clone(), 0));
@@ -713,6 +754,9 @@ fn handle_key(
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_sub(1);
+                ui.gpu_ui.selected_pid = None;
             } else if ui.active_tab == 3 {
                 ui.io_ui.ensure_scrollable_focus();
                 ui.io_ui.scroll_pane(ui.io_ui.focused, -1);
@@ -726,6 +770,9 @@ fn handle_key(
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_add(1);
+                ui.gpu_ui.selected_pid = None;
             } else if ui.active_tab == 3 {
                 ui.io_ui.ensure_scrollable_focus();
                 ui.io_ui.scroll_pane(ui.io_ui.focused, 1);
@@ -738,6 +785,8 @@ fn handle_key(
                 step_inspected_process(ui, state, -1);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.cycle_sort_prev();
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.cycle_sort_prev();
             } else if ui.active_tab == 3 {
                 ui.io_ui.focus_prev();
             }
@@ -754,6 +803,8 @@ fn handle_key(
                 step_inspected_process(ui, state, 1);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.cycle_sort();
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.cycle_sort();
             } else if ui.active_tab == 3 {
                 ui.io_ui.focus_next();
             }
@@ -772,6 +823,9 @@ fn handle_key(
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_sub(10);
+                ui.gpu_ui.selected_pid = None;
             } else if ui.active_tab == 3 {
                 ui.io_ui.ensure_scrollable_focus();
                 ui.io_ui.scroll_pane(ui.io_ui.focused, -5);
@@ -786,6 +840,9 @@ fn handle_key(
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_add(10);
+                ui.gpu_ui.selected_pid = None;
             } else if ui.active_tab == 3 {
                 ui.io_ui.ensure_scrollable_focus();
                 ui.io_ui.scroll_pane(ui.io_ui.focused, 5);
@@ -800,6 +857,10 @@ fn handle_key(
                 ui.proc_ui.selected = 0;
                 ui.proc_ui.scroll = 0;
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = 0;
+                ui.gpu_ui.scroll = 0;
+                ui.gpu_ui.selected_pid = None;
             } else if ui.active_tab == 3 {
                 ui.io_ui.ensure_scrollable_focus();
                 ui.io_ui.scroll_pane_to(ui.io_ui.focused, 0);
@@ -813,6 +874,9 @@ fn handle_key(
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = usize::MAX;
                 ui.proc_ui.selected_pid = None;
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = usize::MAX;
+                ui.gpu_ui.selected_pid = None;
             } else if ui.active_tab == 3 {
                 ui.io_ui.ensure_scrollable_focus();
                 ui.io_ui.scroll_pane_to(ui.io_ui.focused, usize::MAX);
@@ -829,7 +893,8 @@ fn step_inspected_process(ui: &mut UiState, state: &TelemetryState, delta: isize
     let Some(procs) = state.snapshot.processes.as_deref() else {
         return;
     };
-    let rows = build_display_rows(procs, &ui.proc_ui);
+    let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+    let rows = build_display_rows(procs, gpus, &ui.proc_ui);
     if rows.is_empty() {
         return;
     }
@@ -868,6 +933,27 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                     return true;
                 }
             }
+            if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                if ui.gpu_ui.header_row > 0 && mouse.row == ui.gpu_ui.header_row {
+                    if let Some(col) = gpu_header_click_sort(
+                        mouse.column,
+                        ui.gpu_ui.table_area.x,
+                        ui.gpu_ui.multi_gpu,
+                        ui.gpu_ui.show_cpu_col,
+                    ) {
+                        ui.gpu_ui.select_sort(col);
+                        return true;
+                    }
+                    return false;
+                }
+                if rect_contains(ui.gpu_ui.table_area, mouse.column, mouse.row) {
+                    ui.gpu_ui.selected =
+                        ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
+                    ui.gpu_ui.selected_pid = None;
+                    return true;
+                }
+                return false;
+            }
             if ui.active_tab == 3 {
                 if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
@@ -883,7 +969,11 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             }
             if ui.active_tab == 4 {
                 if !ui.proc_ui.show_inspector && mouse.row == ui.proc_ui.header_row {
-                    if let Some(col) = header_click_sort(mouse.column, ui.proc_ui.table_area.x) {
+                    if let Some(col) = header_click_sort(
+                        mouse.column,
+                        ui.proc_ui.table_area.x,
+                        ui.proc_ui.show_gpu_col,
+                    ) {
                         ui.proc_ui.select_sort(col);
                         return true;
                     }
@@ -902,6 +992,27 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             false
         }
         MouseEventKind::ScrollUp => {
+            if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                if ui.gpu_ui.header_row > 0 && mouse.row == ui.gpu_ui.header_row {
+                    if let Some(col) = gpu_header_click_sort(
+                        mouse.column,
+                        ui.gpu_ui.table_area.x,
+                        ui.gpu_ui.multi_gpu,
+                        ui.gpu_ui.show_cpu_col,
+                    ) {
+                        ui.gpu_ui.select_sort(col);
+                        return true;
+                    }
+                    return false;
+                }
+                if rect_contains(ui.gpu_ui.table_area, mouse.column, mouse.row) {
+                    ui.gpu_ui.selected =
+                        ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
+                    ui.gpu_ui.selected_pid = None;
+                    return true;
+                }
+                return false;
+            }
             if ui.active_tab == 3 {
                 if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
@@ -932,6 +1043,10 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 } else {
                     false
                 }
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_sub(3);
+                ui.gpu_ui.selected_pid = None;
+                true
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(3);
                 ui.proc_ui.selected_pid = None;
@@ -944,6 +1059,27 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             }
         }
         MouseEventKind::ScrollDown => {
+            if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                if ui.gpu_ui.header_row > 0 && mouse.row == ui.gpu_ui.header_row {
+                    if let Some(col) = gpu_header_click_sort(
+                        mouse.column,
+                        ui.gpu_ui.table_area.x,
+                        ui.gpu_ui.multi_gpu,
+                        ui.gpu_ui.show_cpu_col,
+                    ) {
+                        ui.gpu_ui.select_sort(col);
+                        return true;
+                    }
+                    return false;
+                }
+                if rect_contains(ui.gpu_ui.table_area, mouse.column, mouse.row) {
+                    ui.gpu_ui.selected =
+                        ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
+                    ui.gpu_ui.selected_pid = None;
+                    return true;
+                }
+                return false;
+            }
             if ui.active_tab == 3 {
                 if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
@@ -974,6 +1110,10 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 } else {
                     false
                 }
+            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_add(3);
+                ui.gpu_ui.selected_pid = None;
+                true
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(3);
                 ui.proc_ui.selected_pid = None;
@@ -1025,7 +1165,8 @@ fn switch_tab(ui: &mut UiState, collector: &CollectorHandle, idx: usize) {
 fn sync_inspect_target(ui: &mut UiState, collector: &CollectorHandle, state: &TelemetryState) {
     let desired = if ui.active_tab == 4 && ui.proc_ui.show_inspector {
         state.snapshot.processes.as_deref().and_then(|procs| {
-            let rows = build_display_rows(procs, &ui.proc_ui);
+            let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+            let rows = build_display_rows(procs, gpus, &ui.proc_ui);
             if let Some(pid) = ui.proc_ui.selected_pid
                 && let Some(r) = rows.iter().find(|r| r.proc.pid == pid)
             {
@@ -1425,5 +1566,86 @@ mod tests {
             send(&mut ui, KeyCode::Char('m'), KeyModifiers::NONE);
             assert!(ui.mirrored, "m should toggle back on for tab {tab}");
         }
+    }
+
+    #[test]
+    fn gpu_tab_keys_sort_and_jump_to_inspector_and_g_sorts_processes() {
+        use crate::ui::views::gpu::GpuProcSort;
+
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut state = test_state_with_procs(vec![
+            mk_proc_fixture(100, "alpha", 10.0),
+            mk_proc_fixture(200, "beta", 20.0),
+        ]);
+        let mut gp0 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp0.pid = 100;
+        gp0.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp0.util_pct = Some(15.0);
+        gp0.mem_bytes = Some(100_000);
+        let mut gp1 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp1.pid = 200;
+        gp1.kind = retch_sysinfo::GpuProcessKind::Compute;
+        gp1.util_pct = Some(60.0);
+        gp1.mem_bytes = Some(500_000);
+        let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu.name = "Test GPU".to_string();
+        gpu.processes = vec![gp0, gp1];
+        state.snapshot.gpus = Some(vec![gpu]);
+
+        let mut ui = UiState {
+            active_tab: 2,
+            ..Default::default()
+        };
+        ui.gpu_ui.total_rows = 2;
+        ui.proc_ui.filter = "alpha".to_string(); // would hide PID 200 unless cleared on jump
+
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode, mods: KeyModifiers| {
+            handle_key(
+                key_event(code, mods),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        // Selection movement on Tab 3.
+        send(&mut ui, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(ui.gpu_ui.selected, 1);
+        send(&mut ui, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(ui.gpu_ui.selected, 0);
+
+        // Sort cycling & reversal on Tab 3.
+        assert_eq!(ui.gpu_ui.sort, GpuProcSort::Gpu);
+        assert!(ui.gpu_ui.descending);
+        send(&mut ui, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(ui.gpu_ui.sort, GpuProcSort::Vram);
+        send(&mut ui, KeyCode::Char('S'), KeyModifiers::NONE);
+        assert_eq!(ui.gpu_ui.sort, GpuProcSort::Gpu);
+        send(&mut ui, KeyCode::Char('R'), KeyModifiers::NONE);
+        assert!(!ui.gpu_ui.descending);
+        send(&mut ui, KeyCode::Char('R'), KeyModifiers::NONE);
+        assert!(ui.gpu_ui.descending);
+
+        // Enter jumps to Tab 5 inspecting top GPU row (PID 200) and clears blocking filter.
+        send(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(ui.active_tab, 4);
+        assert_eq!(ui.proc_ui.selected_pid, Some(200));
+        assert!(ui.proc_ui.show_inspector);
+        assert!(ui.proc_ui.filter.is_empty());
+
+        // `g` on Tab 5 selects SortColumn::Gpu and forces show_gpu_col.
+        send(&mut ui, KeyCode::Char('g'), KeyModifiers::NONE);
+        assert_eq!(ui.proc_ui.sort, SortColumn::Gpu);
+        assert!(ui.proc_ui.show_gpu_col);
     }
 }

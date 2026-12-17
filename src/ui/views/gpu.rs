@@ -4,13 +4,19 @@
 //! Detailed GPU/NPU tab (`3`): per-GPU utilization/VRAM waves, per-engine breakdown, live NPU
 //! utilization wave, clocks, power, D3cold, and Battery telemetry.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
-use retch_sysinfo::{GpuEngineKind, NpuLiveSnapshot};
+use retch_sysinfo::{
+    GpuEngineKind, GpuLiveSnapshot, GpuProcessKind, GpuProcessSnapshot, NpuLiveSnapshot,
+    ProcessSnapshot,
+};
 
 use crate::collector::TelemetryState;
 use crate::format::{
@@ -20,8 +26,388 @@ use crate::format::{
 use crate::history::{effective_gpu_util_pct, gpu_series_key};
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
-use crate::ui::widgets::chrome::draw_section_header;
+use crate::ui::widgets::chrome::{
+    draw_section_header, draw_section_header_full, draw_vertical_scrollbar, format_scroll_badge,
+};
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
+
+/// Aggregated per-PID GPU utilization and memory across all non-suspended adapters.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct PidGpuSummary {
+    pub util_pct: Option<f32>,
+    pub mem_bytes: Option<u64>,
+}
+
+/// Summarizes live GPU usage per PID across non-suspended adapters (`max` util, summed VRAM).
+pub(crate) fn build_pid_gpu_summary(gpus: &[GpuLiveSnapshot]) -> HashMap<u32, PidGpuSummary> {
+    let mut map: HashMap<u32, PidGpuSummary> = HashMap::new();
+    for gpu in gpus {
+        if gpu.suspended {
+            continue;
+        }
+        for gp in &gpu.processes {
+            let entry = map.entry(gp.pid).or_default();
+            if let Some(u) = gp.util_pct.filter(|v| v.is_finite()) {
+                entry.util_pct = Some(entry.util_pct.map_or(u, |cur| cur.max(u)));
+            }
+            if let Some(m) = gp.mem_bytes {
+                entry.mem_bytes = Some(entry.mem_bytes.unwrap_or(0).saturating_add(m));
+            }
+        }
+    }
+    map
+}
+
+/// Compact context-kind label used in the `GPU Processes` table and Inspector.
+pub(crate) fn format_gpu_proc_kind(kind: GpuProcessKind) -> &'static str {
+    match kind {
+        GpuProcessKind::Graphics => "Gfx",
+        GpuProcessKind::Compute => "Comp",
+        GpuProcessKind::GraphicsAndCompute => "Both",
+        _ => "--",
+    }
+}
+
+/// Supported sort columns for the `GPU Processes` table on tab `3 GPU/NPU`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GpuProcSort {
+    #[default]
+    Gpu,
+    Vram,
+    Cpu,
+    Pid,
+    Name,
+}
+
+impl GpuProcSort {
+    /// Steps forward across sort columns.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Gpu => Self::Vram,
+            Self::Vram => Self::Cpu,
+            Self::Cpu => Self::Pid,
+            Self::Pid => Self::Name,
+            Self::Name => Self::Gpu,
+        }
+    }
+
+    /// Steps backward across sort columns.
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Gpu => Self::Name,
+            Self::Vram => Self::Gpu,
+            Self::Cpu => Self::Vram,
+            Self::Pid => Self::Cpu,
+            Self::Name => Self::Pid,
+        }
+    }
+
+    /// Short header badge label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gpu => "GPU%",
+            Self::Vram => "VRAM",
+            Self::Cpu => "CPU%",
+            Self::Pid => "PID",
+            Self::Name => "NAME",
+        }
+    }
+
+    /// Natural default sort direction (`true` = descending).
+    pub const fn default_descending(self) -> bool {
+        !matches!(self, Self::Pid | Self::Name)
+    }
+}
+
+/// Interactive scroll, selection, sort, and hitbox state for `3 GPU/NPU`.
+#[derive(Debug, Clone)]
+pub struct GpuUiState {
+    pub sort: GpuProcSort,
+    pub descending: bool,
+    pub selected: usize,
+    pub scroll: usize,
+    pub selected_pid: Option<(usize, u32)>,
+    pub table_area: Rect,
+    pub header_row: u16,
+    pub total_rows: usize,
+    pub visible_rows: usize,
+    pub multi_gpu: bool,
+    pub show_cpu_col: bool,
+}
+
+impl Default for GpuUiState {
+    fn default() -> Self {
+        Self {
+            sort: GpuProcSort::Gpu,
+            descending: true,
+            selected: 0,
+            scroll: 0,
+            selected_pid: None,
+            table_area: Rect::default(),
+            header_row: 0,
+            total_rows: 0,
+            visible_rows: 0,
+            multi_gpu: false,
+            show_cpu_col: false,
+        }
+    }
+}
+
+impl GpuUiState {
+    /// Selects `col` (reversing direction if already active) and resets selection to the top.
+    pub fn select_sort(&mut self, col: GpuProcSort) {
+        if self.sort == col {
+            self.descending = !self.descending;
+        } else {
+            self.sort = col;
+            self.descending = col.default_descending();
+        }
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
+
+    /// Cycles to the next sort column with its default direction.
+    pub fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        self.descending = self.sort.default_descending();
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
+
+    /// Cycles to the previous sort column with its default direction.
+    pub fn cycle_sort_prev(&mut self) {
+        self.sort = self.sort.prev();
+        self.descending = self.sort.default_descending();
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
+
+    /// Reverses the active sort direction.
+    pub fn toggle_sort_order(&mut self) {
+        self.descending = !self.descending;
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_pid = None;
+    }
+
+    /// Returns `true` when at least one GPU process row is present.
+    pub fn has_processes(&self) -> bool {
+        self.total_rows > 0
+    }
+
+    /// Returns `true` when the `GPU Processes` table overflows its viewport.
+    pub fn overflows(&self) -> bool {
+        self.visible_rows > 0 && self.total_rows > self.visible_rows
+    }
+}
+
+/// Joined view row pairing a [`GpuProcessSnapshot`] with its host [`ProcessSnapshot`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GpuProcRow<'a> {
+    pub gpu_idx: usize,
+    pub gpu_proc: &'a GpuProcessSnapshot,
+    pub proc_info: Option<&'a ProcessSnapshot>,
+}
+
+/// Builds sorted GPU process rows across all non-suspended adapters joined with `procs`.
+pub(crate) fn build_gpu_proc_rows<'a>(
+    gpus: &'a [GpuLiveSnapshot],
+    procs: &'a [ProcessSnapshot],
+    ui: &GpuUiState,
+) -> Vec<GpuProcRow<'a>> {
+    let by_pid: HashMap<u32, &'a ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut rows = Vec::new();
+    for (gpu_idx, gpu) in gpus.iter().enumerate() {
+        if gpu.suspended {
+            continue;
+        }
+        for gp in &gpu.processes {
+            rows.push(GpuProcRow {
+                gpu_idx,
+                gpu_proc: gp,
+                proc_info: by_pid.get(&gp.pid).copied(),
+            });
+        }
+    }
+    rows.sort_by(|a, b| compare_gpu_proc_rows(a, b, ui.sort, ui.descending));
+    rows
+}
+
+fn compare_gpu_proc_rows(
+    a: &GpuProcRow<'_>,
+    b: &GpuProcRow<'_>,
+    col: GpuProcSort,
+    desc: bool,
+) -> Ordering {
+    let ord = match col {
+        GpuProcSort::Gpu => {
+            let ua = a
+                .gpu_proc
+                .util_pct
+                .filter(|v| v.is_finite())
+                .unwrap_or(-1.0);
+            let ub = b
+                .gpu_proc
+                .util_pct
+                .filter(|v| v.is_finite())
+                .unwrap_or(-1.0);
+            ua.total_cmp(&ub).then_with(|| {
+                a.gpu_proc
+                    .mem_bytes
+                    .unwrap_or(0)
+                    .cmp(&b.gpu_proc.mem_bytes.unwrap_or(0))
+            })
+        }
+        GpuProcSort::Vram => a
+            .gpu_proc
+            .mem_bytes
+            .unwrap_or(0)
+            .cmp(&b.gpu_proc.mem_bytes.unwrap_or(0))
+            .then_with(|| {
+                let ua = a
+                    .gpu_proc
+                    .util_pct
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(-1.0);
+                let ub = b
+                    .gpu_proc
+                    .util_pct
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(-1.0);
+                ua.total_cmp(&ub)
+            }),
+        GpuProcSort::Cpu => {
+            let ca = a.proc_info.map(|p| p.cpu_pct).unwrap_or(-1.0);
+            let cb = b.proc_info.map(|p| p.cpu_pct).unwrap_or(-1.0);
+            ca.total_cmp(&cb)
+        }
+        GpuProcSort::Pid => a.gpu_proc.pid.cmp(&b.gpu_proc.pid),
+        GpuProcSort::Name => {
+            let na = a
+                .proc_info
+                .map(|p| p.name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let nb = b
+                .proc_info
+                .map(|p| p.name.to_ascii_lowercase())
+                .unwrap_or_default();
+            na.cmp(&nb)
+        }
+    };
+    let ord = if desc { ord.reverse() } else { ord };
+    ord.then_with(|| a.gpu_proc.pid.cmp(&b.gpu_proc.pid))
+        .then_with(|| a.gpu_idx.cmp(&b.gpu_idx))
+}
+
+/// Returns the PID of the currently selected GPU process row, if any.
+pub(crate) fn selected_gpu_proc_pid(
+    gpus: &[GpuLiveSnapshot],
+    procs: &[ProcessSnapshot],
+    ui: &GpuUiState,
+) -> Option<u32> {
+    let rows = build_gpu_proc_rows(gpus, procs, ui);
+    if rows.is_empty() {
+        return None;
+    }
+    if let Some((g_idx, pid)) = ui.selected_pid
+        && let Some(row) = rows
+            .iter()
+            .find(|r| r.gpu_idx == g_idx && r.gpu_proc.pid == pid)
+    {
+        return Some(row.gpu_proc.pid);
+    }
+    rows.get(ui.selected.min(rows.len() - 1))
+        .map(|r| r.gpu_proc.pid)
+}
+
+/// Maps a clicked X column on the `GPU Processes` header row to a [`GpuProcSort`].
+pub(crate) fn gpu_header_click_sort(
+    x: u16,
+    area_x: u16,
+    multi_gpu: bool,
+    show_cpu_col: bool,
+) -> Option<GpuProcSort> {
+    let rel = x.checked_sub(area_x)?;
+    // Layout: " " (1) + PID (7) + " " (1) + USER (10) + " " (1)
+    //         [+ GPU (4) + " " (1)] + TYPE (4) + " " (1)
+    //         + GPU% (6) + " " (1) + VRAM (7) + " " (1)
+    //         [+ CPU% (6) + " " (1)] + " " (1) + COMMAND
+    if rel <= 8 {
+        return Some(GpuProcSort::Pid);
+    }
+    if rel <= 19 {
+        return None; // USER column is display-only
+    }
+    let mut cur = 20u16;
+    if multi_gpu {
+        // 4-char GPU col + 1-char gap
+        if rel < cur + 5 {
+            return None;
+        }
+        cur += 5;
+    }
+    // TYPE (4) + gap (1)
+    if rel < cur + 5 {
+        return None;
+    }
+    cur += 5;
+    // GPU% (6) + gap (1)
+    if rel < cur + 7 {
+        return Some(GpuProcSort::Gpu);
+    }
+    cur += 7;
+    // VRAM (7) + gap (1)
+    if rel < cur + 8 {
+        return Some(GpuProcSort::Vram);
+    }
+    cur += 8;
+    if show_cpu_col {
+        // CPU% (6) + gap (1)
+        if rel < cur + 7 {
+            return Some(GpuProcSort::Cpu);
+        }
+    }
+    Some(GpuProcSort::Name)
+}
+
+/// Splits `3 GPU/NPU` vertical height into `(gpu_cards_h, gpu_procs_h, npu_h, bat_h)`.
+pub(crate) fn gpu_tab_layout_heights(
+    area_h: u16,
+    gpu_count: usize,
+    has_live_npu: bool,
+    has_static_npu: bool,
+    has_battery: bool,
+    gpu_proc_count: usize,
+) -> (u16, u16, u16, u16) {
+    let bat_h = if has_battery { 2u16 } else { 0u16 };
+    let avail = area_h.saturating_sub(bat_h);
+    let npu_h = if has_live_npu {
+        if gpu_count == 0 {
+            avail.saturating_sub(3).max(5).min(avail)
+        } else if gpu_proc_count > 0 {
+            (avail / 4).clamp(5, 7).min(avail.saturating_sub(5))
+        } else {
+            (avail / 3).clamp(5, 9).min(avail.saturating_sub(5))
+        }
+    } else if has_static_npu {
+        2u16.min(avail.saturating_sub(4))
+    } else {
+        0u16
+    };
+    let rem = area_h.saturating_sub(bat_h + npu_h);
+    let min_cards_h = (gpu_count.min(3) as u16) * 6;
+    let gpu_procs_h = if gpu_proc_count > 0 && gpu_count > 0 && rem >= min_cards_h + 4 {
+        let desired = (gpu_proc_count as u16).saturating_add(2).clamp(5, 14);
+        desired.min(rem - min_cards_h)
+    } else {
+        0
+    };
+    let gpu_cards_h = rem.saturating_sub(gpu_procs_h);
+    (gpu_cards_h, gpu_procs_h, npu_h, bat_h)
+}
 
 /// Lightweight internal view row mapped from `retch_sysinfo::GpuEngineSnapshot`.
 #[derive(Debug, Clone, Copy)]
@@ -45,40 +431,39 @@ pub(crate) fn engine_ramp(kind: GpuEngineKind, theme: &Theme) -> GradientRamp {
 }
 
 /// Renders the `3 GPU/NPU` deep-dive view.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     buf: &mut Buffer,
     area: Rect,
     state: &TelemetryState,
     scroll_frac: f64,
+    gpu_ui: &mut GpuUiState,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
 ) {
     if area.width < 12 || area.height < 6 {
+        gpu_ui.table_area = Rect::default();
+        gpu_ui.header_row = 0;
+        gpu_ui.total_rows = 0;
+        gpu_ui.visible_rows = 0;
         return;
     }
 
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+    let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
     let live_npus = state.snapshot.npus.as_deref().unwrap_or(&[]);
     let has_static_npu = live_npus.is_empty() && !state.static_hw.npus.is_empty();
-    let bat_h = if state.snapshot.battery.is_some() {
-        2u16
-    } else {
-        0u16
-    };
-    let avail = area.height.saturating_sub(bat_h);
-    let npu_h = if !live_npus.is_empty() {
-        if gpus.is_empty() {
-            avail.saturating_sub(3).max(5).min(avail)
-        } else {
-            (avail / 3).clamp(5, 9).min(avail.saturating_sub(5))
-        }
-    } else if has_static_npu {
-        2u16.min(avail.saturating_sub(4))
-    } else {
-        0u16
-    };
-    let gpu_h = area.height.saturating_sub(bat_h + npu_h);
+    let gpu_proc_rows = build_gpu_proc_rows(gpus, procs, gpu_ui);
+    gpu_ui.total_rows = gpu_proc_rows.len();
+    let (gpu_h, gpu_procs_h, npu_h, bat_h) = gpu_tab_layout_heights(
+        area.height,
+        gpus.len(),
+        !live_npus.is_empty(),
+        has_static_npu,
+        state.snapshot.battery.is_some(),
+        gpu_proc_rows.len(),
+    );
     let gpu_area = Rect::new(area.x, area.y, area.width, gpu_h);
 
     if gpus.is_empty() {
@@ -117,7 +502,23 @@ pub fn render(
         }
     }
 
-    let npu_area = Rect::new(area.x, gpu_area.bottom(), area.width, npu_h);
+    let gpu_procs_area = Rect::new(area.x, gpu_area.bottom(), area.width, gpu_procs_h);
+    if gpu_procs_h >= 4 && !gpu_proc_rows.is_empty() {
+        render_gpu_processes_table(
+            buf,
+            gpu_procs_area,
+            &gpu_proc_rows,
+            gpus.len() > 1,
+            gpu_ui,
+            theme,
+        );
+    } else {
+        gpu_ui.table_area = Rect::default();
+        gpu_ui.header_row = 0;
+        gpu_ui.visible_rows = 0;
+    }
+
+    let npu_area = Rect::new(area.x, gpu_procs_area.bottom(), area.width, npu_h);
     if !live_npus.is_empty() && npu_area.height >= 2 {
         render_npu_section(
             buf,
@@ -894,4 +1295,388 @@ fn put_engine_bar_row(
         .render(Rect::new(x + lbl_w, y, bar_w, 1), buf);
     }
     buf.set_string(x + lbl_w + bar_w, y, &val, val_style);
+}
+
+fn format_gpu_pct_col(pct: Option<f32>) -> String {
+    match pct.filter(|v| v.is_finite()) {
+        Some(val) if val >= 999.95 => truncate_ellipsis(&format!("{val:.0}%"), 6),
+        Some(val) => format!("{:.1}%", val.max(0.0)),
+        None => "--".to_string(),
+    }
+}
+
+fn render_gpu_processes_table(
+    buf: &mut Buffer,
+    area: Rect,
+    rows: &[GpuProcRow<'_>],
+    multi_gpu: bool,
+    ui: &mut GpuUiState,
+    theme: &Theme,
+) {
+    if area.width < 24 || area.height < 4 || rows.is_empty() {
+        ui.table_area = Rect::default();
+        ui.header_row = 0;
+        ui.visible_rows = 0;
+        return;
+    }
+    if let Some((g_idx, pid)) = ui.selected_pid
+        && let Some(pos) = rows
+            .iter()
+            .position(|r| r.gpu_idx == g_idx && r.gpu_proc.pid == pid)
+    {
+        ui.selected = pos;
+    }
+    ui.selected = ui.selected.min(rows.len() - 1);
+    ui.selected_pid = Some((rows[ui.selected].gpu_idx, rows[ui.selected].gpu_proc.pid));
+
+    let show_cpu_col = area.width >= 76;
+    ui.multi_gpu = multi_gpu;
+    ui.show_cpu_col = show_cpu_col;
+
+    let body = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
+    ui.table_area = body;
+    ui.header_row = area.y + 1;
+    let visible = body.height as usize;
+    ui.visible_rows = visible;
+
+    let max_scroll = rows.len().saturating_sub(visible);
+    if ui.selected < ui.scroll {
+        ui.scroll = ui.selected;
+    } else if visible > 0 && ui.selected >= ui.scroll + visible {
+        ui.scroll = ui.selected + 1 - visible;
+    }
+    ui.scroll = ui.scroll.min(max_scroll);
+
+    let arrow = if ui.descending { "▼" } else { "▲" };
+    let metric = format!("{} active  sort {} {arrow}", rows.len(), ui.sort.label());
+    let has_scroll = rows.len() > visible && visible > 0;
+    if let Some(badge) = has_scroll
+        .then(|| format_scroll_badge(ui.scroll, visible, rows.len()))
+        .flatten()
+    {
+        draw_section_header_full(
+            buf,
+            Rect::new(area.x, area.y, area.width, 1),
+            "GPU Processes",
+            &[(&metric, theme.gpu)],
+            &[(&badge, theme.gpu)],
+            theme.gpu,
+            theme,
+        );
+    } else {
+        draw_section_header(
+            buf,
+            Rect::new(area.x, area.y, area.width, 1),
+            "GPU Processes",
+            &metric,
+            theme.gpu,
+            theme,
+        );
+    }
+
+    let hdr_style = if theme.no_color {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else if theme.surface == Color::Reset {
+        Style::default()
+            .fg(theme.fg_muted)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.fg_muted)
+            .add_modifier(Modifier::BOLD)
+    };
+    let active_hdr_style = if theme.no_color {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED)
+    } else if theme.surface == Color::Reset {
+        Style::default()
+            .fg(theme.gpu)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .bg(theme.surface)
+            .fg(theme.gpu)
+            .add_modifier(Modifier::BOLD)
+    };
+    for x in area.x..area.right() {
+        buf[(x, ui.header_row)].set_char(' ').set_style(hdr_style);
+    }
+    let col_style = |col: GpuProcSort| {
+        if ui.sort == col {
+            active_hdr_style
+        } else {
+            hdr_style
+        }
+    };
+    let lbl = |text: &str, col: GpuProcSort, width: usize| -> String {
+        if ui.sort == col {
+            format!("{:>width$}", format!("{text}{arrow}"))
+        } else {
+            format!("{:>width$}", text)
+        }
+    };
+    let mut spans = vec![
+        Span::styled(" ", hdr_style),
+        Span::styled(lbl("PID", GpuProcSort::Pid, 7), col_style(GpuProcSort::Pid)),
+        Span::styled(format!(" {:<10} ", "USER"), hdr_style),
+    ];
+    if multi_gpu {
+        spans.push(Span::styled(format!("{:<4} ", "GPU"), hdr_style));
+    }
+    spans.push(Span::styled(format!("{:<4} ", "TYPE"), hdr_style));
+    spans.push(Span::styled(
+        lbl("GPU%", GpuProcSort::Gpu, 6),
+        col_style(GpuProcSort::Gpu),
+    ));
+    spans.push(Span::styled(" ", hdr_style));
+    spans.push(Span::styled(
+        lbl("VRAM", GpuProcSort::Vram, 7),
+        col_style(GpuProcSort::Vram),
+    ));
+    spans.push(Span::styled(" ", hdr_style));
+    if show_cpu_col {
+        spans.push(Span::styled(
+            lbl("CPU%", GpuProcSort::Cpu, 6),
+            col_style(GpuProcSort::Cpu),
+        ));
+        spans.push(Span::styled(" ", hdr_style));
+    }
+    let cmd_lbl = if ui.sort == GpuProcSort::Name {
+        format!("COMMAND {arrow}")
+    } else {
+        "COMMAND".to_string()
+    };
+    spans.push(Span::styled(" ", hdr_style));
+    spans.push(Span::styled(cmd_lbl, col_style(GpuProcSort::Name)));
+    buf.set_line(area.x, ui.header_row, &Line::from(spans), area.width);
+
+    let row_area = if has_scroll {
+        Rect::new(body.x, body.y, body.width.saturating_sub(2), body.height)
+    } else {
+        body
+    };
+    for (offset, row) in rows.iter().skip(ui.scroll).take(visible).enumerate() {
+        let idx = ui.scroll + offset;
+        let y = body.y + offset as u16;
+        let is_sel = idx == ui.selected;
+        let row_style = if is_sel {
+            if theme.no_color {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else if theme.selection_bg == Color::Reset {
+                Style::default()
+                    .fg(theme.selection_fg)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .bg(theme.selection_bg)
+                    .fg(theme.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else if row.gpu_proc.util_pct.is_some_and(|u| u >= 50.0) && !theme.no_color {
+            Style::default().fg(theme.warn)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        if is_sel {
+            for x in row_area.x..row_area.right() {
+                buf[(x, y)].set_char(' ').set_style(row_style);
+            }
+        }
+        let user = row
+            .proc_info
+            .map(|p| p.user.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("--");
+        let cmd = row
+            .proc_info
+            .map(|p| {
+                if p.cmdline.is_empty() {
+                    p.name.as_str()
+                } else {
+                    p.cmdline.as_str()
+                }
+            })
+            .unwrap_or("--");
+        let vram_str = row
+            .gpu_proc
+            .mem_bytes
+            .map(format_bytes_compact)
+            .unwrap_or_else(|| "--".to_string());
+        let mut line = format!(
+            " {:>7} {:<10} ",
+            row.gpu_proc.pid,
+            truncate_ellipsis(user, 10)
+        );
+        if multi_gpu {
+            line.push_str(&format!("gpu{} ", row.gpu_idx));
+        }
+        line.push_str(&format!(
+            "{:<4} {:>6} {:>7} ",
+            format_gpu_proc_kind(row.gpu_proc.kind),
+            format_gpu_pct_col(row.gpu_proc.util_pct),
+            vram_str
+        ));
+        if show_cpu_col {
+            let cpu_s = row
+                .proc_info
+                .map(|p| format_gpu_pct_col(Some(p.cpu_pct)))
+                .unwrap_or_else(|| "--".to_string());
+            line.push_str(&format!("{:>6} ", cpu_s));
+        }
+        line.push(' ');
+        line.push_str(cmd);
+        buf.set_string(
+            row_area.x,
+            y,
+            truncate_ellipsis(&line, row_area.width as usize),
+            row_style,
+        );
+    }
+    if has_scroll {
+        draw_vertical_scrollbar(buf, body, ui.scroll, visible, rows.len(), theme);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_gpu_with_procs(idx: usize, procs: Vec<GpuProcessSnapshot>) -> GpuLiveSnapshot {
+        // Build via default + direct public fields (GpuLiveSnapshot is Serialize-only).
+        let mut g = GpuLiveSnapshot::default();
+        g.name = format!("GPU {idx}");
+        g.card_id = Some(format!("card{idx}"));
+        g.vendor = Some("AMD".to_string());
+        g.processes = procs;
+        g
+    }
+
+    fn mk_gpu_proc(
+        pid: u32,
+        kind: GpuProcessKind,
+        util_pct: Option<f32>,
+        mem_bytes: Option<u64>,
+    ) -> GpuProcessSnapshot {
+        let mut p = GpuProcessSnapshot::default();
+        p.pid = pid;
+        p.kind = kind;
+        p.util_pct = util_pct;
+        p.mem_bytes = mem_bytes;
+        p
+    }
+
+    #[test]
+    fn gpu_tab_layout_heights_allocates_safely_across_terminal_sizes() {
+        // 80x24 -> content ~21 rows; single GPU + 5 procs -> allocates procs pane.
+        let (cards, procs, npu, bat) = gpu_tab_layout_heights(21, 1, false, false, false, 5);
+        assert!(cards >= 6 && procs >= 5);
+        assert_eq!(cards + procs + npu + bat, 21);
+
+        // Multi-GPU on tight 21-row viewport omits procs table to keep cards unclipped.
+        let (cards2, procs2, _, _) = gpu_tab_layout_heights(21, 3, false, false, false, 5);
+        assert_eq!(procs2, 0);
+        assert_eq!(cards2, 21);
+
+        // 120x36 -> content ~33 rows with live NPU + battery still leaves room for GPU procs.
+        let (c3, p3, n3, b3) = gpu_tab_layout_heights(33, 1, true, false, true, 8);
+        assert!(c3 >= 6 && p3 >= 5 && n3 >= 5 && b3 == 2);
+        assert_eq!(c3 + p3 + n3 + b3, 33);
+
+        // Zero GPU processes leaves full space for GPU/NPU cards.
+        let (_, p4, _, _) = gpu_tab_layout_heights(33, 1, true, false, true, 0);
+        assert_eq!(p4, 0);
+    }
+
+    #[test]
+    fn pid_gpu_summary_and_rows_join_sort_and_skip_suspended() {
+        let g0 = mk_gpu_with_procs(
+            0,
+            vec![
+                mk_gpu_proc(100, GpuProcessKind::Graphics, Some(15.0), Some(1000)),
+                mk_gpu_proc(200, GpuProcessKind::Compute, Some(60.0), Some(500)),
+            ],
+        );
+        let mut g1 = mk_gpu_with_procs(
+            1,
+            vec![mk_gpu_proc(
+                100,
+                GpuProcessKind::Compute,
+                Some(40.0),
+                Some(2000),
+            )],
+        );
+        let mut susp = mk_gpu_with_procs(
+            2,
+            vec![mk_gpu_proc(
+                300,
+                GpuProcessKind::Graphics,
+                Some(99.0),
+                Some(9999),
+            )],
+        );
+        susp.suspended = true;
+        let gpus = [g0, g1.clone(), susp];
+
+        let summary = build_pid_gpu_summary(&gpus);
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[&100].util_pct, Some(40.0));
+        assert_eq!(summary[&100].mem_bytes, Some(3000));
+        assert!(!summary.contains_key(&300));
+
+        g1.processes
+            .push(mk_gpu_proc(200, GpuProcessKind::Graphics, None, Some(200)));
+        let ui = GpuUiState::default();
+        let rows = build_gpu_proc_rows(&gpus, &[], &ui);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].gpu_proc.pid, 200);
+        assert_eq!(rows[1].gpu_proc.pid, 100);
+        assert_eq!(rows[2].gpu_proc.pid, 100);
+    }
+
+    #[test]
+    fn gpu_header_click_sort_matches_rendered_columns() {
+        use crate::ui::theme::ThemeId;
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut ui = GpuUiState::default();
+        let gpus = [mk_gpu_with_procs(
+            0,
+            vec![mk_gpu_proc(
+                123,
+                GpuProcessKind::Graphics,
+                Some(12.0),
+                Some(1024),
+            )],
+        )];
+        let rows = build_gpu_proc_rows(&gpus, &[], &ui);
+
+        for (multi, w) in [(false, 80u16), (true, 100u16)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, 6));
+            render_gpu_processes_table(
+                &mut buf,
+                Rect::new(0, 0, w, 6),
+                &rows,
+                multi,
+                &mut ui,
+                &theme,
+            );
+            let hdr: String = (0..w).map(|x| buf[(x, 1)].symbol()).collect();
+            for (lbl, expected) in [
+                ("PID", GpuProcSort::Pid),
+                ("GPU%", GpuProcSort::Gpu),
+                ("VRAM", GpuProcSort::Vram),
+                ("CPU%", GpuProcSort::Cpu),
+                ("COMMAND", GpuProcSort::Name),
+            ] {
+                let pos = hdr
+                    .find(lbl)
+                    .unwrap_or_else(|| panic!("missing {lbl} in {hdr:?}"));
+                let col_x = hdr[..pos].chars().count() as u16;
+                assert_eq!(
+                    gpu_header_click_sort(col_x, 0, multi, ui.show_cpu_col),
+                    Some(expected),
+                    "click mismatch for {lbl} (multi={multi}) at x={col_x} in {hdr:?}"
+                );
+            }
+        }
+    }
 }

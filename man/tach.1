@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.4" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.5" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -114,6 +114,20 @@ Toggle the help overlay\.
 Quit \fBtach\fP\.
 .RE
 
+.SS "GPU/NPU Tab (3)"
+\fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
+.RS
+Select rows in the `\f[CR]GPU Processes\fP` table when active GPU processes are reported (mouse click and scroll wheel are also supported)\.
+.RE
+\fB`\f[CR]s\fP` / `\f[CR]>\fP` (`\f[CR]S\fP` / `\f[CR]<\fP`), `\f[CR]Left\fP` / `\f[CR]Right\fP`, `\f[CR]R\fP`\fP
+.RS
+Cycle or reverse the `\f[CR]GPU Processes\fP` sort column (`\f[CR]GPU%\fP`, `\f[CR]VRAM\fP`, `\f[CR]CPU%\fP`, `\f[CR]PID\fP`, `\f[CR]COMMAND\fP`)\. Click any sortable column header directly\.
+.RE
+\fB`\f[CR]Enter\fP`, `\f[CR]i\fP`\fP
+.RS
+Jump to `\f[CR]Processes\fP` and open the Process Inspector for the selected GPU process (clearing any active process filter if it hides that PID)\.
+.RE
+
 .SS "Net/Disk Tab (4)"
 \fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
@@ -139,11 +153,11 @@ Toggle between process tree view and flat table view\.
 .RE
 \fB`\f[CR]s\fP` / `\f[CR]>\fP` (`\f[CR]S\fP` / `\f[CR]<\fP`), `\f[CR]Left\fP` / `\f[CR]Right\fP`\fP
 .RS
-Cycle sort column forward or backward across all table columns (`\f[CR]PID\fP`, `\f[CR]USER\fP`, `\f[CR]S\fP`, `\f[CR]CPU%\fP`, `\f[CR]MEM%\fP`/`\f[CR]RSS\fP`, `\f[CR]IO/s\fP`, `\f[CR]UP\fP`, `\f[CR]COMMAND\fP`)\. Click any column header to sort directly; `\f[CR]s\fP`/`\f[CR]S\fP`/`\f[CR]<\fP`/`\f[CR]>\fP` also work while the Process Inspector is open\.
+Cycle sort column forward or backward across all table columns (`\f[CR]PID\fP`, `\f[CR]USER\fP`, `\f[CR]S\fP`, `\f[CR]CPU%\fP`, `\f[CR]GPU%\fP`, `\f[CR]MEM%\fP`/`\f[CR]RSS\fP`, `\f[CR]IO/s\fP`, `\f[CR]UP\fP`, `\f[CR]COMMAND\fP`)\. `\f[CR]GPU%\fP` appears automatically at terminal widths `\f[CR]>= 96\fP` when GPU processes are reported (or when selected with `\f[CR]g\fP`)\. Click any column header to sort directly; `\f[CR]s\fP`/`\f[CR]S\fP`/`\f[CR]<\fP`/`\f[CR]>\fP` also work while the Process Inspector is open\.
 .RE
-\fB`\f[CR]c\fP`, `\f[CR]M\fP`, `\f[CR]p\fP`, `\f[CR]u\fP`, `\f[CR]U\fP`, `\f[CR]n\fP`, `\f[CR]d\fP`\fP
+\fB`\f[CR]c\fP`, `\f[CR]g\fP`, `\f[CR]M\fP`, `\f[CR]p\fP`, `\f[CR]u\fP`, `\f[CR]U\fP`, `\f[CR]n\fP`, `\f[CR]d\fP`\fP
 .RS
-Sort directly by CPU, Memory, PID, User, Uptime, Name, or Disk I/O (repeat the active key to reverse sort order; works in both table and inspector views)\.
+Sort directly by CPU, GPU, Memory, PID, User, Uptime, Name, or Disk I/O (repeat the active key to reverse sort order; works in both table and inspector views)\.
 .RE
 \fB`\f[CR]r\fP`, `\f[CR]R\fP`\fP
 .RS

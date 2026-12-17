@@ -89,6 +89,17 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `q`, `Ctrl-C`
 : Quit **tach**.
 
+## GPU/NPU Tab (3)
+
+`j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
+: Select rows in the `GPU Processes` table when active GPU processes are reported (mouse click and scroll wheel are also supported).
+
+`s` / `>` (`S` / `<`), `Left` / `Right`, `R`
+: Cycle or reverse the `GPU Processes` sort column (`GPU%`, `VRAM`, `CPU%`, `PID`, `COMMAND`). Click any sortable column header directly.
+
+`Enter`, `i`
+: Jump to `Processes` and open the Process Inspector for the selected GPU process (clearing any active process filter if it hides that PID).
+
 ## Net/Disk Tab (4)
 
 `j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
@@ -109,10 +120,10 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Toggle between process tree view and flat table view.
 
 `s` / `>` (`S` / `<`), `Left` / `Right`
-: Cycle sort column forward or backward across all table columns (`PID`, `USER`, `S`, `CPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND`). Click any column header to sort directly; `s`/`S`/`<`/`>` also work while the Process Inspector is open.
+: Cycle sort column forward or backward across all table columns (`PID`, `USER`, `S`, `CPU%`, `GPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND`). `GPU%` appears automatically at terminal widths `>= 96` when GPU processes are reported (or when selected with `g`). Click any column header to sort directly; `s`/`S`/`<`/`>` also work while the Process Inspector is open.
 
-`c`, `M`, `p`, `u`, `U`, `n`, `d`
-: Sort directly by CPU, Memory, PID, User, Uptime, Name, or Disk I/O (repeat the active key to reverse sort order; works in both table and inspector views).
+`c`, `g`, `M`, `p`, `u`, `U`, `n`, `d`
+: Sort directly by CPU, GPU, Memory, PID, User, Uptime, Name, or Disk I/O (repeat the active key to reverse sort order; works in both table and inspector views).
 
 `r`, `R`
 : Reverse sort direction (works in both table and inspector views).
