@@ -1264,6 +1264,7 @@ mod tests {
     #[test]
     fn gpu_views_keep_engines_visible_and_avoid_empty_dashes() {
         let mut state = sample_state();
+        state.static_hw.gpus.clear();
         let mut active_gpu = retch_sysinfo::GpuLiveSnapshot::default();
         active_gpu.name = "Intel Iris Xe".to_string();
         active_gpu.card_id = Some("card1".to_string());
