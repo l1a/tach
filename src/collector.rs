@@ -268,9 +268,12 @@ fn collector_loop(
 
         let fresh = collector.sample_masked(mask);
         last_sampled_mask = mask;
-        let mut merged = merge_snapshot(&last_snapshot, fresh, mask);
+        let mut merged = merge_snapshot(&last_snapshot, fresh);
         if let Some(ref mut gpus) = merged.gpus {
             stabilize_gpus(last_snapshot.gpus.as_deref(), gpus, &mut gpu_empty_grace);
+            if mask.contains(LiveMask::GPU) && !mask.contains(LiveMask::GPU_PROCESSES) {
+                carry_forward_gpu_processes(last_snapshot.gpus.as_deref(), gpus);
+            }
         }
         record_history(&mut history, &merged);
         if let Some((pid, start_id)) = inspect_target {
@@ -448,11 +451,7 @@ fn publish_state(
     *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
-fn merge_snapshot(
-    prev: &LiveSnapshot,
-    mut fresh: LiveSnapshot,
-    sampled_mask: LiveMask,
-) -> LiveSnapshot {
+fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot {
     if fresh.cpu.is_none() {
         fresh.cpu = prev.cpu.clone();
     }
@@ -461,20 +460,6 @@ fn merge_snapshot(
     }
     if fresh.gpus.is_none() {
         fresh.gpus = prev.gpus.clone();
-    } else if sampled_mask.contains(LiveMask::GPU)
-        && !sampled_mask.contains(LiveMask::GPU_PROCESSES)
-        && let (Some(fresh_gpus), Some(prev_gpus)) = (fresh.gpus.as_mut(), prev.gpus.as_deref())
-    {
-        for g in fresh_gpus.iter_mut() {
-            if !g.suspended
-                && g.processes.is_empty()
-                && let Some(p) = prev_gpus
-                    .iter()
-                    .find(|p| p.card_id == g.card_id && p.name == g.name)
-            {
-                g.processes = p.processes.clone();
-            }
-        }
     }
     if fresh.npus.is_none() {
         fresh.npus = prev.npus.clone();
@@ -501,6 +486,24 @@ fn merge_snapshot(
         fresh.pressure = prev.pressure.clone();
     }
     fresh
+}
+
+/// Carries forward prior `processes` for active GPUs after [`stabilize_gpus`] when
+/// `LiveMask::GPU` was sampled without `LiveMask::GPU_PROCESSES`.
+fn carry_forward_gpu_processes(prev: Option<&[GpuLiveSnapshot]>, fresh: &mut [GpuLiveSnapshot]) {
+    let Some(prev_gpus) = prev else {
+        return;
+    };
+    for g in fresh.iter_mut() {
+        if !g.suspended
+            && g.processes.is_empty()
+            && let Some(p) = prev_gpus
+                .iter()
+                .find(|p| p.card_id == g.card_id && p.name == g.name)
+        {
+            g.processes = p.processes.clone();
+        }
+    }
 }
 
 fn is_empty_active_gpu(gpu: &GpuLiveSnapshot) -> bool {
@@ -674,48 +677,40 @@ mod tests {
         pressure.cpu = Some(cpu_psi);
         prev.pressure = Some(pressure.clone());
 
-        let merged = merge_snapshot(&prev, LiveSnapshot::default(), LiveMask::EMPTY);
+        let merged = merge_snapshot(&prev, LiveSnapshot::default());
         assert_eq!(merged.pressure, Some(pressure));
     }
 
     #[test]
-    fn merge_snapshot_preserves_gpu_processes_when_gpu_processes_not_sampled() {
+    fn stabilize_and_carry_forward_gpu_processes_preserve_empty_bridge() {
         let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
         gp.pid = 4242;
         gp.util_pct = Some(12.0);
         let mut prev_gpu = mk_gpu("Intel Iris Xe", false, Some(20));
         prev_gpu.processes = vec![gp];
-        let mut prev = LiveSnapshot::default();
-        prev.gpus = Some(vec![prev_gpu]);
+        let prev_gpus = vec![prev_gpu];
 
-        // GPU sampled without GPU_PROCESSES preserves active GPU process list.
-        let mut fresh_active = LiveSnapshot::default();
-        fresh_active.gpus = Some(vec![mk_gpu("Intel Iris Xe", false, Some(15))]);
-        let merged_active = merge_snapshot(&prev, fresh_active, LiveMask::GPU);
-        assert_eq!(merged_active.gpus.as_ref().unwrap()[0].processes.len(), 1);
-        assert_eq!(
-            merged_active.gpus.as_ref().unwrap()[0].processes[0].pid,
-            4242
-        );
+        // 1. Single-tick empty active frame is still bridged by `stabilize_gpus` before carry-forward.
+        let mut grace = HashMap::new();
+        let mut empty_tick = vec![mk_gpu("Intel Iris Xe", false, None)];
+        stabilize_gpus(Some(&prev_gpus), &mut empty_tick, &mut grace);
+        carry_forward_gpu_processes(Some(&prev_gpus), &mut empty_tick);
+        assert_eq!(empty_tick[0].util_pct, Some(20));
+        assert_eq!(empty_tick[0].processes.len(), 1);
+        assert_eq!(empty_tick[0].processes[0].pid, 4242);
 
-        // Newly suspended GPU clears processes even when GPU_PROCESSES is unsampled.
-        let mut fresh_susp = LiveSnapshot::default();
-        fresh_susp.gpus = Some(vec![mk_gpu("Intel Iris Xe", true, None)]);
-        let merged_susp = merge_snapshot(&prev, fresh_susp, LiveMask::GPU);
-        assert!(merged_susp.gpus.as_ref().unwrap()[0].processes.is_empty());
+        // 2. Non-empty active frame without GPU_PROCESSES retains prior process list.
+        let mut active_tick = vec![mk_gpu("Intel Iris Xe", false, Some(15))];
+        stabilize_gpus(Some(&prev_gpus), &mut active_tick, &mut grace);
+        carry_forward_gpu_processes(Some(&prev_gpus), &mut active_tick);
+        assert_eq!(active_tick[0].util_pct, Some(15));
+        assert_eq!(active_tick[0].processes.len(), 1);
+        assert_eq!(active_tick[0].processes[0].pid, 4242);
 
-        // Sampling with GPU_PROCESSES replaces processes normally (empty clears old list).
-        let mut fresh_with_procs = LiveSnapshot::default();
-        fresh_with_procs.gpus = Some(vec![mk_gpu("Intel Iris Xe", false, Some(5))]);
-        let merged_with_procs = merge_snapshot(
-            &prev,
-            fresh_with_procs,
-            LiveMask::GPU | LiveMask::GPU_PROCESSES,
-        );
-        assert!(
-            merged_with_procs.gpus.as_ref().unwrap()[0]
-                .processes
-                .is_empty()
-        );
+        // 3. Newly suspended GPU clears processes even when GPU_PROCESSES is unsampled.
+        let mut susp_tick = vec![mk_gpu("Intel Iris Xe", true, None)];
+        stabilize_gpus(Some(&prev_gpus), &mut susp_tick, &mut grace);
+        carry_forward_gpu_processes(Some(&prev_gpus), &mut susp_tick);
+        assert!(susp_tick[0].processes.is_empty());
     }
 }
