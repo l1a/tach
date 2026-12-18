@@ -838,7 +838,11 @@ fn handle_key(
                 && ui.proc_ui.filter.trim().is_empty() =>
         {
             if let Some(procs) = state.snapshot.processes.as_deref() {
-                let had_collapsed = !ui.proc_ui.collapsed_pids.is_empty();
+                let had_collapsed = ui.proc_ui.collapsed_pids.iter().any(|&pid| {
+                    procs
+                        .iter()
+                        .any(|p| p.ppid == pid && p.ppid != p.pid && p.ppid != 0)
+                });
                 let collapsed = toggle_collapse_all(procs, &mut ui.proc_ui);
                 let msg = if collapsed {
                     "Collapsed all subtrees"

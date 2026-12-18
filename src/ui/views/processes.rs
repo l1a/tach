@@ -372,20 +372,61 @@ pub fn toggle_collapse_selected(
     }
 }
 
-/// Expands all subtrees if any are collapsed; otherwise collapses every process that has children.
+fn live_parent_pids(procs: &[ProcessSnapshot]) -> HashSet<u32> {
+    let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    procs
+        .iter()
+        .filter(|p| p.ppid != 0 && p.ppid != p.pid && live_pids.contains(&p.ppid))
+        .map(|p| p.ppid)
+        .collect()
+}
+
+fn visible_root_ancestor(
+    start_pid: u32,
+    by_pid: &HashMap<u32, &ProcessSnapshot>,
+    collapsed_pids: &HashSet<u32>,
+) -> u32 {
+    let mut chain = vec![start_pid];
+    let mut seen = HashSet::new();
+    seen.insert(start_pid);
+    let mut cur = start_pid;
+    while let Some(proc) = by_pid.get(&cur) {
+        if proc.ppid == 0 || proc.ppid == cur || !by_pid.contains_key(&proc.ppid) {
+            break;
+        }
+        if !seen.insert(proc.ppid) {
+            break;
+        }
+        chain.push(proc.ppid);
+        cur = proc.ppid;
+    }
+    for &pid in chain.iter().rev() {
+        if collapsed_pids.contains(&pid) {
+            return pid;
+        }
+    }
+    start_pid
+}
+
+/// Expands all subtrees if any active parent is collapsed; otherwise collapses every process that has children.
 /// Returns `true` when subtrees were collapsed, or `false` when expanded (or when no parents exist).
 pub fn toggle_collapse_all(procs: &[ProcessSnapshot], ui: &mut ProcessUiState) -> bool {
+    let parents = live_parent_pids(procs);
+    ui.collapsed_pids.retain(|pid| parents.contains(pid));
     if !ui.collapsed_pids.is_empty() {
         ui.collapsed_pids.clear();
         return false;
     }
-    let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-    for p in procs {
-        if p.ppid != 0 && p.ppid != p.pid && live_pids.contains(&p.ppid) {
-            ui.collapsed_pids.insert(p.ppid);
-        }
+    if parents.is_empty() {
+        return false;
     }
-    !ui.collapsed_pids.is_empty()
+    ui.collapsed_pids = parents;
+    if let Some(pid) = ui.selected_pid {
+        let by_pid: HashMap<u32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+        ui.selected_pid = Some(visible_root_ancestor(pid, &by_pid, &ui.collapsed_pids));
+    }
+    ui.selected = 0;
+    true
 }
 
 /// Builds the filtered, sorted, optionally tree-structured list of processes.
@@ -445,12 +486,19 @@ pub fn build_display_rows<'a>(
             &mut out,
         );
     }
-    // Emit any remaining members of pathological cycles.
+    // Emit any remaining members of pathological cycles, starting from collapsed nodes so
+    // fold state never depends on sort order.
     let mut leftovers: Vec<&'a ProcessSnapshot> = filtered
         .into_iter()
         .filter(|p| !visited.contains(&p.pid))
         .collect();
-    leftovers.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
+    leftovers.sort_by(|a, b| {
+        let a_col = ui.collapsed_pids.contains(&a.pid);
+        let b_col = ui.collapsed_pids.contains(&b.pid);
+        b_col
+            .cmp(&a_col)
+            .then_with(|| compare_procs(a, b, ui.sort, ui.descending, &gpu_map))
+    });
     for p in leftovers {
         if !visited.contains(&p.pid) {
             dfs_tree(
@@ -770,8 +818,8 @@ pub fn render(
         return;
     }
     if !ui.collapsed_pids.is_empty() {
-        let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        ui.collapsed_pids.retain(|pid| live_pids.contains(pid));
+        let parents = live_parent_pids(procs);
+        ui.collapsed_pids.retain(|pid| parents.contains(pid));
     }
     let gpu_map = build_pid_gpu_summary(gpus);
     ui.has_gpu_procs = !gpu_map.is_empty();
@@ -779,10 +827,14 @@ pub fn render(
     ui.show_gpu_col = show_gpu_col;
 
     let rows = build_display_rows(procs, gpus, ui);
-    if let Some(pid) = ui.selected_pid
-        && let Some(pos) = rows.iter().position(|r| r.proc.pid == pid)
-    {
-        ui.selected = pos;
+    if let Some(pid) = ui.selected_pid {
+        if let Some(pos) = rows.iter().position(|r| r.proc.pid == pid) {
+            ui.selected = pos;
+        } else if procs.iter().any(|p| p.pid == pid) {
+            let by_pid: HashMap<u32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+            let anc = visible_root_ancestor(pid, &by_pid, &ui.collapsed_pids);
+            ui.selected = rows.iter().position(|r| r.proc.pid == anc).unwrap_or(0);
+        }
     }
     if rows.is_empty() {
         ui.selected = 0;
@@ -1204,13 +1256,8 @@ fn render_process_row(
     } else {
         String::new()
     };
-    let display_cmd = if row.hidden_descendants > 0 {
-        format!("{}▸ {cmd_text} [+{}]", row.prefix, row.hidden_descendants)
-    } else {
-        format!("{}{cmd_text}", row.prefix)
-    };
-    let line = format!(
-        " {:>7} {:<10}  {} {:>6}{} {:>6} {:>6} {:>9} {:>8}  {}",
+    let fixed_cols = format!(
+        " {:>7} {:<10}  {} {:>6}{} {:>6} {:>6} {:>9} {:>8}  ",
         p.pid,
         truncate_ellipsis(&p.user, 10),
         st,
@@ -1220,8 +1267,25 @@ fn render_process_row(
         format_bytes_compact(p.mem_rss_bytes),
         io_str,
         format_duration_compact(p.uptime_secs),
-        display_cmd
     );
+    let fixed_w = fixed_cols.chars().count();
+    let max_w = body.width as usize;
+    let display_cmd = if row.hidden_descendants > 0 {
+        let lead = format!("{}▸ ", row.prefix);
+        let tail = format!(" [+{}]", row.hidden_descendants);
+        let chrome_w = fixed_w + lead.chars().count() + tail.chars().count();
+        if max_w > chrome_w {
+            format!(
+                "{lead}{}{tail}",
+                truncate_ellipsis(cmd_text, max_w - chrome_w)
+            )
+        } else {
+            format!("{lead}{cmd_text}{tail}")
+        }
+    } else {
+        format!("{}{cmd_text}", row.prefix)
+    };
+    let line = format!("{fixed_cols}{display_cmd}");
     let style = if !is_sel && p.cpu_pct >= 50.0 && !theme.no_color {
         Style::default().fg(theme.warn)
     } else if !is_sel && p.state == ProcessState::Zombie && !theme.no_color {
@@ -3760,19 +3824,88 @@ mod tests {
             "expected collapsed marker: {rendered}"
         );
 
-        // Cycle safety: collapsing cyc-b hides cyc-a without re-emitting via leftovers.
+        // Cycle safety: collapsing cyc-b (higher PID, sorts after cyc-a under PID asc) still hides cyc-a.
+        ui.sort = SortColumn::Pid;
+        ui.descending = false;
         ui.collapsed_pids.clear();
         ui.collapsed_pids.insert(201);
         let cyc_rows = build_display_rows(&procs, &[], &ui);
-        assert!(cyc_rows.iter().any(|r| r.proc.pid == 201));
+        let cyc_b = cyc_rows.iter().find(|r| r.proc.pid == 201).unwrap();
+        assert_eq!(cyc_b.hidden_descendants, 1);
         assert!(!cyc_rows.iter().any(|r| r.proc.pid == 200));
+        ui.sort = SortColumn::Cpu;
+        ui.descending = true;
 
-        // toggle_collapse_all expands when any collapsed, then collapses all parents.
-        assert!(!toggle_collapse_all(&procs, &mut ui));
-        assert!(ui.collapsed_pids.is_empty());
+        // Childless collapsed PIDs are pruned in render and do not break toggle_collapse_all.
+        ui.collapsed_pids.clear();
+        ui.collapsed_pids.insert(12); // leaf (no children)
         assert!(toggle_collapse_all(&procs, &mut ui));
         assert!(ui.collapsed_pids.contains(&1) && ui.collapsed_pids.contains(&10));
         assert!(!ui.collapsed_pids.contains(&12));
+
+        // Collapse-all anchors a selected descendant to its visible root ancestor instead of an unrelated row index.
+        ui.collapsed_pids.clear();
+        ui.selected = 3;
+        ui.selected_pid = Some(12);
+        assert!(toggle_collapse_all(&procs, &mut ui));
+        assert_eq!(ui.selected_pid, Some(1));
+        assert_eq!(ui.selected, 0);
+
+        // toggle_collapse_all expands when active parents are collapsed.
+        assert!(!toggle_collapse_all(&procs, &mut ui));
+        assert!(ui.collapsed_pids.is_empty());
+
+        // Narrow 80-col rows preserve the `[+N]` fold count by truncating the command text first.
+        let mut long_parent = mk_proc(
+            10,
+            1,
+            "very-long-service-name-exceeding-terminal-width",
+            5.0,
+            200,
+            0.0,
+        );
+        long_parent.cmdline =
+            "/usr/libexec/very-long-service-name --with-many-arguments".to_string();
+        let narrow_procs = vec![
+            mk_proc(1, 0, "init", 1.0, 100, 0.0),
+            long_parent,
+            mk_proc(11, 10, "child-1", 1.0, 100, 0.0),
+            mk_proc(12, 10, "child-2", 1.0, 100, 0.0),
+        ];
+        let narrow_area = Rect::new(0, 0, 80, 10);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        let mut narrow_ui = ProcessUiState {
+            tree_view: true,
+            ..Default::default()
+        };
+        narrow_ui.collapsed_pids.insert(10);
+        render(
+            &mut narrow_buf,
+            narrow_area,
+            &narrow_procs,
+            &[],
+            None,
+            None,
+            None,
+            &InspectedEnv::Closed,
+            None,
+            &mut narrow_ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        let narrow_text: String = (0..narrow_area.height)
+            .map(|y| {
+                (0..narrow_area.width)
+                    .map(|x| narrow_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            narrow_text.contains("[+2]"),
+            "expected [+2] fold count preserved at 80 cols: {narrow_text}"
+        );
     }
 
     #[test]
