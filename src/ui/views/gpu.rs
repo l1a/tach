@@ -637,6 +637,29 @@ pub(crate) fn resolve_gpu_engines<'a>(
     rows
 }
 
+/// Returns the static hardware descriptor matching `gpu`, if detected.
+pub(crate) fn find_static_gpu<'a>(
+    gpu: &GpuLiveSnapshot,
+    static_gpus: &'a [retch_sysinfo::GpuInfo],
+) -> Option<&'a retch_sysinfo::GpuInfo> {
+    static_gpus.iter().find(|s| s.name == gpu.name)
+}
+
+/// Returns the header badge for a runtime-suspended GPU (`[suspended]` for integrated
+/// adapters, `[D3cold]` for discrete or unknown adapters).
+pub(crate) fn gpu_suspended_badge(
+    gpu: &GpuLiveSnapshot,
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> &'static str {
+    let is_integrated =
+        find_static_gpu(gpu, static_gpus).and_then(|s| s.gpu_type.as_deref()) == Some("Integrated");
+    if is_integrated {
+        "[suspended]"
+    } else {
+        "[D3cold]"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_gpu_card(
     buf: &mut Buffer,
@@ -651,7 +674,7 @@ fn render_gpu_card(
 ) {
     let mut right_parts = Vec::new();
     if gpu.suspended {
-        right_parts.push("[D3cold]".to_string());
+        right_parts.push(gpu_suspended_badge(gpu, &state.static_hw.gpus).to_string());
     }
     if let Some(vendor) = gpu.vendor.as_deref().filter(|v| !v.is_empty()) {
         right_parts.push(vendor.to_string());
@@ -824,7 +847,7 @@ fn render_gpu_card(
         y += 1;
     }
 
-    let static_gpu = state.static_hw.gpus.iter().find(|s| s.name == gpu.name);
+    let static_gpu = find_static_gpu(gpu, &state.static_hw.gpus);
     if y < info.bottom() {
         let is_integrated = static_gpu.and_then(|s| s.gpu_type.as_deref()) == Some("Integrated");
         let mem_line = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
@@ -1678,5 +1701,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_suspended_badge_distinguishes_integrated_discrete_and_unknown() {
+        let mut igpu_info = retch_sysinfo::GpuInfo::default();
+        igpu_info.name = "Integrated GPU".to_string();
+        igpu_info.gpu_type = Some("Integrated".to_string());
+        let mut dgpu_info = retch_sysinfo::GpuInfo::default();
+        dgpu_info.name = "Discrete GPU".to_string();
+        dgpu_info.gpu_type = Some("Discrete".to_string());
+        let static_gpus = [igpu_info, dgpu_info];
+
+        let mut igpu = GpuLiveSnapshot::default();
+        igpu.name = "Integrated GPU".to_string();
+        let mut dgpu = GpuLiveSnapshot::default();
+        dgpu.name = "Discrete GPU".to_string();
+        let mut unknown = GpuLiveSnapshot::default();
+        unknown.name = "Unknown GPU".to_string();
+
+        assert_eq!(gpu_suspended_badge(&igpu, &static_gpus), "[suspended]");
+        assert_eq!(gpu_suspended_badge(&dgpu, &static_gpus), "[D3cold]");
+        assert_eq!(gpu_suspended_badge(&unknown, &static_gpus), "[D3cold]");
     }
 }
