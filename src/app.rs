@@ -28,6 +28,7 @@ use serde::Serialize;
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::ui::theme::{Theme, ThemeId};
+use crate::ui::views::dashboard::resolve_overview_gpu;
 use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
 use crate::ui::views::io::IoPane;
 use crate::ui::views::processes::{SIGNALS, SortColumn, build_display_rows, header_click_sort};
@@ -359,6 +360,19 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let mut ui = UiState {
         active_tab: cfg.initial_tab.min(5),
         mirrored: cfg.mirrored,
+        overview_gpu_pin: cfg.overview_gpu,
+        io_ui: crate::ui::views::io::IoUiState {
+            pinned_net: cfg.net_interface,
+            pinned_disk: cfg.disk_device,
+            ..Default::default()
+        },
+        proc_ui: crate::ui::views::processes::ProcessUiState {
+            sort: cfg.process_sort,
+            descending: cfg.process_sort_desc,
+            tree_view: cfg.process_tree,
+            show_gpu_col: cfg.process_sort == SortColumn::Gpu,
+            ..Default::default()
+        },
         ..UiState::default()
     };
 
@@ -640,6 +654,57 @@ fn handle_key(
         }
         KeyCode::Char('m') if matches!(ui.active_tab, 0 | 3) => {
             ui.mirrored = !ui.mirrored;
+        }
+        KeyCode::Char('G') if ui.active_tab == 0 => {
+            let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+            if gpus.len() > 1 {
+                let next_pin = if ui.overview_gpu_pin.is_none() {
+                    Some(0usize)
+                } else {
+                    match resolve_overview_gpu(gpus, ui.overview_gpu_pin.as_deref()) {
+                        Some((idx, _, true)) if idx + 1 < gpus.len() => Some(idx + 1),
+                        _ => None,
+                    }
+                };
+                ui.overview_gpu_pin = next_pin.map(|i| i.to_string());
+                let msg = match next_pin {
+                    Some(idx) => format!("Overview GPU: [{idx}] {}", gpus[idx].name),
+                    None => "Overview GPU: Auto".to_string(),
+                };
+                ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+            }
+        }
+        KeyCode::Esc if ui.active_tab == 0 && ui.overview_gpu_pin.is_some() => {
+            ui.overview_gpu_pin = None;
+            ui.toast = Some((
+                "Overview GPU: Auto".to_string(),
+                Instant::now() + Duration::from_secs(2),
+            ));
+        }
+        KeyCode::Char('n') if ui.active_tab == 3 => {
+            let msg = match ui.io_ui.cycle_pinned_net() {
+                Some(name) => format!("Net wave: {name}"),
+                None => "Net wave: All interfaces".to_string(),
+            };
+            ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+        }
+        KeyCode::Char('d') if ui.active_tab == 3 => {
+            let msg = match ui.io_ui.cycle_pinned_disk() {
+                Some(name) => format!("Disk wave: {name}"),
+                None => "Disk wave: All devices".to_string(),
+            };
+            ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+        }
+        KeyCode::Esc
+            if ui.active_tab == 3
+                && (ui.io_ui.pinned_net.is_some() || ui.io_ui.pinned_disk.is_some()) =>
+        {
+            ui.io_ui.pinned_net = None;
+            ui.io_ui.pinned_disk = None;
+            ui.toast = Some((
+                "I/O waves: All devices".to_string(),
+                Instant::now() + Duration::from_secs(2),
+            ));
         }
         KeyCode::Char('r') => {
             if ui.active_tab == 4 {
@@ -981,8 +1046,32 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 return false;
             }
             if ui.active_tab == 3 {
-                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                if rect_contains(ui.io_ui.net_list_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
+                    let idx =
+                        ui.io_ui.net_scroll + ((mouse.row - ui.io_ui.net_list_area.y) / 2) as usize;
+                    if let Some(name) = ui.io_ui.net_names.get(idx).cloned() {
+                        let msg = match ui.io_ui.toggle_pin_net(name) {
+                            Some(n) => format!("Net wave: {n}"),
+                            None => "Net wave: All interfaces".to_string(),
+                        };
+                        ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+                    }
+                    return true;
+                } else if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Interfaces;
+                    return true;
+                } else if rect_contains(ui.io_ui.disk_list_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Devices;
+                    let idx =
+                        ui.io_ui.disk_scroll + (mouse.row - ui.io_ui.disk_list_area.y) as usize;
+                    if let Some(name) = ui.io_ui.disk_names.get(idx).cloned() {
+                        let msg = match ui.io_ui.toggle_pin_disk(name) {
+                            Some(d) => format!("Disk wave: {d}"),
+                            None => "Disk wave: All devices".to_string(),
+                        };
+                        ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+                    }
                     return true;
                 } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Devices;

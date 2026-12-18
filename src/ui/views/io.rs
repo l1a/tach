@@ -12,7 +12,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
-use crate::format::{format_bit_rate, format_bytes, format_pct, format_rate, truncate_ellipsis};
+use crate::format::{
+    format_bit_rate, format_bytes, format_pct, format_psi_short, format_psi_triplet, format_rate,
+    format_rate_compact, truncate_ellipsis,
+};
+use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::braille_wave::{DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{
@@ -77,12 +81,18 @@ impl IoPane {
 #[derive(Debug, Clone, Default)]
 pub struct IoUiState {
     pub focused: IoPane,
+    pub pinned_net: Option<String>,
+    pub pinned_disk: Option<String>,
     pub net_scroll: usize,
     pub disk_scroll: usize,
     pub fs_scroll: usize,
     pub net_area: Rect,
     pub disk_area: Rect,
     pub fs_area: Rect,
+    pub net_list_area: Rect,
+    pub disk_list_area: Rect,
+    pub net_names: Vec<String>,
+    pub disk_names: Vec<String>,
     pub net_overflow: bool,
     pub disk_overflow: bool,
     pub fs_overflow: bool,
@@ -97,6 +107,38 @@ impl IoUiState {
     /// Moves keyboard scroll focus to the previous pane.
     pub fn focus_prev(&mut self) {
         self.focused = self.focused.prev();
+    }
+
+    /// Cycles the pinned network interface across visible interfaces and back to aggregate (`None`).
+    pub fn cycle_pinned_net(&mut self) -> Option<&str> {
+        self.pinned_net = cycle_pin_name(self.pinned_net.as_deref(), &self.net_names);
+        self.pinned_net.as_deref()
+    }
+
+    /// Cycles the pinned disk device across visible devices and back to aggregate (`None`).
+    pub fn cycle_pinned_disk(&mut self) -> Option<&str> {
+        self.pinned_disk = cycle_pin_name(self.pinned_disk.as_deref(), &self.disk_names);
+        self.pinned_disk.as_deref()
+    }
+
+    /// Toggles pinning of a specific network interface name.
+    pub fn toggle_pin_net(&mut self, name: String) -> Option<&str> {
+        if self.pinned_net.as_deref() == Some(name.as_str()) {
+            self.pinned_net = None;
+        } else {
+            self.pinned_net = Some(name);
+        }
+        self.pinned_net.as_deref()
+    }
+
+    /// Toggles pinning of a specific disk device name.
+    pub fn toggle_pin_disk(&mut self, name: String) -> Option<&str> {
+        if self.pinned_disk.as_deref() == Some(name.as_str()) {
+            self.pinned_disk = None;
+        } else {
+            self.pinned_disk = Some(name);
+        }
+        self.pinned_disk.as_deref()
     }
 
     /// Counts how many `Net/Disk` panes currently have off-screen rows.
@@ -153,6 +195,17 @@ impl IoUiState {
     }
 }
 
+fn cycle_pin_name(current: Option<&str>, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    match current.and_then(|cur| names.iter().position(|n| n == cur)) {
+        None => Some(names[0].clone()),
+        Some(idx) if idx + 1 < names.len() => Some(names[idx + 1].clone()),
+        Some(_) => None,
+    }
+}
+
 /// Renders the `4 Net/Disk` deep-dive view (Network left, Disk right, matching `1 Overview`).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -170,6 +223,10 @@ pub fn render(
         io_ui.net_area = Rect::default();
         io_ui.disk_area = Rect::default();
         io_ui.fs_area = Rect::default();
+        io_ui.net_list_area = Rect::default();
+        io_ui.disk_list_area = Rect::default();
+        io_ui.net_names.clear();
+        io_ui.disk_names.clear();
         io_ui.net_overflow = false;
         io_ui.disk_overflow = false;
         io_ui.fs_overflow = false;
@@ -225,6 +282,8 @@ pub fn render(
         net_chunks[2].width,
         net_chunks[2].height + net_chunks[3].height,
     );
+    io_ui.net_list_area = net_chunks[3];
+    io_ui.net_names = net_ordered.iter().map(|n| n.interface.clone()).collect();
 
     let disks = state.snapshot.disk_io.as_deref().unwrap_or(&[]);
     let disk_visible = disk_chunks[3].height as usize;
@@ -237,6 +296,8 @@ pub fn render(
         disk_chunks[2].width,
         disk_chunks[2].height + disk_chunks[3].height,
     );
+    io_ui.disk_list_area = disk_chunks[3];
+    io_ui.disk_names = disks.iter().map(|d| d.device.clone()).collect();
 
     let fses = state.snapshot.filesystems.as_deref().unwrap_or(&[]);
     let fs_visible = disk_chunks[5].height as usize;
@@ -355,19 +416,67 @@ fn render_disk_side(
     now: Instant,
     theme: &Theme,
 ) {
-    let r_now = state.history.disk_read_total.latest().unwrap_or(0.0);
-    let w_now = state.history.disk_write_total.latest().unwrap_or(0.0);
-    let r_str = format!("R {}", format_rate(r_now));
-    let w_str = format!("W {}", format_rate(w_now));
+    let disk_series = state.history.disk_series(io_ui.pinned_disk.as_deref(), now);
+    let disk_title = match disk_series.pinned_name {
+        Some(ref name) => format!("Disk I/O [{}]", truncate_ellipsis(name, 12)),
+        None => "Disk I/O".to_string(),
+    };
+    let r_full = format!("R {}", format_rate(disk_series.upper_now));
+    let w_full = format!("W {}", format_rate(disk_series.lower_now));
+    let io_psi_raw = state.snapshot.pressure.as_ref().and_then(|p| p.io.as_ref());
+    let (r_str, w_str, sep, psi_sep, io_psi) = if let Some(p) = io_psi_raw {
+        let triplet = format_psi_triplet(&p.some);
+        let full_w = 2
+            + disk_title.chars().count()
+            + 2
+            + r_full.chars().count()
+            + 2
+            + w_full.chars().count()
+            + 6
+            + triplet.chars().count();
+        if full_w <= usize::from(chunks[0].width) {
+            (
+                r_full,
+                w_full,
+                "  ",
+                "  psi ",
+                Some((triplet, p.some.avg10)),
+            )
+        } else {
+            let r_cmp = format!("R {}", format_rate_compact(disk_series.upper_now));
+            let w_cmp = format!("W {}", format_rate_compact(disk_series.lower_now));
+            let cmp_w = 2
+                + disk_title.chars().count()
+                + 2
+                + r_cmp.chars().count()
+                + 1
+                + w_cmp.chars().count()
+                + 6
+                + triplet.chars().count();
+            if cmp_w <= usize::from(chunks[0].width) {
+                (r_cmp, w_cmp, " ", "  psi ", Some((triplet, p.some.avg10)))
+            } else {
+                let short = format_psi_short(&p.some);
+                (r_cmp, w_cmp, " ", " psi ", Some((short, p.some.avg10)))
+            }
+        }
+    } else {
+        (r_full, w_full, "  ", "  psi ", None)
+    };
+    let mut disk_spans = vec![
+        (r_str.as_str(), theme.disk_r),
+        (sep, theme.fg_muted),
+        (w_str.as_str(), theme.disk_w),
+    ];
+    if let Some((ref psi_text, avg10)) = io_psi {
+        disk_spans.push((psi_sep, theme.fg_dim));
+        disk_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
+    }
     draw_section_header_spans(
         buf,
         chunks[0],
-        "Disk I/O",
-        &[
-            (&r_str, theme.disk_r),
-            ("  ", theme.fg_muted),
-            (&w_str, theme.disk_w),
-        ],
+        &disk_title,
+        &disk_spans,
         theme.disk_r,
         theme,
     );
@@ -377,17 +486,11 @@ fn render_disk_side(
         state.sample_interval,
     ));
     DualWavePanel {
-        upper: &state.history.disk_read_total.to_vec(),
-        lower: &state.history.disk_write_total.to_vec(),
+        upper: &disk_series.upper,
+        lower: &disk_series.lower,
         window: state.history.capacity(),
-        upper_max: state
-            .history
-            .disk_read_ceil
-            .ceiling_with_peak_at(state.history.disk_read_total.max(), now),
-        lower_max: state
-            .history
-            .disk_write_ceil
-            .ceiling_with_peak_at(state.history.disk_write_total.max(), now),
+        upper_max: disk_series.upper_max,
+        lower_max: disk_series.lower_max,
         upper_tag: "READ",
         lower_tag: "WRITE",
         upper_ramp: theme.disk_r_ramp,
@@ -442,10 +545,20 @@ fn render_disk_side(
         } else {
             dev_inner.width
         };
+        let is_pinned = io_ui.pinned_disk.as_deref() == Some(d.device.as_str());
+        let name_prefix = if is_pinned { "★" } else { " " };
+        let name_style = if is_pinned {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
         let line = Line::from(vec![
+            Span::styled(name_prefix, Style::default().fg(theme.accent)),
             Span::styled(
-                format!(" {:<10} ", truncate_ellipsis(&d.device, 10)),
-                Style::default().fg(theme.fg),
+                format!("{:<10} ", truncate_ellipsis(&d.device, 10)),
+                name_style,
             ),
             Span::styled(
                 format!("R {:>8}", format_rate(d.read_bytes_per_sec)),
@@ -592,14 +705,17 @@ fn render_net_side(
         state.history.capacity(),
         state.sample_interval,
     ));
-    let rx_now = state.history.net_rx_total.latest().unwrap_or(0.0);
-    let tx_now = state.history.net_tx_total.latest().unwrap_or(0.0);
-    let tx_str = format!("↑ {}", format_bit_rate(tx_now));
-    let rx_str = format!("↓ {}", format_bit_rate(rx_now));
+    let net_series = state.history.net_series(io_ui.pinned_net.as_deref(), now);
+    let tx_str = format!("↑ {}", format_bit_rate(net_series.upper_now));
+    let rx_str = format!("↓ {}", format_bit_rate(net_series.lower_now));
+    let net_title = match net_series.pinned_name {
+        Some(ref name) => format!("Network [{}]", truncate_ellipsis(name, 12)),
+        None => "Network".to_string(),
+    };
     draw_section_header_spans(
         buf,
         chunks[0],
-        "Network",
+        &net_title,
         &[
             (&tx_str, theme.net_tx),
             ("  ", theme.fg_muted),
@@ -610,17 +726,11 @@ fn render_net_side(
     );
 
     DualWavePanel {
-        upper: &state.history.net_tx_total.to_vec(),
-        lower: &state.history.net_rx_total.to_vec(),
+        upper: &net_series.upper,
+        lower: &net_series.lower,
         window: state.history.capacity(),
-        upper_max: state
-            .history
-            .net_tx_ceil
-            .ceiling_with_peak_at(state.history.net_tx_total.max(), now),
-        lower_max: state
-            .history
-            .net_rx_ceil
-            .ceiling_with_peak_at(state.history.net_rx_total.max(), now),
+        upper_max: net_series.upper_max,
+        lower_max: net_series.lower_max,
         upper_tag: "TX",
         lower_tag: "RX",
         upper_ramp: theme.net_tx_ramp,
@@ -682,15 +792,25 @@ fn render_net_side(
             .link_speed_mbps
             .map(|m| format!("{m}M"))
             .unwrap_or_default();
+        let is_pinned = io_ui.pinned_net.as_deref() == Some(iface.interface.as_str());
+        let name_prefix = if is_pinned { "★" } else { " " };
+        let name_style = if is_pinned {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
         buf.set_string(net_inner.x + 1, y, badge, badge_style);
         let line = Line::from(vec![
+            Span::styled(name_prefix, Style::default().fg(theme.accent)),
             Span::styled(
                 format!(
-                    " {:<12} {:>6}  ",
+                    "{:<12} {:>6}  ",
                     truncate_ellipsis(&iface.interface, 12),
                     speed
                 ),
-                Style::default().fg(theme.fg),
+                name_style,
             ),
             Span::styled(
                 format!("↓ {:>10}", format_bit_rate(iface.rx_bytes_per_sec)),
@@ -779,5 +899,28 @@ mod tests {
             names,
             vec!["en9", "en0", "utun100", "awdl0", "anpi0", "gif0"]
         );
+    }
+
+    #[test]
+    fn io_ui_state_cycles_and_toggles_pinned_devices() {
+        let mut ui = IoUiState::default();
+        assert_eq!(ui.cycle_pinned_net(), None);
+        assert_eq!(ui.cycle_pinned_disk(), None);
+
+        ui.net_names = vec!["eth0".to_string(), "wlan0".to_string()];
+        assert_eq!(ui.cycle_pinned_net(), Some("eth0"));
+        assert_eq!(ui.cycle_pinned_net(), Some("wlan0"));
+        assert_eq!(ui.cycle_pinned_net(), None);
+
+        assert_eq!(ui.toggle_pin_net("wlan0".to_string()), Some("wlan0"));
+        assert_eq!(ui.toggle_pin_net("wlan0".to_string()), None);
+
+        ui.disk_names = vec!["nvme0n1".to_string(), "sda".to_string()];
+        assert_eq!(ui.cycle_pinned_disk(), Some("nvme0n1"));
+        assert_eq!(ui.cycle_pinned_disk(), Some("sda"));
+        assert_eq!(ui.cycle_pinned_disk(), None);
+
+        assert_eq!(ui.toggle_pin_disk("sda".to_string()), Some("sda"));
+        assert_eq!(ui.toggle_pin_disk("sda".to_string()), None);
     }
 }

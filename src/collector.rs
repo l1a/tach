@@ -156,6 +156,7 @@ fn collector_loop(
     let mut paused = false;
     let mut active_tab = 0usize;
     let mut last_slow_at = Instant::now();
+    let mut last_sampled_mask = LiveMask::ALL;
     let mut last_sample_at = initial.last_sample_at;
     let mut gpu_empty_grace: HashMap<String, u8> = HashMap::new();
     let mut inspect_target: Option<(u32, u64)> = None;
@@ -190,6 +191,7 @@ fn collector_loop(
                     &mut inspected_env,
                     &mut force,
                     &mut scroll,
+                    last_sampled_mask,
                     &mut state_changed,
                 ) {
                     return;
@@ -206,6 +208,7 @@ fn collector_loop(
                         &mut inspected_env,
                         &mut force,
                         &mut scroll,
+                        last_sampled_mask,
                         &mut state_changed,
                     ) {
                         return;
@@ -250,20 +253,13 @@ fn collector_loop(
         let slow_due = force
             || matches!(active_tab, 3 | 5)
             || now.saturating_duration_since(last_slow_at) >= Duration::from_secs(3);
-        let mut mask = LiveMask::CPU
-            | LiveMask::MEMORY
-            | LiveMask::GPU
-            | LiveMask::GPU_PROCESSES
-            | LiveMask::NPU
-            | LiveMask::DISK_IO
-            | LiveMask::NET_IO
-            | LiveMask::PROCESSES;
+        let mask = adaptive_sample_mask(active_tab, slow_due);
         if slow_due {
-            mask = mask | LiveMask::FILESYSTEMS | LiveMask::SENSORS | LiveMask::BATTERY;
             last_slow_at = now;
         }
 
         let fresh = collector.sample_masked(mask);
+        last_sampled_mask = mask;
         let mut merged = merge_snapshot(&last_snapshot, fresh);
         if let Some(ref mut gpus) = merged.gpus {
             stabilize_gpus(last_snapshot.gpus.as_deref(), gpus, &mut gpu_empty_grace);
@@ -321,6 +317,29 @@ fn fetch_sorted_env(pid: u32, start_id: u64) -> InspectedEnv {
     }
 }
 
+/// Computes the minimal [`LiveMask`] required for `active_tab` while keeping core wave series live.
+pub(crate) fn adaptive_sample_mask(active_tab: usize, slow_due: bool) -> LiveMask {
+    let mut mask = LiveMask::CPU
+        | LiveMask::MEMORY
+        | LiveMask::GPU
+        | LiveMask::DISK_IO
+        | LiveMask::NET_IO
+        | LiveMask::PRESSURE;
+    if active_tab == 2 || slow_due {
+        mask = mask | LiveMask::NPU;
+    }
+    if matches!(active_tab, 0 | 1 | 2 | 4) {
+        mask = mask | LiveMask::PROCESSES;
+    }
+    if matches!(active_tab, 2 | 4) {
+        mask = mask | LiveMask::GPU_PROCESSES;
+    }
+    if slow_due {
+        mask = mask | LiveMask::FILESYSTEMS | LiveMask::SENSORS | LiveMask::BATTERY;
+    }
+    mask
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_cmd(
     cmd: CollectorCommand,
@@ -333,6 +352,7 @@ fn handle_cmd(
     inspected_env: &mut InspectedEnv,
     force: &mut bool,
     scroll: &mut GraphScroll,
+    last_sampled_mask: LiveMask,
     state_changed: &mut bool,
 ) -> bool {
     match cmd {
@@ -351,7 +371,15 @@ fn handle_cmd(
             }
         }
         CollectorCommand::ForceRefresh => *force = true,
-        CollectorCommand::SetActiveTab(tab) => *active_tab = tab,
+        CollectorCommand::SetActiveTab(tab) => {
+            if tab != *active_tab {
+                *active_tab = tab;
+                let needed = adaptive_sample_mask(tab, false);
+                if !*paused && !last_sampled_mask.contains(needed) {
+                    *force = true;
+                }
+            }
+        }
         CollectorCommand::SetInspectTarget(target) => {
             if target != *inspect_target {
                 *inspect_target = target;
@@ -441,6 +469,9 @@ fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot 
     }
     if fresh.processes.is_none() {
         fresh.processes = prev.processes.clone();
+    }
+    if fresh.pressure.is_none() {
+        fresh.pressure = prev.pressure.clone();
     }
     fresh
 }
@@ -550,5 +581,64 @@ mod tests {
         let mut wake_empty = vec![mk_gpu("Intel Iris Xe", false, None)];
         stabilize_gpus(Some(&susp_prev), &mut wake_empty, &mut grace);
         assert!(wake_empty[0].suspended);
+    }
+
+    #[test]
+    fn adaptive_sample_mask_scopes_heavy_probes_by_tab() {
+        let always = LiveMask::CPU
+            | LiveMask::MEMORY
+            | LiveMask::GPU
+            | LiveMask::DISK_IO
+            | LiveMask::NET_IO
+            | LiveMask::PRESSURE;
+        let slow = LiveMask::FILESYSTEMS | LiveMask::SENSORS | LiveMask::BATTERY | LiveMask::NPU;
+
+        for tab in 0..=5 {
+            let fast_mask = adaptive_sample_mask(tab, false);
+            let slow_mask = adaptive_sample_mask(tab, true);
+            assert!(fast_mask.contains(always), "tab {tab} missing core mask");
+            assert!(slow_mask.contains(always), "tab {tab} missing core mask");
+            assert!(slow_mask.contains(slow), "tab {tab} slow missing slow mask");
+
+            match tab {
+                0 | 1 => {
+                    assert!(fast_mask.contains(LiveMask::PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!slow_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::NPU));
+                }
+                2 => {
+                    assert!(fast_mask.contains(LiveMask::PROCESSES));
+                    assert!(fast_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(fast_mask.contains(LiveMask::NPU));
+                }
+                4 => {
+                    assert!(fast_mask.contains(LiveMask::PROCESSES));
+                    assert!(fast_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::NPU));
+                }
+                3 | 5 => {
+                    assert!(!fast_mask.contains(LiveMask::PROCESSES));
+                    assert!(!slow_mask.contains(LiveMask::PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!slow_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::NPU));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn merge_snapshot_preserves_pressure_when_absent() {
+        let mut prev = LiveSnapshot::default();
+        let mut pressure = retch_sysinfo::PressureSnapshot::default();
+        let mut cpu_psi = retch_sysinfo::PsiResource::default();
+        cpu_psi.some.avg10 = 1.5;
+        pressure.cpu = Some(cpu_psi);
+        prev.pressure = Some(pressure.clone());
+
+        let merged = merge_snapshot(&prev, LiveSnapshot::default());
+        assert_eq!(merged.pressure, Some(pressure));
     }
 }

@@ -256,6 +256,27 @@ pub fn format_pct(pct: f32) -> String {
     format!("{pct:.1}%")
 }
 
+/// Formats PSI 10s/60s/300s moving averages as a compact triplet (`0.0/0.2/0.3%`).
+pub fn format_psi_triplet(avg: &retch_sysinfo::PsiAverages) -> String {
+    let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    format!(
+        "{:.1}/{:.1}/{:.1}%",
+        clean(avg.avg10),
+        clean(avg.avg60),
+        clean(avg.avg300)
+    )
+}
+
+/// Formats the 10-second PSI moving average compactly (`0.4%`).
+pub fn format_psi_short(avg: &retch_sysinfo::PsiAverages) -> String {
+    let v = if avg.avg10.is_finite() {
+        avg.avg10.max(0.0)
+    } else {
+        0.0
+    };
+    format!("{v:.1}%")
+}
+
 /// Formats a battery charging state into a clean human-readable label.
 pub fn format_battery_state(state: retch_sysinfo::BatteryState) -> &'static str {
     match state {
@@ -415,5 +436,24 @@ mod tests {
         assert_eq!(format_count(999_500), "1.00M");
         assert_eq!(format_count(1_250_000), "1.25M");
         assert_eq!(format_count(3_400_000_000), "3.40G");
+    }
+
+    #[test]
+    fn format_psi_helpers_sanitize_and_format() {
+        let mut zero = retch_sysinfo::PsiAverages::default();
+        assert_eq!(format_psi_short(&zero), "0.0%");
+        assert_eq!(format_psi_triplet(&zero), "0.0/0.0/0.0%");
+
+        zero.avg10 = 1.24;
+        zero.avg60 = 0.17;
+        zero.avg300 = 12.66;
+        assert_eq!(format_psi_short(&zero), "1.2%");
+        assert_eq!(format_psi_triplet(&zero), "1.2/0.2/12.7%");
+
+        zero.avg10 = f32::NAN;
+        zero.avg60 = -2.0;
+        zero.avg300 = f32::INFINITY;
+        assert_eq!(format_psi_short(&zero), "0.0%");
+        assert_eq!(format_psi_triplet(&zero), "0.0/0.0/0.0%");
     }
 }

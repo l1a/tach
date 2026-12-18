@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use retch_sysinfo::SensorCategory;
 
 use crate::collector::TelemetryState;
@@ -21,11 +21,26 @@ use crate::ui::views::processes::ProcessUiState;
 use crate::ui::widgets::chrome::{TabHitbox, render_status_bar, render_tab_bar};
 use crate::ui::widgets::glow_bar::BarAnimations;
 
+/// Returns a theme-aware severity color for a 10-second PSI stall percentage.
+pub(crate) fn psi_severity_color(avg10: f32, theme: &Theme) -> Color {
+    if !avg10.is_finite() {
+        return theme.fg_muted;
+    }
+    if avg10 >= 25.0 {
+        theme.crit
+    } else if avg10 >= 5.0 {
+        theme.warn
+    } else {
+        theme.fg_muted
+    }
+}
+
 /// Mutable view state held by the UI thread across frames.
 #[derive(Debug, Default)]
 pub struct UiState {
     pub active_tab: usize,
     pub mirrored: bool,
+    pub overview_gpu_pin: Option<String>,
     pub show_help: bool,
     pub sensors_scroll: usize,
     pub gpu_ui: views::gpu::GpuUiState,
@@ -79,6 +94,9 @@ pub fn render_frame(
             state,
             frac,
             ui.mirrored,
+            ui.overview_gpu_pin.as_deref(),
+            ui.io_ui.pinned_net.as_deref(),
+            ui.io_ui.pinned_disk.as_deref(),
             &mut ui.bar_anims,
             now,
             theme,
@@ -151,6 +169,15 @@ pub fn render_frame(
         &[("Enter", "Keep"), ("Backspace", "Del"), ("Esc", "Clear")]
     } else {
         match ui.active_tab {
+            0 if state.snapshot.gpus.as_deref().is_some_and(|g| g.len() > 1) => &[
+                ("1-6", "Tabs"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+                ("G", "GPU"),
+                ("m", "Mirror"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
             0 => &[
                 ("1-6", "Tabs"),
                 ("Space", "Pause"),
@@ -209,7 +236,7 @@ pub fn render_frame(
                 ("1-6", "Tabs"),
                 ("Space", "Pause"),
                 ("+/-", "Rate"),
-                ("T", "Theme"),
+                ("n/d", "Pin"),
                 ("m", "Mirror"),
                 ("?", "Help"),
                 ("q", "Quit"),
@@ -3370,6 +3397,140 @@ mod tests {
         assert!(
             ov_hybrid.contains("12.0%") && ov_hybrid.contains("Eng  GFX 12%"),
             "expected Overview to show gpu1 history/engines: {ov_hybrid}"
+        );
+    }
+
+    #[test]
+    fn psi_and_pinning_render_on_overview_cpu_and_net_disk() {
+        let mut state = sample_state();
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+        let render_with =
+            |term: &mut Terminal<TestBackend>, st: &TelemetryState, ui: &mut UiState| {
+                term.draw(|frame| {
+                    let area = frame.area();
+                    render_frame(frame.buffer_mut(), area, st, ui, &theme, Instant::now());
+                })
+                .unwrap();
+                term.backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+            };
+
+        // 1. Pressure omitted -> no `psi ` marker on Overview, CPU, or Net/Disk.
+        state.snapshot.pressure = None;
+        for tab in [0usize, 1, 3] {
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            let txt = render_with(&mut terminal, &state, &mut ui);
+            assert!(
+                !txt.contains("psi "),
+                "unexpected psi readout when pressure is None on tab {tab}"
+            );
+        }
+
+        // 2. Pressure present -> short avg10 on Overview, triplets on CPU and Net/Disk.
+        let mut pressure = retch_sysinfo::PressureSnapshot::default();
+        let mut cpu_psi = retch_sysinfo::PsiResource::default();
+        cpu_psi.some.avg10 = 1.2;
+        cpu_psi.some.avg60 = 0.5;
+        cpu_psi.some.avg300 = 0.2;
+        let mut mem_psi = retch_sysinfo::PsiResource::default();
+        mem_psi.some.avg10 = 6.4;
+        let mut io_psi = retch_sysinfo::PsiResource::default();
+        io_psi.some.avg10 = 28.0;
+        io_psi.some.avg60 = 12.3;
+        io_psi.some.avg300 = 4.5;
+        pressure.cpu = Some(cpu_psi);
+        pressure.memory = Some(mem_psi);
+        pressure.io = Some(io_psi);
+        state.snapshot.pressure = Some(pressure);
+
+        let mut ov_ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        let ov_psi = render_with(&mut terminal, &state, &mut ov_ui);
+        assert!(
+            ov_psi.contains("psi 1.2%")
+                && ov_psi.contains("psi 6.4%")
+                && ov_psi.contains("psi 28.0%"),
+            "expected CPU/Mem/IO short PSI on Overview: {ov_psi}"
+        );
+
+        let mut cpu_ui = UiState {
+            active_tab: 1,
+            mirrored: true,
+            ..Default::default()
+        };
+        let cpu_txt = render_with(&mut terminal, &state, &mut cpu_ui);
+        assert!(
+            cpu_txt.contains("psi 1.2/0.5/0.2%"),
+            "expected CPU PSI triplet on CPU tab: {cpu_txt}"
+        );
+
+        // 3. Pinning GPU, NIC, and Disk renders `[pin]`, `[eth0]`, `[nvme0n1]`, and `★`.
+        let mut g0 = retch_sysinfo::GpuLiveSnapshot::default();
+        g0.name = "Primary GPU".to_string();
+        g0.card_id = Some("card0".to_string());
+        g0.util_pct = Some(40);
+        let mut g1 = retch_sysinfo::GpuLiveSnapshot::default();
+        g1.name = "Secondary GPU".to_string();
+        g1.card_id = Some("card1".to_string());
+        g1.util_pct = Some(0);
+        state.snapshot.gpus = Some(vec![g0, g1]);
+
+        let mut eth0 = retch_sysinfo::NetIoSnapshot::default();
+        eth0.interface = "eth0".to_string();
+        eth0.is_up = true;
+        eth0.is_active = true;
+        eth0.rx_bytes_per_sec = 1_024.0;
+        eth0.tx_bytes_per_sec = 2_048.0;
+        state.snapshot.net_io = Some(vec![eth0.clone()]);
+        state.history.push_net(&[eth0]);
+
+        let mut nvme = retch_sysinfo::DiskIoSnapshot::default();
+        nvme.device = "nvme0n1".to_string();
+        nvme.read_bytes_per_sec = 4_096.0;
+        nvme.write_bytes_per_sec = 8_192.0;
+        state.snapshot.disk_io = Some(vec![nvme.clone()]);
+        state.history.push_disk(&[nvme]);
+
+        let mut pinned_ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            overview_gpu_pin: Some("1".to_string()),
+            io_ui: views::io::IoUiState {
+                pinned_net: Some("eth0".to_string()),
+                pinned_disk: Some("nvme0n1".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ov_pinned = render_with(&mut terminal, &state, &mut pinned_ui);
+        assert!(
+            ov_pinned.contains("GPU [pin] Secondary")
+                && ov_pinned.contains("Net [eth0]")
+                && ov_pinned.contains("Disk [nvme0n1]"),
+            "expected pinned GPU/Net/Disk headers on Overview: {ov_pinned}"
+        );
+
+        pinned_ui.active_tab = 3;
+        let io_pinned = render_with(&mut terminal, &state, &mut pinned_ui);
+        assert!(
+            io_pinned.contains("Network [eth0]")
+                && io_pinned.contains("Disk I/O [nvme0n1]")
+                && io_pinned.contains("psi 28.0/12.3/4.5%")
+                && io_pinned.matches('★').count() >= 2,
+            "expected pinned Net/Disk headers, PSI triplet, and ★ markers: {io_pinned}"
         );
     }
 }

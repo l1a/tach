@@ -95,6 +95,9 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `m`
 : Toggle between mirrored dual-horizon and stacked I/O wave layouts (Overview and Net/Disk tabs).
 
+`G`
+: Cycle or pin the featured GPU on `Overview` (when multiple GPUs exist; `Esc` resets to Auto).
+
 `r`
 : Force an immediate refresh (outside the `Processes` tab).
 
@@ -122,6 +125,9 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 `Left` / `Right`, `[` / `]`, or click
 : Switch scroll focus between `Interfaces`, `Devices`, and `Filesystems`. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`●`).
+
+`n` / `d` / click row / `Esc`
+: Cycle or toggle pinning of a specific network interface (`n`) or disk device (`d`) to drive the `Network`/`Disk I/O` (and `Overview`) wave panels. Click an interface or device row to toggle its pin, or press `Esc` to reset both to aggregate view.
 
 ## Processes Tab (5)
 
@@ -173,6 +179,12 @@ By default **tach** reads `$XDG_CONFIG_HOME/tach/config.toml` (typically `~/.con
 - `include_fuse` — boolean
 - `include_loopback` — boolean
 - `history_len` — integer sample buffer length (clamped to `30..=600`, default `120`)
+- `process_sort` — default sort column on `Processes` (`pid`, `user`, `state`, `cpu`, `gpu`, `memory`, `disk_io`, `uptime`, `name`)
+- `process_sort_desc` — boolean overriding the default sort direction for `process_sort`
+- `process_tree` — boolean starting the `Processes` tab in tree view
+- `overview_gpu` — featured GPU on `Overview` (`auto`, adapter index, card ID, or name substring)
+- `net_interface` — pin Network waves to one interface name (`all` for aggregate)
+- `disk_device` — pin Disk I/O waves to one device name (`all` for aggregate)
 
 CLI flags override configuration file values.
 

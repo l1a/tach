@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.8" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.9" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -121,6 +121,10 @@ Cycle through built\-in color theme presets (and back to any active custom or ex
 .RS
 Toggle between mirrored dual\-horizon and stacked I/O wave layouts (Overview and Net/Disk tabs)\.
 .RE
+\fB`\f[CR]G\fP`\fP
+.RS
+Cycle or pin the featured GPU on `\f[CR]Overview\fP` (when multiple GPUs exist; `\f[CR]Esc\fP` resets to Auto)\.
+.RE
 \fB`\f[CR]r\fP`\fP
 .RS
 Force an immediate refresh (outside the `\f[CR]Processes\fP` tab)\.
@@ -156,6 +160,10 @@ Scroll the focused overflowing pane (`\f[CR]Interfaces\fP`, `\f[CR]Devices\fP`, 
 \fB`\f[CR]Left\fP` / `\f[CR]Right\fP`, `\f[CR][\fP` / `\f[CR]]\fP`, or click\fP
 .RS
 Switch scroll focus between `\f[CR]Interfaces\fP`, `\f[CR]Devices\fP`, and `\f[CR]Filesystems\fP`\. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`\f[CR]*\fP`)\.
+.RE
+\fB`\f[CR]n\fP` / `\f[CR]d\fP` / click row / `\f[CR]Esc\fP`\fP
+.RS
+Cycle or toggle pinning of a specific network interface (`\f[CR]n\fP`) or disk device (`\f[CR]d\fP`) to drive the `\f[CR]Network\fP`/`\f[CR]Disk I/O\fP` (and `\f[CR]Overview\fP`) wave panels\. Click an interface or device row to toggle its pin, or press `\f[CR]Esc\fP` to reset both to aggregate view\.
 .RE
 
 .SS "Processes Tab (5)"
@@ -230,6 +238,18 @@ By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typic
 `\f[CR]include_loopback\fP` \-\- boolean
 .IP \(bu 4
 `\f[CR]history_len\fP` \-\- integer sample buffer length (clamped to `\f[CR]30\.\.=600\fP`, default `\f[CR]120\fP`)
+.IP \(bu 4
+`\f[CR]process_sort\fP` \-\- default sort column on `\f[CR]Processes\fP` (`\f[CR]pid\fP`, `\f[CR]user\fP`, `\f[CR]state\fP`, `\f[CR]cpu\fP`, `\f[CR]gpu\fP`, `\f[CR]memory\fP`, `\f[CR]disk_io\fP`, `\f[CR]uptime\fP`, `\f[CR]name\fP`)
+.IP \(bu 4
+`\f[CR]process_sort_desc\fP` \-\- boolean overriding the default sort direction for `\f[CR]process_sort\fP`
+.IP \(bu 4
+`\f[CR]process_tree\fP` \-\- boolean starting the `\f[CR]Processes\fP` tab in tree view
+.IP \(bu 4
+`\f[CR]overview_gpu\fP` \-\- featured GPU on `\f[CR]Overview\fP` (`\f[CR]auto\fP`, adapter index, card ID, or name substring)
+.IP \(bu 4
+`\f[CR]net_interface\fP` \-\- pin Network waves to one interface name (`\f[CR]all\fP` for aggregate)
+.IP \(bu 4
+`\f[CR]disk_device\fP` \-\- pin Disk I/O waves to one device name (`\f[CR]all\fP` for aggregate)
 .RE
 .PP
 CLI flags override configuration file values\.
