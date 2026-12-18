@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=tach
+GenericName=System Monitor
+Comment=Pure-Rust terminal system monitor with braille wave graphs and glow bars
+Icon=tach
+Exec=tach
+Terminal=true
+Categories=System;Monitor;ConsoleOnly;
+Keywords=system;monitor;process;cpu;gpu;memory;network;disk;telemetry;

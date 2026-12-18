@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.5" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.6" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -64,6 +64,26 @@ Include loopback (`\f[CR]lo\fP` / `\f[CR]lo0\fP`) interfaces in network telemetr
 \fB`\f[CR]\-\-config\fP` \fIPATH\fP
 .RS
 Path to an alternate TOML configuration file\.
+.RE
+\fB`\f[CR]\-\-generate\-config\fP`\fP
+.RS
+Print a fully\-commented default `\f[CR]config\.toml\fP` to stdout and exit\.
+.RE
+\fB`\f[CR]\-\-write\-config\fP` [\fIPATH\fP]\fP
+.RS
+Write the default `\f[CR]config\.toml\fP` to \fIPATH\fP, `\f[CR]\-\-config\fP`, or `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (creating parent directories and overwriting any existing file)\.
+.RE
+\fB`\f[CR]\-\-merge\-config\fP`\fP
+.RS
+Insert commented default blocks for any missing options into the existing config file (`\f[CR]\-\-config\fP` or default path), placing new top\-level keys above the first active `\f[CR][table]\fP` header\. Creates the full default config if missing\. Safe to re\-run (idempotent)\.
+.RE
+\fB`\f[CR]\-\-print\-config\fP`\fP
+.RS
+Print the resolved config path, include chain, effective settings, theme search directories, and warnings without launching the TUI\. Supports `\f[CR]\-\-json\fP` for machine\-readable output\.
+.RE
+\fB`\f[CR]\-\-check\-config\fP`\fP
+.RS
+Validate the active configuration file and CLI options, exiting non\-zero on any error or warning (including unknown keys, typo suggestions, invalid tabs, or out\-of\-range numeric values)\. Supports `\f[CR]\-\-json\fP` on success\.
 .RE
 \fB`\f[CR]\-\-completions\fP` \fISHELL\fP
 .RS
@@ -267,6 +287,17 @@ Install bash completions:
 .PP
 .nf
 tach \-\-completions bash > ~/\.local/share/bash\-completion/completions/tach
+.fi
+.RE
+.PP
+Generate, inspect, or validate configuration:
+.RS
+.PP
+.nf
+tach \-\-generate\-config
+tach \-\-merge\-config
+tach \-\-print\-config \-\-json
+tach \-\-check\-config
 .fi
 .RE
 

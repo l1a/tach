@@ -1,6 +1,6 @@
 [package]
 name = "tach"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 authors = ["Ken Tobias"]
 description = "Pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars"
@@ -19,6 +19,7 @@ exclude = [
     "packaging/",
     ".github/",
     ".copr/",
+    "assets/",
 ]
 
 [lib]

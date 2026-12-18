@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Ken Tobias
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/l1a/tach/main/assets/tach.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/l1a/tach/main/assets/tach.png"
+)]
 //! `tach` library crate exposing modules for integration and `TestBackend` tests.
 
 pub mod app;

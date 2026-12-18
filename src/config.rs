@@ -4,12 +4,13 @@
 //! TOML configuration loading (with `include` / `include_optional` and external themes) and CLI override merging.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, TabArg};
 use crate::ui::theme::{ColorOverrides, Theme, ThemeId};
@@ -24,6 +25,162 @@ pub const DEFAULT_INTERVAL_MS: u64 = 1_000;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Maximum nesting depth for `include` / `include_optional` chains (root counts as depth 0).
 const MAX_INCLUDE_DEPTH: usize = 8;
+/// Minimum allowed history sample buffer length.
+pub const MIN_HISTORY_LEN: usize = 30;
+/// Maximum allowed history sample buffer length.
+pub const MAX_HISTORY_LEN: usize = 600;
+/// Default history sample buffer length.
+pub const DEFAULT_HISTORY_LEN: usize = 120;
+
+const DEFAULT_CONFIG_HEADER: &str = r#"# tach configuration file
+# All settings are optional and commented out by default.
+# Uncomment and edit as needed. CLI flags override config file values.
+# Default location: $XDG_CONFIG_HOME/tach/config.toml (~/.config/tach/config.toml)
+# Do not write other option names followed by `=` in comments; --merge-config
+# treats any commented `key =` line as that option already being present."#;
+
+const TOP_LEVEL_KEY_BLOCKS: &[(&str, &str)] = &[
+    (
+        "include",
+        r#"# Required TOML file path or array of paths merged before this file.
+# Relative paths resolve against this file's directory. Missing files error.
+# include = "base.toml""#,
+    ),
+    (
+        "include_optional",
+        r#"# Optional TOML file path or array of paths merged before this file.
+# Missing files are skipped silently; invalid files still error.
+# include_optional = "themes/noctalia.toml""#,
+    ),
+    (
+        "theme",
+        r#"# Built-in preset ("none" default, "catppuccin-mocha", "tokyo-night", "nord",
+# "gruvbox", "rose-pine", "everforest", "ansi"), "custom", external theme name
+# under $XDG_CONFIG_HOME/tach/themes/, or path to a .toml theme file.
+# theme = "none""#,
+    ),
+    (
+        "theme_file",
+        r#"# Path to a standalone TOML theme file (flat color keys or [colors] table).
+# Relative paths resolve against the declaring config file.
+# theme_file = "themes/noctalia.toml""#,
+    ),
+    (
+        "interval_ms",
+        r#"# Sampling interval in milliseconds (clamped to 200..=10000).
+# interval_ms = 1000"#,
+    ),
+    (
+        "tab",
+        r#"# Initial tab ("overview", "cpu", "gpu", "io", "processes", "sensors", or "1".."6").
+# Accepts net/disk aliases ("net/disk", "net-disk", "disk/net", "disk-net", "net", "disk").
+# tab = "overview""#,
+    ),
+    (
+        "mirrored",
+        r#"# Render Network and Disk I/O waves as mirrored dual-horizon panels.
+# mirrored = true"#,
+    ),
+    (
+        "no_color",
+        r#"# Disable ANSI colors (also enabled when NO_COLOR is set and non-empty).
+# no_color = false"#,
+    ),
+    (
+        "include_fuse",
+        r#"# Include fuse.* filesystems in disk usage telemetry.
+# include_fuse = false"#,
+    ),
+    (
+        "include_loopback",
+        r#"# Include loopback (lo / lo0) interfaces in network telemetry.
+# include_loopback = false"#,
+    ),
+    (
+        "history_len",
+        r#"# Number of rolling history samples retained for wave graphs (clamped to 30..=600).
+# history_len = 120"#,
+    ),
+];
+
+const DEFAULT_COLORS_BLOCK: &str = r##"# Optional semantic color overrides (alias: [custom_theme]).
+# Values accept hex (#rrggbb / #rgb), ANSI names, "reset", or 256-color indices.
+# [colors]
+# name = "my-theme"
+# base = "none"
+# bg = "reset"
+# surface = "#1e1e2e"
+# fg = "#cdd6f4"
+# fg_muted = "#a6adc8"
+# fg_dim = "#6c7086"
+# rule = "#45475a"
+# accent = "#89dceb"
+# cpu = "#89b4fa"
+# cpu_sys = "#f38ba8"
+# cpu_iowait = "#fab387"
+# mem_active = "#a6e3a1"
+# mem_cached = "#89dceb"
+# mem_buffers = "#f9e2af"
+# mem_slab = "#cba6f7"
+# mem_zram = "#94e2d5"
+# gpu = "#cba6f7"
+# vram = "#f5c2e7"
+# net_rx = "#a6e3a1"
+# net_tx = "#89b4fa"
+# disk_r = "#94e2d5"
+# disk_w = "#fab387"
+# good = "#a6e3a1"
+# warn = "#f9e2af"
+# crit = "#f38ba8"
+# selection_bg = "#313244"
+# selection_fg = "#cdd6f4""##;
+
+/// All recognized top-level [`FileConfig`] keys (`include`/`include_optional` are stripped earlier).
+const KNOWN_CONFIG_KEYS: &[&str] = &[
+    "theme",
+    "theme_file",
+    "colors",
+    "custom_theme",
+    "interval_ms",
+    "tab",
+    "mirrored",
+    "no_color",
+    "include_fuse",
+    "include_loopback",
+    "history_len",
+];
+
+/// All recognized `[colors]` / `[custom_theme]` keys (must stay 1:1 with [`ColorOverrides`]).
+const KNOWN_COLOR_KEYS: &[&str] = &[
+    "name",
+    "base",
+    "bg",
+    "surface",
+    "fg",
+    "fg_muted",
+    "fg_dim",
+    "rule",
+    "accent",
+    "cpu",
+    "cpu_sys",
+    "cpu_iowait",
+    "mem_active",
+    "mem_cached",
+    "mem_buffers",
+    "mem_slab",
+    "mem_zram",
+    "gpu",
+    "vram",
+    "net_rx",
+    "net_tx",
+    "disk_r",
+    "disk_w",
+    "good",
+    "warn",
+    "crit",
+    "selection_bg",
+    "selection_fg",
+];
 
 /// Raw TOML configuration schema (all fields optional).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -69,9 +226,366 @@ impl Default for AppConfig {
             no_color: false,
             include_fuse: false,
             include_loopback: false,
-            history_len: 120,
+            history_len: DEFAULT_HISTORY_LEN,
         }
     }
+}
+
+/// Trace entry describing a visited config root or `include` / `include_optional` file.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigIncludeEntry {
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub depth: usize,
+    pub loaded: bool,
+}
+
+/// Loaded file configuration paired with include trace and non-fatal validation warnings.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub source_path: Option<PathBuf>,
+    pub source_exists: bool,
+    pub include_chain: Vec<ConfigIncludeEntry>,
+    pub file: FileConfig,
+    pub warnings: Vec<String>,
+}
+
+/// Effective resolved settings exposed by `--print-config` and `--check-config`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveConfig {
+    pub theme: String,
+    pub theme_preset: String,
+    pub is_custom_theme: bool,
+    pub theme_file: Option<PathBuf>,
+    pub theme_search_dirs: Vec<PathBuf>,
+    pub interval_ms: u64,
+    pub tab: String,
+    pub mirrored: bool,
+    pub no_color: bool,
+    pub include_fuse: bool,
+    pub include_loopback: bool,
+    pub history_len: usize,
+}
+
+/// Complete configuration diagnostic report for `--print-config` and `--check-config`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigReport {
+    pub source_path: Option<PathBuf>,
+    pub source_exists: bool,
+    pub include_chain: Vec<ConfigIncludeEntry>,
+    pub effective: EffectiveConfig,
+    pub warnings: Vec<String>,
+}
+
+/// Returns the fully-commented default `config.toml` template.
+pub fn default_config_content() -> String {
+    let mut out = String::from(DEFAULT_CONFIG_HEADER);
+    for &(_, block) in TOP_LEVEL_KEY_BLOCKS {
+        out.push_str("\n\n");
+        out.push_str(block);
+    }
+    out.push_str("\n\n");
+    out.push_str(DEFAULT_COLORS_BLOCK);
+    out.push('\n');
+    out
+}
+
+fn is_active_table_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let before_comment = trimmed.split('#').next().unwrap_or(trimmed).trim_end();
+    before_comment.ends_with(']')
+}
+
+fn strip_toml_key_prefix<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    if let Some(rest) = s.strip_prefix(key) {
+        return Some(rest);
+    }
+    if let Some(after_q) = s.strip_prefix('"')
+        && let Some(after_key) = after_q.strip_prefix(key)
+        && let Some(rest) = after_key.strip_prefix('"')
+    {
+        return Some(rest);
+    }
+    if let Some(after_q) = s.strip_prefix('\'')
+        && let Some(after_key) = after_q.strip_prefix(key)
+        && let Some(rest) = after_key.strip_prefix('\'')
+    {
+        return Some(rest);
+    }
+    None
+}
+
+fn contains_top_level_key(content: &str, key: &str) -> bool {
+    for line in content.lines() {
+        if is_active_table_header(line) {
+            break;
+        }
+        let trimmed = line.trim();
+        let without_comment = trimmed
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some(rest) = strip_toml_key_prefix(without_comment, key)
+            && rest.trim_start().starts_with('=')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_colors_table(content: &str) -> bool {
+    let mut in_table = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let without_comment = trimmed
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some(after_open) = without_comment.strip_prefix('[') {
+            let inner = after_open.split('#').next().unwrap_or(after_open);
+            let header_key = inner.trim_start();
+            for name in ["colors", "custom_theme"] {
+                if let Some(rest) = strip_toml_key_prefix(header_key, name) {
+                    let after = rest.trim_start();
+                    if after.starts_with(']') || after.starts_with('.') {
+                        return true;
+                    }
+                }
+            }
+        }
+        if is_active_table_header(line) {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            for name in ["colors", "custom_theme"] {
+                if let Some(rest) = strip_toml_key_prefix(without_comment, name) {
+                    let after = rest.trim_start();
+                    if after.starts_with('=') || after.starts_with('.') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inserts commented default blocks for any config options missing from `existing`.
+///
+/// Missing top-level keys are placed before the first active `[table]` header (so uncommented
+/// keys always parse as top-level settings rather than inside `[colors]` / `[custom_theme]`).
+/// Re-running on its own output is always idempotent.
+pub fn merge_defaults(existing: &str) -> (String, Vec<&'static str>) {
+    if existing.trim().is_empty() {
+        let mut added: Vec<&'static str> = TOP_LEVEL_KEY_BLOCKS.iter().map(|&(k, _)| k).collect();
+        added.push("colors");
+        return (default_config_content(), added);
+    }
+
+    let missing_top: Vec<(&'static str, &'static str)> = TOP_LEVEL_KEY_BLOCKS
+        .iter()
+        .copied()
+        .filter(|&(key, _)| !contains_top_level_key(existing, key))
+        .collect();
+    let missing_colors = !contains_colors_table(existing);
+
+    let mut additions: Vec<&'static str> = missing_top.iter().map(|&(k, _)| k).collect();
+    if missing_colors {
+        additions.push("colors");
+    }
+
+    if additions.is_empty() {
+        let mut normalized = existing.trim_end().to_string();
+        if !normalized.is_empty() {
+            normalized.push('\n');
+        }
+        return (normalized, additions);
+    }
+
+    let lines: Vec<&str> = existing.lines().collect();
+    let first_table_idx = lines.iter().position(|line| is_active_table_header(line));
+
+    let mut out = String::new();
+    let push_blocks = |buf: &mut String, blocks: &[(&'static str, &'static str)]| {
+        for &(_, block) in blocks {
+            if !buf.is_empty() {
+                buf.push_str("\n\n");
+            }
+            buf.push_str(block);
+        }
+    };
+
+    if let Some(split) = first_table_idx {
+        let before = lines[..split].join("\n");
+        let after = lines[split..].join("\n");
+        let before_trimmed = before.trim_end();
+        if !before_trimmed.is_empty() {
+            out.push_str(before_trimmed);
+        }
+        if !missing_top.is_empty() {
+            push_blocks(&mut out, &missing_top);
+        }
+        let after_trimmed = after.trim_end();
+        if !after_trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(after_trimmed);
+        }
+    } else {
+        let trimmed = existing.trim_end();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+        }
+        if !missing_top.is_empty() {
+            push_blocks(&mut out, &missing_top);
+        }
+    }
+
+    if missing_colors {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(DEFAULT_COLORS_BLOCK);
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, additions)
+}
+
+fn resolve_target_config_path(
+    target: Option<&Path>,
+    explicit_config: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(path) = target {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(path) = explicit_config {
+        return Ok(path.to_path_buf());
+    }
+    default_config_path().ok_or_else(|| {
+        anyhow::anyhow!("could not determine default config directory; pass an explicit PATH")
+    })
+}
+
+/// Writes [`default_config_content`] to `target`, `explicit_config`, or the default config path.
+pub fn write_default_config(
+    target: Option<&Path>,
+    explicit_config: Option<&Path>,
+) -> Result<PathBuf> {
+    let path = resolve_target_config_path(target, explicit_config)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    fs::write(&path, default_config_content())
+        .with_context(|| format!("failed to write config {}", path.display()))?;
+    Ok(path)
+}
+
+/// Merges missing commented default options into `explicit_config` or the default config file.
+///
+/// Returns `(path, created_new, additions)`.
+pub fn merge_config_file(
+    explicit_config: Option<&Path>,
+) -> Result<(PathBuf, bool, Vec<&'static str>)> {
+    let path = resolve_target_config_path(None, explicit_config)?;
+    if !path.exists() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        fs::write(&path, default_config_content())
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        let added = TOP_LEVEL_KEY_BLOCKS
+            .iter()
+            .map(|&(k, _)| k)
+            .chain(std::iter::once("colors"))
+            .collect();
+        return Ok((path, true, added));
+    }
+    let existing = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read config {}", path.display()))?;
+    let (updated, additions) = merge_defaults(&existing);
+    if !additions.is_empty() {
+        fs::write(&path, updated)
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+    }
+    Ok((path, false, additions))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn closest_match<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let lower = needle.to_ascii_lowercase();
+    let max_dist = (lower.len() / 2).clamp(1, 3);
+    candidates
+        .iter()
+        .copied()
+        .map(|cand| (cand, edit_distance(&lower, cand)))
+        .filter(|&(_, dist)| dist <= max_dist)
+        .min_by_key(|&(_, dist)| dist)
+        .map(|(cand, _)| cand)
+}
+
+/// Returns non-fatal warnings for unrecognized top-level or `[colors]` / `[custom_theme]` keys.
+pub fn unknown_key_warnings(table: &toml::Table) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (key, value) in table {
+        if !KNOWN_CONFIG_KEYS.contains(&key.as_str()) {
+            let msg = if let Some(suggestion) = closest_match(key, KNOWN_CONFIG_KEYS) {
+                format!("warning: unknown config key \"{key}\" (did you mean '{suggestion}'?)")
+            } else {
+                format!(
+                    "warning: unknown config key \"{key}\" (run `tach --generate-config` to see valid keys)"
+                )
+            };
+            warnings.push(msg);
+        } else if (key == "colors" || key == "custom_theme")
+            && let Some(sub) = value.as_table()
+        {
+            for subkey in sub.keys() {
+                if !KNOWN_COLOR_KEYS.contains(&subkey.as_str()) {
+                    let msg = if let Some(suggestion) = closest_match(subkey, KNOWN_COLOR_KEYS) {
+                        format!(
+                            "warning: unknown [{key}] key \"{subkey}\" (did you mean '{suggestion}'?)"
+                        )
+                    } else {
+                        format!(
+                            "warning: unknown [{key}] key \"{subkey}\" (valid keys: {})",
+                            KNOWN_COLOR_KEYS.join(", ")
+                        )
+                    };
+                    warnings.push(msg);
+                }
+            }
+        }
+    }
+    warnings
 }
 
 /// Returns the default platform config path (`$XDG_CONFIG_HOME/tach/config.toml`).
@@ -84,22 +598,50 @@ pub fn default_themes_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("tach").join("themes"))
 }
 
-/// Loads an optional TOML config file (resolving `include` / `include_optional`); missing default
-/// files return `FileConfig::default()`.
-pub fn load_file_config(explicit: Option<&Path>) -> Result<FileConfig> {
-    let path = match explicit {
-        Some(p) => p.to_path_buf(),
+/// Loads an optional TOML config file (resolving `include` / `include_optional`) along with its
+/// include trace and non-fatal unknown-key warnings.
+pub fn load_file_config_with_diagnostics(explicit: Option<&Path>) -> Result<LoadedConfig> {
+    let (path, exists) = match explicit {
+        Some(p) => (p.to_path_buf(), true),
         None => match default_config_path() {
-            Some(p) if p.exists() => p,
-            _ => return Ok(FileConfig::default()),
+            Some(p) if p.exists() => (p, true),
+            other => {
+                return Ok(LoadedConfig {
+                    source_path: other,
+                    source_exists: false,
+                    include_chain: Vec::new(),
+                    file: FileConfig::default(),
+                    warnings: Vec::new(),
+                });
+            }
         },
     };
     let mut visiting = HashSet::new();
-    let table = load_toml_table(&path, 0, false, &mut visiting)?
+    let mut trace = Vec::new();
+    let table = load_toml_table(&path, 0, false, "root", &mut visiting, &mut trace)?
         .expect("required root config load always yields a table");
-    table
+    let warnings = unknown_key_warnings(&table);
+    ensure!(
+        !(table.contains_key("colors") && table.contains_key("custom_theme")),
+        "failed to parse TOML config {}: both [colors] and [custom_theme] are set ([custom_theme] is an alias for [colors]; keep only one)",
+        path.display()
+    );
+    let file = table
         .try_into::<FileConfig>()
-        .with_context(|| format!("failed to parse TOML config {}", path.display()))
+        .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+    Ok(LoadedConfig {
+        source_path: Some(path),
+        source_exists: exists,
+        include_chain: trace,
+        file,
+        warnings,
+    })
+}
+
+/// Loads an optional TOML config file (resolving `include` / `include_optional`); missing default
+/// files return `FileConfig::default()`.
+pub fn load_file_config(explicit: Option<&Path>) -> Result<FileConfig> {
+    load_file_config_with_diagnostics(explicit).map(|loaded| loaded.file)
 }
 
 /// Loads a standalone TOML theme file (either flat color keys or a `[colors]` / `[custom_theme]` table).
@@ -142,12 +684,9 @@ pub fn load_external_theme_file(path: &Path) -> Result<(ColorOverrides, Option<S
     Ok((overrides, stem))
 }
 
-/// Resolves runtime configuration from defaults, config file, `NO_COLOR`, and CLI flags.
-pub fn resolve_config(cli: &Cli) -> Result<AppConfig> {
-    let file = load_file_config(cli.config.as_deref())?;
-    let env_no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+fn collect_themes_dirs(explicit_config: Option<&Path>) -> Vec<PathBuf> {
     let mut themes_dirs = Vec::new();
-    if let Some(cfg_path) = cli.config.as_deref()
+    if let Some(cfg_path) = explicit_config
         && let Some(parent) = cfg_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -156,7 +695,167 @@ pub fn resolve_config(cli: &Cli) -> Result<AppConfig> {
     if let Some(default_dir) = default_themes_dir() {
         themes_dirs.push(default_dir);
     }
+    themes_dirs
+}
+
+fn tab_name(index: usize) -> &'static str {
+    match index {
+        0 => "overview",
+        1 => "cpu",
+        2 => "gpu",
+        3 => "io",
+        4 => "processes",
+        5 => "sensors",
+        _ => "overview",
+    }
+}
+
+/// Resolves runtime configuration from defaults, config file, `NO_COLOR`, and CLI flags.
+pub fn resolve_config(cli: &Cli) -> Result<AppConfig> {
+    let file = load_file_config(cli.config.as_deref())?;
+    let env_no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let themes_dirs = collect_themes_dirs(cli.config.as_deref());
     merge_config(file, cli, env_no_color, &themes_dirs)
+}
+
+/// Builds a diagnostic [`ConfigReport`] for `--print-config` and `--check-config`.
+pub fn build_config_report(cli: &Cli, env_no_color: bool) -> Result<ConfigReport> {
+    let loaded = load_file_config_with_diagnostics(cli.config.as_deref())?;
+    let mut warnings = loaded.warnings.clone();
+    if let Some(raw_tab) = loaded.file.tab.as_deref()
+        && parse_tab_name(raw_tab).is_none()
+    {
+        warnings.push(format!(
+            "warning: unrecognized tab {raw_tab:?} (expected overview, cpu, gpu, io, processes, sensors, or 1..6)"
+        ));
+    }
+    if let Some(ms) = loaded.file.interval_ms
+        && !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&ms)
+    {
+        let clamped = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+        warnings.push(format!(
+            "warning: interval_ms {ms} is outside {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} (clamped to {clamped})"
+        ));
+    }
+    if let Some(ms) = cli.interval
+        && !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&ms)
+    {
+        let clamped = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+        warnings.push(format!(
+            "warning: --interval {ms} is outside {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} (clamped to {clamped})"
+        ));
+    }
+    if let Some(len) = loaded.file.history_len
+        && !(MIN_HISTORY_LEN..=MAX_HISTORY_LEN).contains(&len)
+    {
+        let clamped = len.clamp(MIN_HISTORY_LEN, MAX_HISTORY_LEN);
+        warnings.push(format!(
+            "warning: history_len {len} is outside {MIN_HISTORY_LEN}..={MAX_HISTORY_LEN} (clamped to {clamped})"
+        ));
+    }
+    let themes_dirs = collect_themes_dirs(cli.config.as_deref());
+    let merged = merge_config(loaded.file.clone(), cli, env_no_color, &themes_dirs)?;
+    let effective = EffectiveConfig {
+        theme: merged.resolved_theme.display_name().to_string(),
+        theme_preset: merged.theme.name().to_string(),
+        is_custom_theme: merged.custom_theme.is_some(),
+        theme_file: loaded.file.theme_file,
+        theme_search_dirs: themes_dirs,
+        interval_ms: merged.interval_ms,
+        tab: tab_name(merged.initial_tab).to_string(),
+        mirrored: merged.mirrored,
+        no_color: merged.no_color,
+        include_fuse: merged.include_fuse,
+        include_loopback: merged.include_loopback,
+        history_len: merged.history_len,
+    };
+    Ok(ConfigReport {
+        source_path: loaded.source_path,
+        source_exists: loaded.source_exists,
+        include_chain: loaded.include_chain,
+        effective,
+        warnings,
+    })
+}
+
+/// Renders a human-readable multi-section diagnostic report for `--print-config`.
+pub fn format_config_report_text(report: &ConfigReport) -> String {
+    let mut out = String::new();
+    match &report.source_path {
+        Some(path) if report.source_exists => {
+            let _ = writeln!(out, "Config file: {} (loaded)", path.display());
+        }
+        Some(path) => {
+            let _ = writeln!(
+                out,
+                "Config file: {} (not found; using defaults)",
+                path.display()
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Config file: none (using defaults)");
+        }
+    }
+
+    if !report.include_chain.is_empty() {
+        out.push_str("\nInclude chain:\n");
+        for entry in &report.include_chain {
+            let indent = "  ".repeat(entry.depth);
+            let status = if entry.loaded {
+                "loaded"
+            } else {
+                "skipped (missing)"
+            };
+            let _ = writeln!(
+                out,
+                "  {indent}[{}] {} ({})",
+                entry.kind,
+                entry.path.display(),
+                status
+            );
+        }
+    }
+
+    let eff = &report.effective;
+    out.push_str("\nEffective settings:\n");
+    let _ = writeln!(
+        out,
+        "  theme:            {} (preset: {}{})",
+        eff.theme,
+        eff.theme_preset,
+        if eff.is_custom_theme { ", custom" } else { "" }
+    );
+    if let Some(ref tf) = eff.theme_file {
+        let _ = writeln!(out, "  theme_file:       {}", tf.display());
+    }
+    if !eff.theme_search_dirs.is_empty() {
+        out.push_str("  theme_dirs:\n");
+        for dir in &eff.theme_search_dirs {
+            let _ = writeln!(out, "    - {}", dir.display());
+        }
+    }
+    let _ = writeln!(out, "  interval_ms:      {}", eff.interval_ms);
+    let _ = writeln!(out, "  tab:              {}", eff.tab);
+    let _ = writeln!(out, "  mirrored:         {}", eff.mirrored);
+    let _ = writeln!(out, "  no_color:         {}", eff.no_color);
+    let _ = writeln!(out, "  include_fuse:     {}", eff.include_fuse);
+    let _ = writeln!(out, "  include_loopback: {}", eff.include_loopback);
+    let _ = writeln!(out, "  history_len:      {}", eff.history_len);
+
+    out.push_str("\nWarnings:\n");
+    if report.warnings.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for warning in &report.warnings {
+            let _ = writeln!(out, "  {warning}");
+        }
+    }
+    out
+}
+
+/// Serializes `report` as pretty-printed JSON for `--print-config --json` / `--check-config --json`.
+pub fn format_config_report_json(report: &ConfigReport) -> Result<String> {
+    serde_json::to_string_pretty(report).context("failed to serialize config report as JSON")
 }
 
 fn parse_tab_name(s: &str) -> Option<TabArg> {
@@ -392,7 +1091,7 @@ pub fn merge_config(
         cfg.include_loopback = l;
     }
     if let Some(len) = file.history_len {
-        cfg.history_len = len.clamp(30, 600);
+        cfg.history_len = len.clamp(MIN_HISTORY_LEN, MAX_HISTORY_LEN);
     }
 
     if let Some(ms) = cli.interval {
@@ -427,7 +1126,9 @@ fn load_toml_table(
     path: &Path,
     depth: usize,
     optional: bool,
+    kind: &'static str,
     visiting: &mut HashSet<PathBuf>,
+    trace: &mut Vec<ConfigIncludeEntry>,
 ) -> Result<Option<toml::Table>> {
     ensure!(
         depth <= MAX_INCLUDE_DEPTH,
@@ -444,8 +1145,20 @@ fn load_toml_table(
 
     let Some(contents) = read_config_bytes(path, optional)? else {
         visiting.remove(&identity);
+        trace.push(ConfigIncludeEntry {
+            path: path.to_path_buf(),
+            kind,
+            depth,
+            loaded: false,
+        });
         return Ok(None);
     };
+    trace.push(ConfigIncludeEntry {
+        path: path.to_path_buf(),
+        kind,
+        depth,
+        loaded: true,
+    });
     let mut table: toml::Table = toml::from_str(&contents)
         .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
 
@@ -455,13 +1168,20 @@ fn load_toml_table(
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     for inc in include_paths {
         let resolved = resolve_path_with_tilde(parent, &inc);
-        let included = load_toml_table(&resolved, depth + 1, false, visiting)?
+        let included = load_toml_table(&resolved, depth + 1, false, "include", visiting, trace)?
             .expect("required include always yields a table");
         deep_merge_table(&mut merged, included);
     }
     for inc in optional_paths {
         let resolved = resolve_path_with_tilde(parent, &inc);
-        if let Some(included) = load_toml_table(&resolved, depth + 1, true, visiting)? {
+        if let Some(included) = load_toml_table(
+            &resolved,
+            depth + 1,
+            true,
+            "include_optional",
+            visiting,
+            trace,
+        )? {
             deep_merge_table(&mut merged, included);
         }
     }
@@ -800,5 +1520,237 @@ mod tests {
         ] {
             assert_eq!(parse_tab_name(name), Some(TabArg::Io), "tab alias {name}");
         }
+    }
+
+    #[test]
+    fn default_config_template_parses_and_merge_is_idempotent() {
+        let default_text = default_config_content();
+        let parsed: FileConfig =
+            toml::from_str(&default_text).expect("default config template must be valid TOML");
+        assert!(parsed.theme.is_none());
+        let (merged, added) = merge_defaults(&default_text);
+        assert!(
+            added.is_empty(),
+            "merge_defaults on default template should add nothing, got {added:?}"
+        );
+        assert_eq!(merged, default_text);
+    }
+
+    #[test]
+    fn merge_defaults_places_top_level_keys_before_active_table_and_honors_custom_theme() {
+        let existing = "theme = \"nord\"\n\n[colors]\naccent = \"#88c0d0\"\n";
+        let (merged, added) = merge_defaults(existing);
+        assert!(added.contains(&"interval_ms"));
+        assert!(!added.contains(&"theme"));
+        assert!(!added.contains(&"colors"));
+
+        let interval_pos = merged
+            .find("# interval_ms = 1000")
+            .expect("interval_ms block inserted");
+        let colors_pos = merged
+            .find("\n[colors]")
+            .expect("active [colors] header preserved");
+        assert!(
+            interval_pos < colors_pos,
+            "missing top-level keys must be placed above active [colors]:\n{merged}"
+        );
+
+        let uncommented = merged.replace("# interval_ms = 1000", "interval_ms = 1000");
+        let parsed: FileConfig =
+            toml::from_str(&uncommented).expect("uncommented merged config must parse cleanly");
+        assert_eq!(parsed.interval_ms, Some(1000));
+        assert_eq!(
+            parsed.colors.as_ref().and_then(|c| c.accent.as_deref()),
+            Some("#88c0d0")
+        );
+
+        let (_merged_again, added_again) = merge_defaults(&merged);
+        assert!(added_again.is_empty(), "merge must be idempotent");
+
+        let with_alias = "theme = \"custom\"\n\n[custom_theme]\naccent = \"#112233\"\n";
+        let (_alias_merged, alias_added) = merge_defaults(with_alias);
+        assert!(!alias_added.contains(&"colors"));
+    }
+
+    #[test]
+    fn merge_defaults_handles_commented_headers_quoted_keys_and_alternate_color_tables() {
+        // README-style snippet with commented `# [colors]` block and no active table header.
+        let readme_snippet = "include_optional = \"~/.config/tach/themes/noctalia.toml\"\ntheme = \"none\"\n\n# [colors]\n# accent = \"#89b4fa\"\n# bg = \"reset\"\n";
+        let (merged1, added1) = merge_defaults(readme_snippet);
+        assert!(!added1.is_empty());
+        assert!(!added1.contains(&"colors"));
+        assert!(!added1.contains(&"theme"));
+        assert!(!added1.contains(&"include_optional"));
+        let (merged2, added2) = merge_defaults(&merged1);
+        assert!(
+            added2.is_empty(),
+            "second merge on commented # [colors] must be idempotent, got {added2:?}"
+        );
+        assert_eq!(merged2, merged1);
+
+        // Removing a single commented block from default_config_content() and merging twice.
+        let default_text = default_config_content();
+        let trimmed = default_text.replace("# mirrored = true\n", "");
+        let (restored1, added_r1) = merge_defaults(&trimmed);
+        assert_eq!(added_r1, vec!["mirrored"]);
+        let (restored2, added_r2) = merge_defaults(&restored1);
+        assert!(added_r2.is_empty(), "second merge must be idempotent");
+        assert_eq!(restored2, restored1);
+
+        // Active table header with inline comment.
+        let inline_hdr = "theme = \"nord\"\n\n[colors] # custom overrides\naccent = \"#88c0d0\"\n";
+        let (hdr1, hdr_added1) = merge_defaults(inline_hdr);
+        let interval_pos = hdr1
+            .find("# interval_ms = 1000")
+            .expect("interval_ms block inserted");
+        let colors_pos = hdr1
+            .find("\n[colors] # custom overrides")
+            .expect("active [colors] header preserved");
+        assert!(
+            interval_pos < colors_pos,
+            "missing top-level keys must precede [colors] # comment:\n{hdr1}"
+        );
+        let parsed: FileConfig =
+            toml::from_str(&hdr1.replace("# interval_ms = 1000", "interval_ms = 1000"))
+                .expect("uncommented merged config must parse cleanly");
+        assert_eq!(parsed.interval_ms, Some(1000));
+        assert!(hdr_added1.contains(&"interval_ms"));
+        let (_hdr2, hdr_added2) = merge_defaults(&hdr1);
+        assert!(hdr_added2.is_empty(), "second merge must be idempotent");
+
+        // Quoted top-level keys are detected.
+        let quoted = "\"interval_ms\" = 500\n'tab' = \"cpu\"\n";
+        let (_q_merged, q_added) = merge_defaults(quoted);
+        assert!(!q_added.contains(&"interval_ms"), "quoted interval_ms");
+        assert!(!q_added.contains(&"tab"), "single-quoted tab");
+
+        // Inline, dotted, and quoted color tables suppress appending `[colors]`.
+        for snippet in [
+            "colors = { accent = \"#89b4fa\" }\n",
+            "custom_theme = { bg = \"reset\" }\n",
+            "colors.accent = \"#89b4fa\"\n",
+            "\"colors\".accent = \"#89b4fa\"\n",
+            "[\"colors\"]\naccent = \"#89b4fa\"\n",
+        ] {
+            let (_m, a) = merge_defaults(snippet);
+            assert!(
+                !a.contains(&"colors"),
+                "expected colors table detected in {snippet:?}, got {a:?}"
+            );
+        }
+
+        // Unrelated table with `colors` prefix does not suppress `[colors]`.
+        let (_extra_m, extra_a) = merge_defaults("[colors_extra]\nfoo = 1\n");
+        assert!(extra_a.contains(&"colors"));
+    }
+
+    #[test]
+    fn unknown_key_warnings_and_config_report_catch_typos_and_range_issues() {
+        let tbl: toml::Table = toml::from_str(
+            "intervl_ms = 500\nunknown_flag = true\n[colors]\nacent = \"#ffffff\"\n",
+        )
+        .unwrap();
+        let warnings = unknown_key_warnings(&tbl);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("intervl_ms") && w.contains("interval_ms")),
+            "expected typo suggestion for intervl_ms: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("unknown_flag")),
+            "expected warning for unknown_flag: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("acent") && w.contains("accent")),
+            "expected typo suggestion for acent: {warnings:?}"
+        );
+
+        let dir = temp_test_dir("report");
+        let both_path = dir.join("both.toml");
+        fs::write(
+            &both_path,
+            "[colors]\naccent = \"#111111\"\n[custom_theme]\ngpu = \"#222222\"\n",
+        )
+        .unwrap();
+        let both_err = load_file_config_with_diagnostics(Some(&both_path))
+            .expect_err("both [colors] and [custom_theme] must error")
+            .to_string();
+        assert!(
+            both_err.contains("both [colors] and [custom_theme] are set"),
+            "unexpected error: {both_err}"
+        );
+
+        let inc = dir.join("base.toml");
+        fs::write(&inc, "mirrored = false\n").unwrap();
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "include = \"base.toml\"\ninclude_optional = \"absent.toml\"\ntab = \"bogus\"\ninterval_ms = 50\nhistory_len = 5\n",
+        )
+        .unwrap();
+        let cli = Cli::parse_from(["tach", "--config", main.to_str().unwrap()]);
+        let report = build_config_report(&cli, false).expect("report builds");
+        assert!(report.source_exists);
+        assert_eq!(report.include_chain.len(), 3);
+        assert!(report.include_chain[0].loaded);
+        assert!(report.include_chain[1].loaded);
+        assert!(!report.include_chain[2].loaded);
+        assert_eq!(report.effective.interval_ms, MIN_INTERVAL_MS);
+        assert_eq!(report.effective.history_len, MIN_HISTORY_LEN);
+        assert!(!report.effective.mirrored);
+        assert!(report.warnings.iter().any(|w| w.contains("bogus")));
+        assert!(report.warnings.iter().any(|w| w.contains("interval_ms")));
+        assert!(report.warnings.iter().any(|w| w.contains("history_len")));
+
+        let cli_bad_interval = Cli::parse_from([
+            "tach",
+            "--config",
+            main.to_str().unwrap(),
+            "--interval",
+            "50",
+        ]);
+        let bad_report = build_config_report(&cli_bad_interval, false).expect("report builds");
+        assert_eq!(bad_report.effective.interval_ms, MIN_INTERVAL_MS);
+        assert!(
+            bad_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("--interval") && w.contains("50")),
+            "expected CLI --interval warning: {:?}",
+            bad_report.warnings
+        );
+
+        let text = format_config_report_text(&report);
+        assert!(text.contains("Config file:"));
+        assert!(text.contains("Include chain:"));
+        assert!(text.contains("Effective settings:"));
+        assert!(text.contains("Warnings:"));
+
+        let json_str = format_config_report_json(&report).expect("json report");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed_json["effective"]["interval_ms"], MIN_INTERVAL_MS);
+
+        // Missing explicit config fails loudly.
+        let missing_cli =
+            Cli::parse_from(["tach", "--config", dir.join("nope.toml").to_str().unwrap()]);
+        assert!(build_config_report(&missing_cli, false).is_err());
+
+        // Write + merge round-trip.
+        let written_path = dir.join("nested").join("tach.toml");
+        let out = write_default_config(Some(&written_path), None).unwrap();
+        assert_eq!(out, written_path);
+        let (_, created, adds) = merge_config_file(Some(&written_path)).unwrap();
+        assert!(!created);
+        assert!(adds.is_empty());
+
+        let fresh_path = dir.join("created.toml");
+        let (_, created_new, fresh_adds) = merge_config_file(Some(&fresh_path)).unwrap();
+        assert!(created_new);
+        assert!(!fresh_adds.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

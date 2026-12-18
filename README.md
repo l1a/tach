@@ -1,4 +1,4 @@
-# tach
+# <img src="assets/tach.svg" alt="tach icon" width="28" height="28" valign="middle"> tach
 
 **tach** is a pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars.
 
@@ -6,7 +6,7 @@ Combining `btop`-class system depth with smooth-scrolling 2×4 braille area wave
 
 ## Status
 
-Current `v0.3.5` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.9`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.6` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.9`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
@@ -17,7 +17,8 @@ Current `v0.3.5` release of [tach](https://github.com/l1a/tach), built on publis
 - **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), full column sorting across all visible columns (`PID`, `USER`, `S`, `CPU%`, width-gated `GPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND` via click, `s`/`S`/`<`/`>`/`←`/`→`, `c`/`g`/`M`/`p`/`u`/`U`/`n`/`d`, and `r`/`R` to reverse — works in both table and inspector views), full-tab `rustnet`-style Process Inspector (`i`/`Enter`) backed by on-demand `retch_sysinfo::inspect_process` (identity, scheduling/CPU, memory/faults/OOM, disk I/O & FDs/handles, conditional `GPU` card with per-engine bars, lineage & direct-children subtree totals, paths & wrapped command line, 3-row continuity strip, vertical scrollbar + overflow badge, inspector-first `↑`/`↓`/`j`/`k`/`Ctrl-U`/`Ctrl-D`/`PgUp`/`PgDn`/wheel scrolling and `←`/`→`/`[`/`]` process switching), and PID-reuse-safe signaling (`K`/`x`).
 - **Sensors (`6`)**: Grouped thermal readings with sparklines and thresholds, fan RPM glow bars, RAPL/hwmon power draw, and battery telemetry.
 - **Headless modes**: `--json` (single warmed snapshot) and `--jsonl` (streaming NDJSON).
-- **Shell completions & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted) and `man tach` (`man/tach.1`).
+- **Shell completions, desktop integration & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted), Linux `.desktop` entry (`Terminal=true`) with scalable SVG and 256×256 PNG icons packaged across RPM/DEB/AUR/tarballs, and `man tach` (`man/tach.1`).
+- **Config management CLI**: `--generate-config`, `--write-config [PATH]`, `--merge-config`, `--print-config` (supports `--json`), and `--check-config` (exits non-zero on errors or warnings, supports `--json`).
 - **Themes**: `none` (default — inherits terminal default background/foreground with ANSI accents), `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, plus external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, and `NO_COLOR` / `--no-color`.
 
 ## Build & Run
@@ -45,6 +46,17 @@ theme = "none" # fallback when optional include is absent
 # base = "catppuccin-mocha"
 # accent = "#89dceb"
 # bg = "reset"
+```
+
+CLI flags override configuration file values. Manage `config.toml` directly from the CLI:
+
+```sh
+tach --generate-config                 # print fully-commented defaults
+tach --write-config                    # write defaults to default path (or pass PATH)
+tach --merge-config                    # add missing options as comments without losing edits
+tach --print-config                    # inspect include chain, effective settings, and warnings
+tach --print-config --json             # machine-readable resolved configuration report
+tach --check-config                    # validate config (non-zero exit on errors/warnings)
 ```
 
 ## Controls

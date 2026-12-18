@@ -147,6 +147,16 @@ jobs:
           "$bin" --completions powershell > "dist/$name/completions/_tach.ps1"
           "$bin" --completions elvish     > "dist/$name/completions/tach.elv"
           "$bin" --completions nushell    > "dist/$name/completions/tach.nu"
+          case "${{ matrix.suffix }}" in
+            linux-*)
+              mkdir -p "dist/$name/share/applications" \
+                       "dist/$name/share/icons/hicolor/scalable/apps" \
+                       "dist/$name/share/icons/hicolor/256x256/apps"
+              cp assets/tach.desktop "dist/$name/share/applications/"
+              cp assets/tach.svg "dist/$name/share/icons/hicolor/scalable/apps/"
+              cp assets/tach.png "dist/$name/share/icons/hicolor/256x256/apps/"
+              ;;
+          esac
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           rm -rf "dist/$name"
           ls -l dist
@@ -230,6 +240,9 @@ jobs:
             /usr/share/zsh/site-functions/_tach \
             /usr/share/fish/vendor_completions.d/tach.fish \
             /usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            /usr/share/applications/tach.desktop \
+            /usr/share/icons/hicolor/scalable/apps/tach.svg \
+            /usr/share/icons/hicolor/256x256/apps/tach.png \
             /usr/share/licenses/tach/LICENSE \
             /usr/share/doc/tach/README.md; do
             grep -qx "$f" /tmp/rpm-files.txt || { echo "::error::RPM missing $f"; exit 1; }
@@ -314,6 +327,9 @@ jobs:
             ./usr/share/zsh/vendor-completions/_tach \
             ./usr/share/fish/vendor_completions.d/tach.fish \
             ./usr/share/nushell/vendor/autoload/50tach-completions.nu \
+            ./usr/share/applications/tach.desktop \
+            ./usr/share/icons/hicolor/scalable/apps/tach.svg \
+            ./usr/share/icons/hicolor/256x256/apps/tach.png \
             ./usr/share/doc/tach/copyright \
             ./usr/share/doc/tach/README.md \
             ./usr/share/doc/tach/changelog.Debian.gz; do

@@ -30,6 +30,7 @@ ExclusiveArch:  x86_64 aarch64
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  gcc
+Requires:       hicolor-icon-theme
 
 %description
 tach is a pure-Rust terminal system monitor combining btop-class system depth
@@ -54,6 +55,9 @@ cargo build --release --locked
 install -Dpm0755 target/release/tach %{buildroot}%{_bindir}/tach
 install -Dpm0644 man/tach.1 %{buildroot}%{_mandir}/man1/tach.1
 install -Dpm0644 README.md %{buildroot}%{_pkgdocdir}/README.md
+install -Dpm0644 assets/tach.desktop %{buildroot}%{_datadir}/applications/tach.desktop
+install -Dpm0644 assets/tach.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/tach.svg
+install -Dpm0644 assets/tach.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/tach.png
 
 install -d %{buildroot}%{bash_completions_dir}
 install -d %{buildroot}%{zsh_completions_dir}
@@ -81,6 +85,9 @@ cargo test --release --locked
 %dir %{_datadir}/nushell/vendor
 %dir %{nushell_completions_dir}
 %{nushell_completions_dir}/50tach-completions.nu
+%{_datadir}/applications/tach.desktop
+%{_datadir}/icons/hicolor/scalable/apps/tach.svg
+%{_datadir}/icons/hicolor/256x256/apps/tach.png
 
 %changelog
 @CHANGELOG@
