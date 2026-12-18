@@ -400,10 +400,7 @@ fn visible_root_ancestor(
         chain.push(proc.ppid);
         cur = proc.ppid;
     }
-    chain
-        .into_iter()
-        .rev()
-        .find(|pid| visible_pids.contains(pid))
+    chain.into_iter().find(|pid| visible_pids.contains(pid))
 }
 
 /// Unfolds every ancestor along `target_pid`'s parent chain (cycle-safe) so it becomes visible.
@@ -3979,6 +3976,32 @@ mod tests {
             &theme,
         );
         assert_eq!(flt_ui.selected, 1);
+
+        // Partial collapse (root 1 expanded, parent 10 collapsed) snaps hidden child 12 to 10, not 1.
+        let mut part_ui = ProcessUiState {
+            tree_view: true,
+            selected: 0,
+            selected_pid: Some(12),
+            ..Default::default()
+        };
+        part_ui.collapsed_pids.insert(10);
+        let mut part_buf = Buffer::empty(Rect::new(0, 0, 80, 10));
+        render(
+            &mut part_buf,
+            Rect::new(0, 0, 80, 10),
+            &procs,
+            &[],
+            None,
+            None,
+            None,
+            &InspectedEnv::Closed,
+            None,
+            &mut part_ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        assert_eq!(part_ui.selected_pid, Some(10));
 
         // expand_ancestors unfolds collapsed parent chain (cycle-safe) so GPU-tab jump reveals target.
         let mut exp_ui = ProcessUiState {
