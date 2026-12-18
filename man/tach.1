@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.6" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.7" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -185,7 +185,11 @@ Reverse sort direction (works in both table and inspector views)\.
 .RE
 \fB`\f[CR]i\fP`, `\f[CR]Enter\fP`\fP
 .RS
-Toggle the full\-tab process detail inspector (`\f[CR]Esc\fP`, `\f[CR]i\fP`, or `\f[CR]Enter\fP` closes it; `\f[CR]Enter\fP` on `\f[CR]Overview\fP` or `\f[CR]CPU\fP` jumps to `\f[CR]Processes\fP`)\.
+Toggle the full\-tab process detail inspector (`\f[CR]Esc\fP`, `\f[CR]i\fP`, or `\f[CR]Enter\fP` closes it; `\f[CR]Enter\fP` on `\f[CR]Overview\fP` or `\f[CR]CPU\fP` jumps to `\f[CR]Processes\fP`)\. Displays identity, scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, conditional `\f[CR]GPU\fP` and `\f[CR]Network & Sockets\fP` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `\f[CR]Environment\fP` prompt\.
+.RE
+\fB`\f[CR]e\fP`, `\f[CR]v\fP`\fP
+.RS
+Inside the Process Inspector, `\f[CR]e\fP` toggles the on\-demand environment viewer (fetched once per open via PID\-reuse\-safe `\f[CR]inspect_process_env\fP`, never polled automatically or emitted in `\f[CR]\-\-json\fP`/`\f[CR]\-\-jsonl\fP`, and automatically cleared on close, tab switch, or process switch)\. Sensitive values are masked by default; `\f[CR]v\fP` toggles revealing or re\-masking them\.
 .RE
 \fB`\f[CR]K\fP`, `\f[CR]x\fP`\fP
 .RS

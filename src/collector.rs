@@ -11,10 +11,19 @@ use std::time::{Duration, Instant};
 
 use retch_sysinfo::{
     GpuLiveSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, ProcessDetail,
-    StaticHardware, inspect_process,
+    ProcessEnvVar, StaticHardware, inspect_process, inspect_process_env,
 };
 
 use crate::history::{GraphScroll, TelemetryHistory};
+
+/// On-demand environment variable fetch state for the currently inspected process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum InspectedEnv {
+    #[default]
+    Closed,
+    Unavailable,
+    Loaded(Vec<ProcessEnvVar>),
+}
 
 /// Immutable telemetry state published atomically to the UI thread on each sample tick.
 #[derive(Debug)]
@@ -29,6 +38,8 @@ pub struct TelemetryState {
     pub paused: bool,
     pub inspected_target: Option<(u32, u64)>,
     pub inspected_detail: Option<ProcessDetail>,
+    pub inspected_env_target: Option<(u32, u64)>,
+    pub inspected_env: InspectedEnv,
 }
 
 /// Control messages sent from the UI thread to the background collector.
@@ -39,6 +50,7 @@ pub enum CollectorCommand {
     ForceRefresh,
     SetActiveTab(usize),
     SetInspectTarget(Option<(u32, u64)>),
+    SetEnvTarget(Option<(u32, u64)>),
     Shutdown,
 }
 
@@ -87,6 +99,8 @@ impl CollectorHandle {
                     paused: false,
                     inspected_target: None,
                     inspected_detail: None,
+                    inspected_env_target: None,
+                    inspected_env: InspectedEnv::Closed,
                 });
                 let shared = Arc::new(Mutex::new(Arc::clone(&initial_state)));
                 let _ = ready_tx.send(Arc::clone(&shared));
@@ -146,6 +160,8 @@ fn collector_loop(
     let mut gpu_empty_grace: HashMap<String, u8> = HashMap::new();
     let mut inspect_target: Option<(u32, u64)> = None;
     let mut inspected_detail: Option<ProcessDetail> = None;
+    let mut env_target: Option<(u32, u64)> = None;
+    let mut inspected_env = InspectedEnv::Closed;
 
     loop {
         let target = if first_warm_pending {
@@ -170,6 +186,8 @@ fn collector_loop(
                     &mut active_tab,
                     &mut inspect_target,
                     &mut inspected_detail,
+                    &mut env_target,
+                    &mut inspected_env,
                     &mut force,
                     &mut scroll,
                     &mut state_changed,
@@ -184,6 +202,8 @@ fn collector_loop(
                         &mut active_tab,
                         &mut inspect_target,
                         &mut inspected_detail,
+                        &mut env_target,
+                        &mut inspected_env,
                         &mut force,
                         &mut scroll,
                         &mut state_changed,
@@ -209,6 +229,8 @@ fn collector_loop(
                 paused,
                 inspect_target,
                 inspected_detail.clone(),
+                env_target,
+                inspected_env.clone(),
             );
         }
 
@@ -249,8 +271,14 @@ fn collector_loop(
         record_history(&mut history, &merged);
         if let Some((pid, start_id)) = inspect_target {
             inspected_detail = inspect_process(pid, Some(start_id));
+            // Do not poll process environment on periodic ticks; only re-read on explicit force refresh.
+            if force && env_target == Some((pid, start_id)) {
+                inspected_env = fetch_sorted_env(pid, start_id);
+            }
         } else {
             inspected_detail = None;
+            env_target = None;
+            inspected_env = InspectedEnv::Closed;
         }
         last_snapshot = merged.clone();
         let sample_time = Instant::now();
@@ -270,9 +298,26 @@ fn collector_loop(
             paused,
             inspected_target: inspect_target,
             inspected_detail: inspected_detail.clone(),
+            inspected_env_target: env_target,
+            inspected_env: inspected_env.clone(),
         });
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         *guard = next;
+    }
+}
+
+fn fetch_sorted_env(pid: u32, start_id: u64) -> InspectedEnv {
+    match inspect_process_env(pid, Some(start_id)) {
+        Some(mut vars) => {
+            vars.sort_by(|a, b| {
+                a.key
+                    .to_ascii_lowercase()
+                    .cmp(&b.key.to_ascii_lowercase())
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            InspectedEnv::Loaded(vars)
+        }
+        None => InspectedEnv::Unavailable,
     }
 }
 
@@ -284,6 +329,8 @@ fn handle_cmd(
     active_tab: &mut usize,
     inspect_target: &mut Option<(u32, u64)>,
     inspected_detail: &mut Option<ProcessDetail>,
+    env_target: &mut Option<(u32, u64)>,
+    inspected_env: &mut InspectedEnv,
     force: &mut bool,
     scroll: &mut GraphScroll,
     state_changed: &mut bool,
@@ -309,6 +356,20 @@ fn handle_cmd(
             if target != *inspect_target {
                 *inspect_target = target;
                 *inspected_detail = target.and_then(|(pid, sid)| inspect_process(pid, Some(sid)));
+                if *env_target != target {
+                    *env_target = None;
+                    *inspected_env = InspectedEnv::Closed;
+                }
+                *state_changed = true;
+            }
+        }
+        CollectorCommand::SetEnvTarget(target) => {
+            if target != *env_target {
+                *env_target = target;
+                *inspected_env = match target {
+                    Some((pid, sid)) => fetch_sorted_env(pid, sid),
+                    None => InspectedEnv::Closed,
+                };
                 *state_changed = true;
             }
         }
@@ -330,6 +391,8 @@ fn publish_state(
     paused: bool,
     inspected_target: Option<(u32, u64)>,
     inspected_detail: Option<ProcessDetail>,
+    inspected_env_target: Option<(u32, u64)>,
+    inspected_env: InspectedEnv,
 ) {
     let next = Arc::new(TelemetryState {
         static_hw: static_hw.clone(),
@@ -342,6 +405,8 @@ fn publish_state(
         paused,
         inspected_target,
         inspected_detail,
+        inspected_env_target,
+        inspected_env,
     });
     *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }

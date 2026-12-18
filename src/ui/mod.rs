@@ -115,6 +115,8 @@ pub fn render_frame(
                 gpus,
                 state.inspected_detail.as_ref(),
                 state.inspected_target,
+                &state.inspected_env,
+                state.inspected_env_target,
                 &mut ui.proc_ui,
                 &mut ui.bar_anims,
                 now,
@@ -212,11 +214,29 @@ pub fn render_frame(
                 ("?", "Help"),
                 ("q", "Quit"),
             ],
+            4 if ui.proc_ui.show_inspector && ui.proc_ui.show_env => &[
+                ("Esc/i", "Close"),
+                ("e", "Hide Env"),
+                (
+                    "v",
+                    if ui.proc_ui.reveal_env_secrets {
+                        "Mask"
+                    } else {
+                        "Reveal"
+                    },
+                ),
+                ("↑/↓", "Scroll"),
+                ("←/→", "Proc"),
+                ("s/r", "Sort"),
+                ("?", "Help"),
+                ("q", "Quit"),
+            ],
             4 if ui.proc_ui.show_inspector => &[
                 ("Esc/i", "Close"),
                 ("↑/↓ j/k", "Scroll"),
                 ("←/→ []", "Proc"),
                 ("s/r", "Sort"),
+                ("e", "Env"),
                 ("K", "Signal"),
                 ("?", "Help"),
                 ("q", "Quit"),
@@ -328,6 +348,8 @@ mod tests {
             paused: false,
             inspected_target: None,
             inspected_detail: None,
+            inspected_env_target: None,
+            inspected_env: crate::collector::InspectedEnv::Closed,
         }
     }
 
@@ -3043,5 +3065,206 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn process_inspector_renders_network_sockets_and_expandable_env_viewer() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut state = sample_state();
+        let proc_item: retch_sysinfo::ProcessSnapshot = serde_json::from_value(serde_json::json!({
+            "pid": 510, "ppid": 1, "uid": 1000, "user": "alice", "name": "netd",
+            "cmdline": "/usr/bin/netd --listen", "state": "Running",
+            "cpu_pct": 4.2, "mem_rss_bytes": 67_108_864, "mem_virt_bytes": 268_435_456,
+            "mem_pct": 0.4, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+            "threads": 3, "nice": 0, "uptime_secs": 300, "start_id": 5100
+        }))
+        .unwrap();
+        state.snapshot.processes = Some(vec![proc_item]);
+
+        let mut detail_with_net = retch_sysinfo::ProcessDetail::default();
+        detail_with_net.pid = 510;
+        detail_with_net.ppid = 1;
+        detail_with_net.start_id = 5100;
+        detail_with_net.env_count = Some(3);
+        detail_with_net.unix_sockets = Some(2);
+        detail_with_net.sockets = serde_json::from_value(serde_json::json!([
+            {
+                "protocol": "Tcp",
+                "local_addr": "0.0.0.0",
+                "local_port": 8080,
+                "remote_addr": null,
+                "remote_port": null,
+                "state": "Listen"
+            },
+            {
+                "protocol": "Tcp6",
+                "local_addr": "::1",
+                "local_port": 5432,
+                "remote_addr": "::1",
+                "remote_port": 49152,
+                "state": "Established"
+            },
+            {
+                "protocol": "Udp",
+                "local_addr": "127.0.0.1",
+                "local_port": 5353,
+                "remote_addr": null,
+                "remote_port": null,
+                "state": "Bound"
+            }
+        ]))
+        .expect("ProcessSocket fixture");
+        state.inspected_target = Some((510, 5100));
+        state.inspected_detail = Some(detail_with_net);
+
+        let draw_text =
+            |w: u16, h: u16, state: &TelemetryState, ui: &mut UiState| -> (String, String) {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| {
+                    let area = f.area();
+                    render_frame(f.buffer_mut(), area, state, ui, &theme, Instant::now());
+                })
+                .unwrap();
+                let buf = term.backend().buffer();
+                let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+                let status: String = (0..w).map(|x| buf[(x, h - 1)].symbol()).collect();
+                (full, status)
+            };
+
+        // 1. Collapsed state shows Network & Sockets card and collapsed Environment prompt.
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.show_inspector = true;
+        let (full, status) = draw_text(120, 40, &state, &mut ui);
+        assert!(
+            full.contains("Network & Sockets"),
+            "missing network heading: {full}"
+        );
+        assert!(
+            full.contains("1 listening · 1 established · 1 UDP · 2 Unix"),
+            "missing summary: {full}"
+        );
+        assert!(
+            full.contains("0.0.0.0:8080"),
+            "missing TCP listen endpoint: {full}"
+        );
+        assert!(
+            full.contains("[::1]:5432 → [::1]:49152"),
+            "missing TCP6 established endpoint: {full}"
+        );
+        assert!(
+            full.contains("127.0.0.1:5353"),
+            "missing UDP bound endpoint: {full}"
+        );
+        assert!(
+            full.contains("Environment") && full.contains("press e to view"),
+            "missing env prompt: {full}"
+        );
+        assert!(
+            status.contains("Env"),
+            "missing Env hint in status bar: {status}"
+        );
+
+        // 2. Expanded env viewer masks secrets by default and shows Hide Env / Reveal hints.
+        let env_vars: Vec<retch_sysinfo::ProcessEnvVar> =
+            serde_json::from_value(serde_json::json!([
+                { "key": "API_TOKEN", "value": "super-secret-value-123" },
+                { "key": "EMPTY_VAR", "value": "" },
+                { "key": "RUST_LOG", "value": "info" }
+            ]))
+            .unwrap();
+        state.inspected_env_target = Some((510, 5100));
+        state.inspected_env = crate::collector::InspectedEnv::Loaded(env_vars);
+        ui.proc_ui.show_env = true;
+        for (w, h) in [(80u16, 24u16), (120u16, 36u16)] {
+            ui.proc_ui.scroll_to_env = true;
+            let (full, status) = draw_text(w, h, &state, &mut ui);
+            assert!(
+                full.contains("API_TOKEN=••••••••"),
+                "secret must be masked at {w}x{h}: {full}"
+            );
+            assert!(
+                !full.contains("super-secret-value-123"),
+                "secret leaked while masked at {w}x{h}"
+            );
+            assert!(
+                full.contains("EMPTY_VAR=(empty)"),
+                "empty var missing at {w}x{h}: {full}"
+            );
+            assert!(
+                full.contains("RUST_LOG=info"),
+                "benign var missing at {w}x{h}: {full}"
+            );
+            assert!(
+                status.contains("Hide Env") && status.contains("Reveal"),
+                "expected Hide Env & Reveal hints at {w}x{h}: {status:?}"
+            );
+        }
+
+        // 3. Reveal toggle exposes secrets and flips status hint to Mask.
+        ui.proc_ui.reveal_env_secrets = true;
+        let (full, status) = draw_text(120, 36, &state, &mut ui);
+        assert!(
+            full.contains("super-secret-value-123"),
+            "secret should show when revealed"
+        );
+        assert!(
+            status.contains("Mask"),
+            "expected Mask hint when revealed: {status:?}"
+        );
+
+        // 4. Stale env target shows loading rather than wrong process env vars,
+        // and preserves `scroll_to_env` until matching data arrives.
+        state.inspected_env_target = Some((999, 9999));
+        ui.proc_ui.scroll_to_env = true;
+        let (full, _) = draw_text(120, 36, &state, &mut ui);
+        assert!(full.contains("loading…") && !full.contains("super-secret-value-123"));
+        assert!(
+            ui.proc_ui.scroll_to_env,
+            "scroll_to_env must wait until env_ready"
+        );
+
+        // Long env key wraps value onto continuation line at 80 cols without dropping characters.
+        let long_env: Vec<retch_sysinfo::ProcessEnvVar> =
+            serde_json::from_value(serde_json::json!([
+                {
+                    "key": "VERY_LONG_APPLICATION_CONFIGURATION_PREFIX_NAME_THAT_EXCEEDS_WIDTH_LIMIT_XYZ",
+                    "value": "tail-value-intact"
+                }
+            ]))
+            .unwrap();
+        state.inspected_env_target = Some((510, 5100));
+        state.inspected_env = crate::collector::InspectedEnv::Loaded(long_env);
+        let (full, _) = draw_text(80, 24, &state, &mut ui);
+        assert!(
+            !ui.proc_ui.scroll_to_env,
+            "scroll_to_env must clear once env_ready"
+        );
+        assert!(
+            full.contains("tail-value-intact"),
+            "long env key must not clip value at 80x24: {full}"
+        );
+
+        // 5. Unavailable state renders cleanly.
+        state.inspected_env_target = Some((510, 5100));
+        state.inspected_env = crate::collector::InspectedEnv::Unavailable;
+        let (full, _) = draw_text(120, 36, &state, &mut ui);
+        assert!(full.contains("Environment unreadable"));
+
+        // 6. Empty sockets and None/0 unix_sockets omit Network & Sockets card cleanly.
+        let mut empty_detail = retch_sysinfo::ProcessDetail::default();
+        empty_detail.pid = 510;
+        empty_detail.start_id = 5100;
+        empty_detail.unix_sockets = Some(0);
+        state.inspected_detail = Some(empty_detail);
+        ui.proc_ui.show_env = false;
+        ui.proc_ui.inspector_scroll = 0;
+        let (full, _) = draw_text(120, 40, &state, &mut ui);
+        assert!(
+            !full.contains("Network & Sockets"),
+            "empty network card should be omitted"
+        );
     }
 }

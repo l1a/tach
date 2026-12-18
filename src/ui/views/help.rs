@@ -49,6 +49,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Open Inspector (also from GPU Processes) or jump from Overview/CPU",
     ),
     (
+        "e / v",
+        "Toggle Process Inspector env viewer / reveal or mask secrets",
+    ),
+    (
         "K / x",
         "Open PID-reuse-safe signal dialog for selected process",
     ),
