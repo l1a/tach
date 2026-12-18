@@ -173,11 +173,15 @@ Move row selection down, up, by half\-page/page, or to top/bottom in the table (
 .RE
 \fB`\f[CR]/\fP`\fP
 .RS
-Enter live filter mode (`\f[CR]Enter\fP` keeps filter, `\f[CR]Esc\fP` clears and exits)\.
+Enter live filter mode (`\f[CR]Enter\fP` keeps filter, `\f[CR]Esc\fP` clears and exits)\. In the process table, supports whitespace\-separated AND tokens, `\f[CR]!\fP` negation, and field prefixes `\f[CR]user:\fP`/`\f[CR]u:\fP`, `\f[CR]pid:\fP`, `\f[CR]state:\fP`/`\f[CR]s:\fP`, and `\f[CR]cmd:\fP`/`\f[CR]name:\fP` (unrecognized `\f[CR]:\fP` tokens match literal text)\. Inside the Process Inspector, filters `\f[CR]Network & Sockets\fP` rows and `\f[CR]Environment\fP` variables (masked secret values are never matched until revealed with `\f[CR]v\fP`)\.
 .RE
 \fB`\f[CR]t\fP`\fP
 .RS
 Toggle between process tree view and flat table view\.
+.RE
+\fB`\f[CR]z\fP`, `\f[CR]Z\fP`\fP
+.RS
+In unfiltered process tree view, `\f[CR]z\fP` collapses or expands the selected parent row's subtree (showing `\f[CR]> \.\.\. [+N]\fP`), and `\f[CR]Z\fP` toggles collapsing or expanding all parent subtrees\.
 .RE
 \fB`\f[CR]s\fP` / `\f[CR]>\fP` (`\f[CR]S\fP` / `\f[CR]<\fP`), `\f[CR]Left\fP` / `\f[CR]Right\fP`\fP
 .RS
@@ -193,11 +197,15 @@ Reverse sort direction (works in both table and inspector views)\.
 .RE
 \fB`\f[CR]i\fP`, `\f[CR]Enter\fP`\fP
 .RS
-Toggle the full\-tab process detail inspector (`\f[CR]Esc\fP`, `\f[CR]i\fP`, or `\f[CR]Enter\fP` closes it; `\f[CR]Enter\fP` on `\f[CR]Overview\fP` or `\f[CR]CPU\fP` jumps to `\f[CR]Processes\fP`)\. Displays identity, scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, conditional `\f[CR]GPU\fP` and `\f[CR]Network & Sockets\fP` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `\f[CR]Environment\fP` prompt\.
+Toggle the full\-tab process detail inspector (`\f[CR]Esc\fP`, `\f[CR]i\fP`, or `\f[CR]Enter\fP` closes it; `\f[CR]Enter\fP` on `\f[CR]Overview\fP` or `\f[CR]CPU\fP` jumps to `\f[CR]Processes\fP`)\. Displays identity (including Linux `\f[CR]Unit\fP` and `\f[CR]Container\fP` badges when present), scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, live per\-process `\f[CR]Trend\fP` sparklines for CPU/RSS/I/O, conditional `\f[CR]GPU\fP` and `\f[CR]Network & Sockets\fP` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `\f[CR]Environment\fP` prompt\.
 .RE
 \fB`\f[CR]e\fP`, `\f[CR]v\fP`\fP
 .RS
 Inside the Process Inspector, `\f[CR]e\fP` toggles the on\-demand environment viewer (fetched once per open via PID\-reuse\-safe `\f[CR]inspect_process_env\fP`, never polled automatically or emitted in `\f[CR]\-\-json\fP`/`\f[CR]\-\-jsonl\fP`, and automatically cleared on close, tab switch, or process switch)\. Sensitive values are masked by default; `\f[CR]v\fP` toggles revealing or re\-masking them\.
+.RE
+\fB`\f[CR]y\fP`, `\f[CR]Y\fP`\fP
+.RS
+Inside the Process Inspector, copy the command line (`\f[CR]y\fP`) or a compact metadata summary (`\f[CR]Y\fP`: PID, name, user, optional unit/container/cwd, and command line; never environment variables) to the system clipboard via an OSC 52 terminal escape sequence\.
 .RE
 \fB`\f[CR]K\fP`, `\f[CR]x\fP`\fP
 .RS

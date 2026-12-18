@@ -49,6 +49,7 @@ pub struct UiState {
     pub bar_anims: BarAnimations,
     pub tab_hitboxes: Vec<TabHitbox>,
     pub toast: Option<(String, Instant)>,
+    pub pending_osc52: Option<String>,
 }
 
 /// Renders one complete frame of `tach` into `buf`.
@@ -133,6 +134,7 @@ pub fn render_frame(
                 gpus,
                 state.inspected_detail.as_ref(),
                 state.inspected_target,
+                Some(&state.inspected_history),
                 &state.inspected_env,
                 state.inspected_env_target,
                 &mut ui.proc_ui,
@@ -165,7 +167,10 @@ pub fn render_frame(
             ("Enter", "Send"),
             ("Esc/q", "Cancel"),
         ]
-    } else if ui.active_tab == 4 && ui.proc_ui.filter_active {
+    } else if ui.active_tab == 4
+        && (ui.proc_ui.filter_active
+            || (ui.proc_ui.show_inspector && ui.proc_ui.inspector_filter_active))
+    {
         &[("Enter", "Keep"), ("Backspace", "Del"), ("Esc", "Clear")]
     } else {
         match ui.active_tab {
@@ -255,17 +260,27 @@ pub fn render_frame(
                 ("↑/↓", "Scroll"),
                 ("←/→", "Proc"),
                 ("s/r", "Sort"),
-                ("?", "Help"),
-                ("q", "Quit"),
+                ("/", "Filter"),
             ],
             4 if ui.proc_ui.show_inspector => &[
                 ("Esc/i", "Close"),
-                ("↑/↓ j/k", "Scroll"),
-                ("←/→ []", "Proc"),
+                ("↑/↓", "Scroll"),
+                ("←/→", "Proc"),
                 ("s/r", "Sort"),
                 ("e", "Env"),
-                ("K", "Signal"),
-                ("?", "Help"),
+                ("/", "Filter"),
+                ("y", "Copy"),
+                ("q", "Quit"),
+            ],
+            4 if ui.proc_ui.tree_view && ui.proc_ui.filter.trim().is_empty() => &[
+                ("1-6", "Tabs"),
+                ("/", "Filter"),
+                ("t", "Flat"),
+                ("z/Z", "Fold"),
+                ("s", "Sort"),
+                ("r", "Order"),
+                ("i", "Info"),
+                ("K", "Sig"),
                 ("q", "Quit"),
             ],
             4 => &[
@@ -375,6 +390,7 @@ mod tests {
             paused: false,
             inspected_target: None,
             inspected_detail: None,
+            inspected_history: crate::collector::InspectedHistory::new(),
             inspected_env_target: None,
             inspected_env: crate::collector::InspectedEnv::Closed,
         }
@@ -2772,9 +2788,47 @@ mod tests {
                 s4_insp.contains("Close")
                     && s4_insp.contains("Scroll")
                     && s4_insp.contains("Proc")
-                    && s4_insp.contains("Sort"),
+                    && s4_insp.contains("Sort")
+                    && s4_insp.contains("Env")
+                    && s4_insp.contains("Filter")
+                    && s4_insp.contains("Copy"),
                 "{w}x{h}: {s4_insp:?}"
             );
+
+            ui.proc_ui.show_env = true;
+            let s4_env = status_for(w, h, &state, &mut ui);
+            assert!(
+                s4_env.contains("Close")
+                    && s4_env.contains("Hide Env")
+                    && s4_env.contains("Reveal")
+                    && s4_env.contains("Scroll")
+                    && s4_env.contains("Proc")
+                    && s4_env.contains("Sort")
+                    && s4_env.contains("Filter"),
+                "{w}x{h}: {s4_env:?}"
+            );
+            ui.proc_ui.show_env = false;
+
+            ui.proc_ui.inspector_filter_active = true;
+            let s4_iflt = status_for(w, h, &state, &mut ui);
+            assert!(
+                s4_iflt.contains("Keep") && s4_iflt.contains("Del") && s4_iflt.contains("Clear"),
+                "{w}x{h}: {s4_iflt:?}"
+            );
+            ui.proc_ui.inspector_filter_active = false;
+            ui.proc_ui.show_inspector = false;
+
+            ui.proc_ui.tree_view = true;
+            let s4_tree = status_for(w, h, &state, &mut ui);
+            assert!(
+                s4_tree.contains("Fold")
+                    && s4_tree.contains("Sort")
+                    && s4_tree.contains("Order")
+                    && s4_tree.contains("Quit"),
+                "{w}x{h}: {s4_tree:?}"
+            );
+            ui.proc_ui.tree_view = false;
+            ui.proc_ui.show_inspector = true;
 
             ui.proc_ui.signal_modal = Some((1234, 5678, "test".to_string(), 0));
             let s_sig = status_for(w, h, &state, &mut ui);

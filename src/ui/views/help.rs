@@ -46,8 +46,15 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "←/→ [ ]",
         "Switch process in Inspector, focus pane in Net/Disk, or step sort",
     ),
-    ("/", "Live filter processes (Esc clears)"),
+    (
+        "/",
+        "Live filter processes (user:/pid:/state:/cmd:/!) or env & sockets",
+    ),
     ("t", "Toggle process tree / flat view"),
+    (
+        "z / Z",
+        "Collapse/expand selected or all subtrees in process tree view",
+    ),
     (
         "s/S </> c/g/M/p/u/U/n/d",
         "Sort processes / GPU procs (repeat or R to reverse; works in Inspector)",
@@ -59,6 +66,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     (
         "e / v",
         "Toggle Process Inspector env viewer / reveal or mask secrets",
+    ),
+    (
+        "y / Y",
+        "Copy command line / summary via OSC 52 in Process Inspector",
     ),
     (
         "K / x",

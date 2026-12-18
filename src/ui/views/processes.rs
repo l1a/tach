@@ -17,11 +17,11 @@ use retch_sysinfo::{
     SocketProtocol, SocketState,
 };
 
-use crate::collector::InspectedEnv;
+use crate::collector::{InspectedEnv, InspectedHistory};
 
 use crate::format::{
     format_bytes, format_bytes_compact, format_count, format_cpu_time_ms, format_duration,
-    format_duration_compact, format_rate_compact, truncate_ellipsis,
+    format_duration_compact, format_rate_compact, render_inline_sparkline, truncate_ellipsis,
 };
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::views::gpu::{
@@ -159,8 +159,11 @@ pub struct ProcessUiState {
     pub sort: SortColumn,
     pub descending: bool,
     pub tree_view: bool,
+    pub collapsed_pids: HashSet<u32>,
     pub filter: String,
     pub filter_active: bool,
+    pub inspector_filter: String,
+    pub inspector_filter_active: bool,
     pub selected: usize,
     pub scroll: usize,
     pub selected_pid: Option<u32>,
@@ -233,6 +236,12 @@ impl ProcessUiState {
         self.scroll_to_env = false;
     }
 
+    /// Clears the Inspector env & sockets filter and leaves filter input mode.
+    pub fn reset_inspector_filter(&mut self) {
+        self.inspector_filter.clear();
+        self.inspector_filter_active = false;
+    }
+
     fn reset_after_sort(&mut self) {
         if !self.show_inspector {
             self.selected = 0;
@@ -249,8 +258,11 @@ impl Default for ProcessUiState {
             sort: SortColumn::Cpu,
             descending: true,
             tree_view: false,
+            collapsed_pids: HashSet::new(),
             filter: String::new(),
             filter_active: false,
+            inspector_filter: String::new(),
+            inspector_filter_active: false,
             selected: 0,
             scroll: 0,
             selected_pid: None,
@@ -276,6 +288,104 @@ impl Default for ProcessUiState {
 pub struct DisplayRow<'a> {
     pub proc: &'a ProcessSnapshot,
     pub prefix: String,
+    pub has_children: bool,
+    pub hidden_descendants: usize,
+}
+
+/// Evaluates whitespace-separated AND tokens with optional `!` negation and field prefixes
+/// (`user:`/`u:`, `pid:`, `state:`/`s:`, `cmd:`/`name:`); unrecognized prefixes match bare text.
+pub(crate) fn matches_process_filter(p: &ProcessSnapshot, filter: &str) -> bool {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.split_whitespace().all(|raw_tok| {
+        let (negated, tok) = match raw_tok.strip_prefix('!') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            _ => (false, raw_tok),
+        };
+        let matched = match_process_token(p, tok);
+        if negated { !matched } else { matched }
+    })
+}
+
+fn match_process_token(p: &ProcessSnapshot, tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if let Some((key, val)) = lower.split_once(':') {
+        return match key {
+            "user" | "u" => p.user.to_ascii_lowercase().contains(val),
+            "pid" => p.pid.to_string().contains(val),
+            "state" | "s" => {
+                if val.is_empty() {
+                    true
+                } else if val.len() == 1 {
+                    process_state_char(p.state).to_ascii_lowercase().to_string() == val
+                } else {
+                    process_state_label(p.state)
+                        .to_ascii_lowercase()
+                        .contains(val)
+                }
+            }
+            "cmd" | "name" => {
+                p.name.to_ascii_lowercase().contains(val)
+                    || p.cmdline.to_ascii_lowercase().contains(val)
+            }
+            _ => match_process_bare(p, &lower),
+        };
+    }
+    match_process_bare(p, &lower)
+}
+
+fn match_process_bare(p: &ProcessSnapshot, lower: &str) -> bool {
+    p.name.to_ascii_lowercase().contains(lower)
+        || p.cmdline.to_ascii_lowercase().contains(lower)
+        || p.user.to_ascii_lowercase().contains(lower)
+        || p.pid.to_string().contains(lower)
+}
+
+/// Toggles collapse state for the currently selected parent row when in unfiltered tree view.
+/// Returns `Some((pid, collapsed))` when toggled, or `None` for leaves or flat/filtered views.
+pub fn toggle_collapse_selected(
+    procs: &[ProcessSnapshot],
+    gpus: &[GpuLiveSnapshot],
+    ui: &mut ProcessUiState,
+) -> Option<(u32, bool)> {
+    if !ui.tree_view || !ui.filter.trim().is_empty() {
+        return None;
+    }
+    let rows = build_display_rows(procs, gpus, ui);
+    let idx = ui
+        .selected_pid
+        .and_then(|pid| rows.iter().position(|r| r.proc.pid == pid))
+        .unwrap_or(ui.selected);
+    let row = rows.get(idx)?;
+    if !row.has_children {
+        return None;
+    }
+    let pid = row.proc.pid;
+    ui.selected_pid = Some(pid);
+    if ui.collapsed_pids.remove(&pid) {
+        Some((pid, false))
+    } else {
+        ui.collapsed_pids.insert(pid);
+        Some((pid, true))
+    }
+}
+
+/// Expands all subtrees if any are collapsed; otherwise collapses every process that has children.
+/// Returns `true` when subtrees were collapsed, or `false` when expanded (or when no parents exist).
+pub fn toggle_collapse_all(procs: &[ProcessSnapshot], ui: &mut ProcessUiState) -> bool {
+    if !ui.collapsed_pids.is_empty() {
+        ui.collapsed_pids.clear();
+        return false;
+    }
+    let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    for p in procs {
+        if p.ppid != 0 && p.ppid != p.pid && live_pids.contains(&p.ppid) {
+            ui.collapsed_pids.insert(p.ppid);
+        }
+    }
+    !ui.collapsed_pids.is_empty()
 }
 
 /// Builds the filtered, sorted, optionally tree-structured list of processes.
@@ -285,21 +395,13 @@ pub fn build_display_rows<'a>(
     ui: &ProcessUiState,
 ) -> Vec<DisplayRow<'a>> {
     let gpu_map = build_pid_gpu_summary(gpus);
-    let query = ui.filter.trim().to_ascii_lowercase();
+    let filter_empty = ui.filter.trim().is_empty();
     let filtered: Vec<&'a ProcessSnapshot> = procs
         .iter()
-        .filter(|p| {
-            if query.is_empty() {
-                return true;
-            }
-            p.name.to_ascii_lowercase().contains(&query)
-                || p.cmdline.to_ascii_lowercase().contains(&query)
-                || p.user.to_ascii_lowercase().contains(&query)
-                || p.pid.to_string().contains(&query)
-        })
+        .filter(|p| matches_process_filter(p, &ui.filter))
         .collect();
 
-    if !ui.tree_view || !query.is_empty() {
+    if !ui.tree_view || !filter_empty {
         let mut sorted = filtered;
         sorted.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
         return sorted
@@ -307,6 +409,8 @@ pub fn build_display_rows<'a>(
             .map(|proc| DisplayRow {
                 proc,
                 prefix: String::new(),
+                has_children: false,
+                hidden_descendants: 0,
             })
             .collect();
     }
@@ -330,7 +434,16 @@ pub fn build_display_rows<'a>(
     let mut out = Vec::with_capacity(filtered.len());
     let mut visited = HashSet::new();
     for root in roots {
-        dfs_tree(root, "", true, true, &children, &mut visited, &mut out);
+        dfs_tree(
+            root,
+            "",
+            true,
+            true,
+            &children,
+            &ui.collapsed_pids,
+            &mut visited,
+            &mut out,
+        );
     }
     // Emit any remaining members of pathological cycles.
     let mut leftovers: Vec<&'a ProcessSnapshot> = filtered
@@ -340,18 +453,50 @@ pub fn build_display_rows<'a>(
     leftovers.sort_by(|a, b| compare_procs(a, b, ui.sort, ui.descending, &gpu_map));
     for p in leftovers {
         if !visited.contains(&p.pid) {
-            dfs_tree(p, "", true, true, &children, &mut visited, &mut out);
+            dfs_tree(
+                p,
+                "",
+                true,
+                true,
+                &children,
+                &ui.collapsed_pids,
+                &mut visited,
+                &mut out,
+            );
         }
     }
     out
 }
 
+fn count_and_hide_descendants(
+    root_pid: u32,
+    children: &HashMap<u32, Vec<&ProcessSnapshot>>,
+    visited: &mut HashSet<u32>,
+) -> usize {
+    let mut count = 0usize;
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid.pid) {
+                    count += 1;
+                    queue.push_back(kid.pid);
+                }
+            }
+        }
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dfs_tree<'a>(
     node: &'a ProcessSnapshot,
     indent: &str,
     is_root: bool,
     is_last: bool,
     children: &HashMap<u32, Vec<&'a ProcessSnapshot>>,
+    collapsed_pids: &HashSet<u32>,
     visited: &mut HashSet<u32>,
     out: &mut Vec<DisplayRow<'a>>,
 ) {
@@ -365,7 +510,23 @@ fn dfs_tree<'a>(
     } else {
         format!("{indent}├─ ")
     };
-    out.push(DisplayRow { proc: node, prefix });
+    let has_children = children.get(&node.pid).is_some_and(|kids| !kids.is_empty());
+    if has_children && collapsed_pids.contains(&node.pid) {
+        let hidden_descendants = count_and_hide_descendants(node.pid, children, visited);
+        out.push(DisplayRow {
+            proc: node,
+            prefix,
+            has_children: true,
+            hidden_descendants,
+        });
+        return;
+    }
+    out.push(DisplayRow {
+        proc: node,
+        prefix,
+        has_children,
+        hidden_descendants: 0,
+    });
     let next_indent = if is_root {
         String::new()
     } else if is_last {
@@ -381,6 +542,7 @@ fn dfs_tree<'a>(
                 false,
                 idx + 1 == kids.len(),
                 children,
+                collapsed_pids,
                 visited,
                 out,
             );
@@ -596,6 +758,7 @@ pub fn render(
     gpus: &[GpuLiveSnapshot],
     detail: Option<&ProcessDetail>,
     detail_target: Option<(u32, u64)>,
+    inspected_history: Option<&InspectedHistory>,
     env: &InspectedEnv,
     env_target: Option<(u32, u64)>,
     ui: &mut ProcessUiState,
@@ -605,6 +768,10 @@ pub fn render(
 ) {
     if area.width < 20 || area.height < 5 {
         return;
+    }
+    if !ui.collapsed_pids.is_empty() {
+        let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        ui.collapsed_pids.retain(|pid| live_pids.contains(pid));
     }
     let gpu_map = build_pid_gpu_summary(gpus);
     ui.has_gpu_procs = !gpu_map.is_empty();
@@ -624,6 +791,7 @@ pub fn render(
         ui.show_inspector = false;
         ui.inspector_scroll = 0;
         ui.reset_env_view();
+        ui.reset_inspector_filter();
     } else {
         ui.selected = ui.selected.min(rows.len() - 1);
         ui.selected_pid = Some(rows[ui.selected].proc.pid);
@@ -702,6 +870,7 @@ pub fn render(
                 && d.start_id == p.start_id
                 && detail_target.is_none_or(|t| t == (p.pid, p.start_id))
         });
+        let active_hist = inspected_history.filter(|h| h.target == Some((p.pid, p.start_id)));
         render_full_inspector(
             buf,
             chunks[2],
@@ -709,6 +878,7 @@ pub fn render(
             procs,
             gpus,
             active_detail,
+            active_hist,
             env,
             env_target,
             ui,
@@ -1034,8 +1204,13 @@ fn render_process_row(
     } else {
         String::new()
     };
+    let display_cmd = if row.hidden_descendants > 0 {
+        format!("{}▸ {cmd_text} [+{}]", row.prefix, row.hidden_descendants)
+    } else {
+        format!("{}{cmd_text}", row.prefix)
+    };
     let line = format!(
-        " {:>7} {:<10}  {} {:>6}{} {:>6} {:>6} {:>9} {:>8}  {}{}",
+        " {:>7} {:<10}  {} {:>6}{} {:>6} {:>6} {:>9} {:>8}  {}",
         p.pid,
         truncate_ellipsis(&p.user, 10),
         st,
@@ -1045,8 +1220,7 @@ fn render_process_row(
         format_bytes_compact(p.mem_rss_bytes),
         io_str,
         format_duration_compact(p.uptime_secs),
-        row.prefix,
-        cmd_text
+        display_cmd
     );
     let style = if !is_sel && p.cpu_pct >= 50.0 && !theme.no_color {
         Style::default().fg(theme.warn)
@@ -1120,6 +1294,7 @@ fn render_full_inspector(
     procs: &[ProcessSnapshot],
     gpus: &[GpuLiveSnapshot],
     detail: Option<&ProcessDetail>,
+    hist: Option<&InspectedHistory>,
     env: &InspectedEnv,
     env_target: Option<(u32, u64)>,
     ui: &mut ProcessUiState,
@@ -1131,8 +1306,17 @@ fn render_full_inspector(
         ui.inspector_area = Rect::default();
         return;
     }
+    let insp_filter_h = u16::from(ui.inspector_filter_active || !ui.inspector_filter.is_empty());
     let header_area = Rect::new(area.x, area.y, area.width, 1);
-    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let filter_area = (insp_filter_h > 0 && area.height >= 3)
+        .then(|| Rect::new(area.x, area.y + 1, area.width, 1));
+    let body_y = area.y + 1 + u16::from(filter_area.is_some());
+    let body = Rect::new(
+        area.x,
+        body_y,
+        area.width,
+        area.bottom().saturating_sub(body_y),
+    );
     // Reserve a 1-col gap plus the rightmost scrollbar column when wide enough.
     let content_w = if body.width >= 24 {
         body.width.saturating_sub(2)
@@ -1151,17 +1335,18 @@ fn render_full_inspector(
         col_w
     };
     let full_w = usize::from(content_w);
+    let insp_query = ui.inspector_filter.trim().to_ascii_lowercase();
 
     // Build card sections.
     let identity = build_identity_card(p, procs, detail, theme);
-    let cpu_card = build_cpu_card(p, detail, theme);
-    let memory = build_memory_card(p, detail, theme);
-    let io_card = build_io_card(p, detail, theme);
+    let cpu_card = build_cpu_card(p, detail, hist, theme);
+    let memory = build_memory_card(p, detail, hist, theme);
+    let io_card = build_io_card(p, detail, hist, theme);
     let gpu_card = build_gpu_card(p, gpus, theme);
-    let network_card = build_network_card(detail, full_w, theme);
+    let network_card = build_network_card(detail, &insp_query, full_w, theme);
     let lineage_card = build_lineage_card(p, procs, full_w, theme);
     let paths_card = build_paths_card(p, detail, full_w, theme);
-    let env_card = build_env_card(p, detail, env, env_target, ui, full_w, theme);
+    let env_card = build_env_card(p, detail, env, env_target, &insp_query, ui, full_w, theme);
 
     let mut lines = Vec::new();
     if two_col {
@@ -1283,6 +1468,25 @@ fn render_full_inspector(
             &[("[Esc/i]", theme.fg_dim)],
             theme.accent,
             theme,
+        );
+    }
+
+    if let Some(fa) = filter_area {
+        let prompt = if ui.inspector_filter_active {
+            format!(" / Filter env & sockets: {}_", ui.inspector_filter)
+        } else {
+            format!(
+                " / Filter env & sockets: {}  (Esc clears)",
+                ui.inspector_filter
+            )
+        };
+        buf.set_string(
+            fa.x,
+            fa.y,
+            truncate_ellipsis(&prompt, fa.width as usize),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         );
     }
 
@@ -1489,6 +1693,17 @@ fn build_identity_card(
                 true,
             ));
         }
+        if let Some(ref unit) = d.systemd_unit {
+            rows.push(kv_row_colored("Unit", unit.clone(), theme.accent, false));
+        }
+        if let Some(ref container) = d.container {
+            rows.push(kv_row_colored(
+                "Container",
+                container.clone(),
+                theme.good,
+                true,
+            ));
+        }
         if let Some(ref cg) = d.cgroup {
             rows.push(kv_row("Cgroup", cg.clone()));
         }
@@ -1498,9 +1713,28 @@ fn build_identity_card(
     rows
 }
 
+fn build_trend_row(
+    label: &'static str,
+    samples: &[f64],
+    min_val: f64,
+    max_val: f64,
+    spark_color: Color,
+    peak_text: String,
+    theme: &Theme,
+) -> InspRow {
+    let dim = Style::default().fg(theme.fg_dim);
+    let spark = render_inline_sparkline(samples, min_val, max_val, 16);
+    InspRow::Spans(vec![
+        (format!("  {label:<w$} ", w = INSP_LABEL_W), dim),
+        (spark, Style::default().fg(spark_color)),
+        (format!("  {peak_text}"), dim),
+    ])
+}
+
 fn build_cpu_card(
     p: &ProcessSnapshot,
     detail: Option<&ProcessDetail>,
+    hist: Option<&InspectedHistory>,
     theme: &Theme,
 ) -> Vec<InspRow> {
     let mut rows = vec![
@@ -1513,6 +1747,21 @@ fn build_cpu_card(
             ramp: theme.cpu_ramp,
         },
     ];
+    if let Some(h) = hist
+        && h.cpu_pct.len() >= 2
+    {
+        let samples = h.cpu_pct.to_vec();
+        let peak = h.cpu_pct.max();
+        rows.push(build_trend_row(
+            "Trend",
+            &samples,
+            0.0,
+            peak.max(10.0),
+            theme.cpu,
+            format!("pk {peak:.1}%"),
+            theme,
+        ));
+    }
     let state_val = match detail.and_then(|d| d.wchan.as_deref()) {
         Some(w) => format!("{}  ({w})", process_state_label(p.state)),
         None => process_state_label(p.state).to_string(),
@@ -1586,6 +1835,7 @@ fn build_cpu_card(
 fn build_memory_card(
     p: &ProcessSnapshot,
     detail: Option<&ProcessDetail>,
+    hist: Option<&InspectedHistory>,
     theme: &Theme,
 ) -> Vec<InspRow> {
     let mut rows = vec![
@@ -1597,8 +1847,24 @@ fn build_memory_card(
             text: format!("{} ({:.1}%)", format_bytes(p.mem_rss_bytes), p.mem_pct),
             ramp: theme.mem_ramp,
         },
-        kv_row("Virtual", format_bytes(p.mem_virt_bytes)),
     ];
+    if let Some(h) = hist
+        && h.mem_rss_bytes.len() >= 2
+    {
+        let samples = h.mem_rss_bytes.to_vec();
+        let min_v = samples.iter().copied().fold(f64::INFINITY, f64::min);
+        let peak = h.mem_rss_bytes.max();
+        rows.push(build_trend_row(
+            "Trend",
+            &samples,
+            min_v,
+            peak.max(min_v + 1.0),
+            theme.mem_active,
+            format!("pk {}", format_bytes_compact(peak.round() as u64)),
+            theme,
+        ));
+    }
+    rows.push(kv_row("Virtual", format_bytes(p.mem_virt_bytes)));
     if let Some(d) = detail {
         if let Some(peak) = d.mem_peak_rss_bytes {
             rows.push(kv_row("Peak RSS", format_bytes(peak)));
@@ -1654,6 +1920,7 @@ fn build_memory_card(
 fn build_io_card(
     p: &ProcessSnapshot,
     detail: Option<&ProcessDetail>,
+    hist: Option<&InspectedHistory>,
     theme: &Theme,
 ) -> Vec<InspRow> {
     let mut body = Vec::new();
@@ -1673,6 +1940,21 @@ fn build_io_card(
             spans.push((format!("W {}", format_rate_compact(w)), w_style));
         }
         body.push(InspRow::Spans(spans));
+    }
+    if let Some(h) = hist
+        && h.io_bytes_per_sec.len() >= 2
+    {
+        let samples = h.io_bytes_per_sec.to_vec();
+        let peak = h.io_bytes_per_sec.max();
+        body.push(build_trend_row(
+            "Trend",
+            &samples,
+            0.0,
+            peak.max(1024.0),
+            theme.disk_r,
+            format!("pk {}", format_rate_compact(peak)),
+            theme,
+        ));
     }
 
     if let Some(d) = detail {
@@ -1858,6 +2140,7 @@ fn socket_state_label(state: SocketState) -> &'static str {
 
 fn build_network_card(
     detail: Option<&ProcessDetail>,
+    query: &str,
     full_w: usize,
     theme: &Theme,
 ) -> Vec<InspRow> {
@@ -1867,16 +2150,49 @@ fn build_network_card(
         return Vec::new();
     }
 
-    let mut rows = vec![InspRow::Heading("Network & Sockets")];
+    let dim = Style::default().fg(theme.fg_dim);
     if sockets.is_empty()
         && let Some(u) = unix
     {
-        rows.push(kv_row(
-            "Unix",
-            format!("{u} open socket{}", if u == 1 { "" } else { "s" }),
-        ));
-        return rows;
+        return vec![
+            InspRow::Heading("Network & Sockets"),
+            kv_row(
+                "Unix",
+                format!("{u} open socket{}", if u == 1 { "" } else { "s" }),
+            ),
+        ];
     }
+
+    let filtered: Vec<_> = if query.is_empty() {
+        sockets.iter().collect()
+    } else {
+        sockets
+            .iter()
+            .filter(|sock| {
+                let (proto_lbl, _) = socket_proto_label(sock.protocol);
+                let state_lbl = socket_state_label(sock.state);
+                let local = format_socket_endpoint(sock.local_addr, sock.local_port);
+                let endpoint = match (sock.remote_addr, sock.remote_port) {
+                    (Some(raddr), Some(rport)) if !(raddr.is_unspecified() && rport == 0) => {
+                        format!("{local} → {}", format_socket_endpoint(raddr, rport))
+                    }
+                    _ => local,
+                };
+                proto_lbl.trim().to_ascii_lowercase().contains(query)
+                    || state_lbl.to_ascii_lowercase().contains(query)
+                    || endpoint.to_ascii_lowercase().contains(query)
+            })
+            .collect()
+    };
+
+    let mut rows = if query.is_empty() {
+        vec![InspRow::Heading("Network & Sockets")]
+    } else {
+        vec![InspRow::HeadingWithMeta(
+            "Network & Sockets",
+            format!("({}/{} shown)", filtered.len(), sockets.len()),
+        )]
+    };
 
     let mut tcp_listen = 0usize;
     let mut tcp_estab = 0usize;
@@ -1913,8 +2229,15 @@ fn build_network_card(
         rows.push(kv_row("Summary", summary_parts.join(" · ")));
     }
 
+    if filtered.is_empty() {
+        rows.push(InspRow::Text {
+            text: format!("  No sockets matching \"{query}\"."),
+            style: dim,
+        });
+        return rows;
+    }
+
     let endpoint_w = full_w.saturating_sub(21).max(16);
-    let dim = Style::default().fg(theme.fg_dim);
     let fg = Style::default().fg(theme.fg);
     let tcp_style = Style::default()
         .fg(theme.net_rx)
@@ -1923,7 +2246,7 @@ fn build_network_card(
         .fg(theme.net_tx)
         .add_modifier(Modifier::BOLD);
 
-    for sock in sockets.iter().take(32) {
+    for sock in filtered.iter().take(32) {
         let (proto_lbl, is_tcp) = socket_proto_label(sock.protocol);
         let proto_style = if is_tcp { tcp_style } else { udp_style };
         let state_lbl = socket_state_label(sock.state);
@@ -1956,9 +2279,9 @@ fn build_network_card(
             (truncate_ellipsis(&endpoint, endpoint_w), fg),
         ]));
     }
-    if sockets.len() > 32 {
+    if filtered.len() > 32 {
         rows.push(InspRow::Text {
-            text: format!("  ... +{} more sockets", sockets.len() - 32),
+            text: format!("  ... +{} more sockets", filtered.len() - 32),
             style: dim,
         });
     }
@@ -2231,11 +2554,13 @@ fn take_display_chunk(
     chunk
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_env_card(
     p: &ProcessSnapshot,
     detail: Option<&ProcessDetail>,
     env: &InspectedEnv,
     env_target: Option<(u32, u64)>,
+    query: &str,
     ui: &ProcessUiState,
     full_w: usize,
     theme: &Theme,
@@ -2287,24 +2612,42 @@ fn build_env_card(
                 .iter()
                 .filter(|v: &&ProcessEnvVar| is_sensitive_env_var(&v.key, &v.value))
                 .count();
-            let meta = if masked_count == 0 {
-                format!("({} vars · e hide)", vars.len())
-            } else if !ui.reveal_env_secrets {
-                format!(
-                    "({} vars · {masked_count} masked · v reveal · e hide)",
-                    vars.len()
-                )
+            // Never inspect masked secret values during filtering to avoid leaking them via match presence.
+            let filtered: Vec<&ProcessEnvVar> = if query.is_empty() {
+                vars.iter().collect()
             } else {
-                format!(
-                    "({} vars · {masked_count} revealed · v mask · e hide)",
-                    vars.len()
-                )
+                vars.iter()
+                    .filter(|v| {
+                        v.key.to_ascii_lowercase().contains(query)
+                            || ((!is_sensitive_env_var(&v.key, &v.value) || ui.reveal_env_secrets)
+                                && v.value.to_ascii_lowercase().contains(query))
+                    })
+                    .collect()
+            };
+            let count_prefix = if query.is_empty() {
+                format!("{} vars", vars.len())
+            } else {
+                format!("{}/{} vars", filtered.len(), vars.len())
+            };
+            let meta = if masked_count == 0 {
+                format!("({count_prefix} · e hide)")
+            } else if !ui.reveal_env_secrets {
+                format!("({count_prefix} · {masked_count} masked · v reveal · e hide)")
+            } else {
+                format!("({count_prefix} · {masked_count} revealed · v mask · e hide)")
             };
             let mut rows = vec![InspRow::HeadingWithMeta("Environment", meta)];
+            if filtered.is_empty() {
+                rows.push(InspRow::Text {
+                    text: format!("  No environment variables matching \"{query}\"."),
+                    style: dim,
+                });
+                return rows;
+            }
             let max_line = full_w.max(20);
             let cont_indent = "    ";
             let cont_w = max_line.saturating_sub(cont_indent.len()).max(8);
-            for var in vars {
+            for var in filtered {
                 let clean_key = sanitize_env_text(&var.key);
                 let prefix = format!("  {clean_key}=");
                 let prefix_w = display_width(&prefix);
@@ -2517,6 +2860,41 @@ fn build_paths_card(
         .unwrap_or(p.name.as_str());
     push_wrapped_kv(&mut rows, "Command", cmd, None);
     rows
+}
+
+/// Formats clipboard yank text for the inspected process (`y`: command line, `Y`: compact summary).
+/// Never includes environment variables.
+pub fn build_inspector_yank_text(
+    p: &ProcessSnapshot,
+    detail: Option<&ProcessDetail>,
+    full_summary: bool,
+) -> String {
+    let cmd = detail
+        .and_then(|d| d.cmdline.as_deref())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!p.cmdline.is_empty()).then_some(p.cmdline.as_str()))
+        .unwrap_or(p.name.as_str());
+    if !full_summary {
+        return cmd.to_string();
+    }
+    let mut parts = vec![
+        format!("PID={}", p.pid),
+        format!("name={}", p.name),
+        format!("user={}", p.user),
+    ];
+    if let Some(d) = detail {
+        if let Some(ref unit) = d.systemd_unit {
+            parts.push(format!("unit={unit}"));
+        }
+        if let Some(ref container) = d.container {
+            parts.push(format!("container={container}"));
+        }
+        if let Some(ref cwd) = d.cwd {
+            parts.push(format!("cwd={cwd}"));
+        }
+    }
+    parts.push(format!("cmd={cmd}"));
+    parts.join(" ")
 }
 
 fn render_signal_modal(
@@ -2892,6 +3270,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &InspectedEnv::Closed,
             None,
             &mut ui,
@@ -2949,6 +3328,7 @@ mod tests {
             area,
             &procs,
             &[gpu],
+            None,
             None,
             None,
             &InspectedEnv::Closed,
@@ -3094,6 +3474,7 @@ mod tests {
             area,
             &procs,
             &[],
+            None,
             None,
             None,
             &InspectedEnv::Closed,
@@ -3264,6 +3645,7 @@ mod tests {
             None,
             &InspectedEnv::Loaded(env_vars),
             Some((p.pid, p.start_id)),
+            "",
             &ui,
             24,
             &theme,
@@ -3283,5 +3665,279 @@ mod tests {
             }
         }
         assert_eq!(rendered_val, "あいうえおかきくけこさしすせそ");
+    }
+
+    #[test]
+    fn field_and_negation_process_filters_match_and_fall_back() {
+        let mut p1 = mk_proc(101, 1, "nginx", 5.0, 200, 0.0);
+        p1.user = "www".to_string();
+        p1.state = ProcessState::Sleeping;
+        p1.cmdline = "nginx: master 127.0.0.1:8080".to_string();
+
+        let mut p2 = mk_proc(202, 1, "worker", 10.0, 300, 0.0);
+        p2.user = "alice".to_string();
+        p2.state = ProcessState::DiskSleep;
+        p2.cmdline = "/usr/bin/worker --sync".to_string();
+
+        let mut p3 = mk_proc(303, 1, "runner", 20.0, 400, 0.0);
+        p3.user = "root".to_string();
+        p3.state = ProcessState::Running;
+        p3.cmdline = "/usr/bin/runner".to_string();
+
+        assert!(matches_process_filter(&p1, "user:www state:s"));
+        assert!(matches_process_filter(&p1, "u:ww pid:101 cmd:master"));
+        assert!(!matches_process_filter(&p2, "state:s")); // Disk sleep does not match single-char `s`
+        assert!(matches_process_filter(&p2, "state:d"));
+        assert!(matches_process_filter(&p2, "state:disk"));
+        assert!(matches_process_filter(&p3, "state:run !user:alice"));
+        assert!(!matches_process_filter(&p3, "!name:runner"));
+        assert!(matches_process_filter(&p1, "127.0.0.1:8080"));
+        assert!(!matches_process_filter(&p1, "!127.0.0.1:8080"));
+        assert!(matches_process_filter(&p2, "!127.0.0.1:8080"));
+        // Lone `!` does not invert everything.
+        assert!(!matches_process_filter(&p3, "!"));
+    }
+
+    #[test]
+    fn collapsible_tree_subtrees_hide_descendants_safely_and_toggle_all() {
+        let procs = vec![
+            mk_proc(1, 0, "init", 1.0, 100, 0.0),
+            mk_proc(10, 1, "parent", 5.0, 200, 0.0),
+            mk_proc(11, 10, "child", 10.0, 300, 0.0),
+            mk_proc(12, 11, "grandchild", 15.0, 400, 0.0),
+            mk_proc(200, 201, "cyc-a", 3.0, 60, 0.0),
+            mk_proc(201, 200, "cyc-b", 4.0, 70, 0.0),
+        ];
+        let mut ui = ProcessUiState {
+            tree_view: true,
+            selected_pid: Some(12), // leaf
+            ..Default::default()
+        };
+        assert_eq!(toggle_collapse_selected(&procs, &[], &mut ui), None);
+
+        // Collapse PID 10 -> hides 11 and 12 (2 descendants) and renders `▸ ... [+2]`.
+        ui.selected_pid = Some(10);
+        assert_eq!(
+            toggle_collapse_selected(&procs, &[], &mut ui),
+            Some((10, true))
+        );
+        let rows = build_display_rows(&procs, &[], &ui);
+        let parent_row = rows.iter().find(|r| r.proc.pid == 10).unwrap();
+        assert_eq!(parent_row.hidden_descendants, 2);
+        assert!(!rows.iter().any(|r| r.proc.pid == 11 || r.proc.pid == 12));
+
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let area = Rect::new(0, 0, 120, 12);
+        let mut buf = Buffer::empty(area);
+        let mut anims = BarAnimations::new();
+        ui.collapsed_pids.insert(9999); // stale PID pruned during render
+        render(
+            &mut buf,
+            area,
+            &procs,
+            &[],
+            None,
+            None,
+            None,
+            &InspectedEnv::Closed,
+            None,
+            &mut ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        assert!(!ui.collapsed_pids.contains(&9999));
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("▸ /usr/bin/parent [+2]"),
+            "expected collapsed marker: {rendered}"
+        );
+
+        // Cycle safety: collapsing cyc-b hides cyc-a without re-emitting via leftovers.
+        ui.collapsed_pids.clear();
+        ui.collapsed_pids.insert(201);
+        let cyc_rows = build_display_rows(&procs, &[], &ui);
+        assert!(cyc_rows.iter().any(|r| r.proc.pid == 201));
+        assert!(!cyc_rows.iter().any(|r| r.proc.pid == 200));
+
+        // toggle_collapse_all expands when any collapsed, then collapses all parents.
+        assert!(!toggle_collapse_all(&procs, &mut ui));
+        assert!(ui.collapsed_pids.is_empty());
+        assert!(toggle_collapse_all(&procs, &mut ui));
+        assert!(ui.collapsed_pids.contains(&1) && ui.collapsed_pids.contains(&10));
+        assert!(!ui.collapsed_pids.contains(&12));
+    }
+
+    #[test]
+    fn inspector_badges_sparklines_filter_and_yank_work_cleanly() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let mut p = mk_proc(42, 1, "webapp", 25.0, 2048, 4096.0);
+        p.cmdline = "/usr/bin/webapp --port 8080".to_string();
+        let mut detail = ProcessDetail::default();
+        detail.pid = 42;
+        detail.ppid = 1;
+        detail.start_id = p.start_id;
+        detail.cwd = Some("/srv/webapp".to_string());
+        detail.systemd_unit = Some("webapp.service".to_string());
+        detail.container = Some("podman:web".to_string());
+        detail.sockets = serde_json::from_value(serde_json::json!([
+            {
+                "protocol": "Tcp",
+                "local_addr": "127.0.0.1",
+                "local_port": 8080,
+                "remote_addr": null,
+                "remote_port": null,
+                "state": "Listen"
+            },
+            {
+                "protocol": "Udp",
+                "local_addr": "0.0.0.0",
+                "local_port": 5353,
+                "remote_addr": null,
+                "remote_port": null,
+                "state": "Bound"
+            }
+        ]))
+        .expect("ProcessSocket fixture");
+
+        // Identity badges present when Some, omitted when None.
+        let id_rows = build_identity_card(&p, std::slice::from_ref(&p), Some(&detail), &theme);
+        let has_kv = |rows: &[InspRow], lbl: &str, val: &str| {
+            rows.iter().any(
+                |r| matches!(r, InspRow::Kv { label, value, .. } if *label == lbl && value == val),
+            )
+        };
+        assert!(has_kv(&id_rows, "Unit", "webapp.service"));
+        assert!(has_kv(&id_rows, "Container", "podman:web"));
+        let id_empty = build_identity_card(&p, std::slice::from_ref(&p), None, &theme);
+        assert!(!id_empty.iter().any(|r| matches!(
+            r,
+            InspRow::Kv {
+                label: "Unit" | "Container",
+                ..
+            }
+        )));
+
+        // Sparklines render only for matching target with >= 2 samples.
+        let mut hist = InspectedHistory::new();
+        hist.reset(Some((p.pid, p.start_id)));
+        hist.push_proc(&p);
+        assert!(
+            !build_cpu_card(&p, Some(&detail), Some(&hist), &theme)
+                .iter()
+                .any(|r| matches!(r, InspRow::Spans(_)))
+        );
+        hist.push_proc(&mk_proc(42, 1, "webapp", 55.0, 4096, 8192.0));
+        assert!(
+            build_cpu_card(&p, Some(&detail), Some(&hist), &theme)
+                .iter()
+                .any(|r| matches!(r, InspRow::Spans(_)))
+        );
+        assert!(
+            build_memory_card(&p, Some(&detail), Some(&hist), &theme)
+                .iter()
+                .any(|r| matches!(r, InspRow::Spans(_)))
+        );
+        assert!(
+            build_io_card(&p, Some(&detail), Some(&hist), &theme)
+                .iter()
+                .any(|r| matches!(r, InspRow::Spans(_)))
+        );
+
+        // Socket filtering.
+        let sock_rows = build_network_card(Some(&detail), "8080", 80, &theme);
+        assert!(matches!(
+            &sock_rows[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(1/2 shown)"
+        ));
+        let sock_empty = build_network_card(Some(&detail), "no-such-port", 80, &theme);
+        assert!(sock_empty.iter().any(|r| matches!(
+            r,
+            InspRow::Text { text, .. } if text.contains("No sockets matching")
+        )));
+
+        // Env filtering MUST NOT match masked secret values until reveal_env_secrets is true.
+        let env_vars: Vec<ProcessEnvVar> = serde_json::from_value(serde_json::json!([
+            { "key": "API_TOKEN", "value": "topsecretvalue123" },
+            { "key": "APP_MODE", "value": "production" }
+        ]))
+        .unwrap();
+        let env_loaded = InspectedEnv::Loaded(env_vars);
+        let mut ui = ProcessUiState {
+            show_env: true,
+            reveal_env_secrets: false,
+            ..Default::default()
+        };
+        let masked_search = build_env_card(
+            &p,
+            Some(&detail),
+            &env_loaded,
+            Some((p.pid, p.start_id)),
+            "topsecret",
+            &ui,
+            80,
+            &theme,
+        );
+        assert!(matches!(
+            &masked_search[0],
+            InspRow::HeadingWithMeta("Environment", meta) if meta.starts_with("(0/2 vars")
+        ));
+        // Key matching still works while masked.
+        let key_search = build_env_card(
+            &p,
+            Some(&detail),
+            &env_loaded,
+            Some((p.pid, p.start_id)),
+            "api_token",
+            &ui,
+            80,
+            &theme,
+        );
+        assert!(matches!(
+            &key_search[0],
+            InspRow::HeadingWithMeta("Environment", meta) if meta.starts_with("(1/2 vars")
+        ));
+        // Once revealed, secret value matching is allowed.
+        ui.reveal_env_secrets = true;
+        let revealed_search = build_env_card(
+            &p,
+            Some(&detail),
+            &env_loaded,
+            Some((p.pid, p.start_id)),
+            "topsecret",
+            &ui,
+            80,
+            &theme,
+        );
+        assert!(matches!(
+            &revealed_search[0],
+            InspRow::HeadingWithMeta("Environment", meta) if meta.starts_with("(1/2 vars")
+        ));
+
+        // Yank text never includes environment variables.
+        assert_eq!(
+            build_inspector_yank_text(&p, Some(&detail), false),
+            "/usr/bin/webapp --port 8080"
+        );
+        let summary = build_inspector_yank_text(&p, Some(&detail), true);
+        assert!(summary.contains("PID=42"));
+        assert!(summary.contains("name=webapp"));
+        assert!(summary.contains("user=alice"));
+        assert!(summary.contains("unit=webapp.service"));
+        assert!(summary.contains("container=podman:web"));
+        assert!(summary.contains("cwd=/srv/webapp"));
+        assert!(summary.contains("cmd=/usr/bin/webapp --port 8080"));
+        assert!(!summary.contains("topsecret"));
+        assert!(!summary.contains("API_TOKEN"));
+        let mut no_cmd = p.clone();
+        no_cmd.cmdline.clear();
+        assert_eq!(build_inspector_yank_text(&no_cmd, None, false), "webapp");
     }
 }
