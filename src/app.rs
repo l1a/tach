@@ -1048,9 +1048,13 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
             if ui.active_tab == 3 {
                 if rect_contains(ui.io_ui.net_list_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
-                    let idx =
-                        ui.io_ui.net_scroll + ((mouse.row - ui.io_ui.net_list_area.y) / 2) as usize;
-                    if let Some(name) = ui.io_ui.net_names.get(idx).cloned() {
+                    let rel_row = (mouse.row - ui.io_ui.net_list_area.y) as usize;
+                    let visible = (ui.io_ui.net_list_area.height / 2).max(1) as usize;
+                    let slot = rel_row / 2;
+                    if slot < visible
+                        && let Some(name) =
+                            ui.io_ui.net_names.get(ui.io_ui.net_scroll + slot).cloned()
+                    {
                         let msg = match ui.io_ui.toggle_pin_net(name) {
                             Some(n) => format!("Net wave: {n}"),
                             None => "Net wave: All interfaces".to_string(),
@@ -1849,5 +1853,37 @@ mod tests {
         send(&mut ui, KeyCode::Char('g'), KeyModifiers::NONE);
         assert_eq!(ui.proc_ui.sort, SortColumn::Gpu);
         assert!(ui.proc_ui.show_gpu_col);
+    }
+
+    #[test]
+    fn net_list_click_ignores_odd_trailing_blank_row() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut ui = UiState {
+            active_tab: 3,
+            io_ui: crate::ui::views::io::IoUiState {
+                net_list_area: Rect::new(0, 10, 40, 5), // odd height: 2 visible slots (rows 10..14), blank row 14
+                net_area: Rect::new(0, 9, 40, 6),
+                net_names: vec!["eth0".to_string(), "eth1".to_string(), "eth2".to_string()],
+                net_scroll: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let click = |row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // Clicking trailing blank row focuses Interfaces without pinning hidden `eth2`.
+        assert!(handle_mouse(click(14), &mut ui, &collector));
+        assert_eq!(ui.io_ui.focused, IoPane::Interfaces);
+        assert_eq!(ui.io_ui.pinned_net, None);
+
+        // Clicking row 12 (slot 1) toggles pinning for `eth1`.
+        assert!(handle_mouse(click(12), &mut ui, &collector));
+        assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("eth1"));
     }
 }

@@ -176,6 +176,12 @@ fn collector_loop(
             target.saturating_sub(last_sample_at.elapsed())
         };
 
+        let multi_gpu = last_snapshot
+            .gpus
+            .as_deref()
+            .map_or(static_hw.gpus.len(), |g| g.len())
+            > 1;
+
         let mut force = false;
         let mut state_changed = false;
         match rx.recv_timeout(wait) {
@@ -192,6 +198,7 @@ fn collector_loop(
                     &mut force,
                     &mut scroll,
                     last_sampled_mask,
+                    multi_gpu,
                     &mut state_changed,
                 ) {
                     return;
@@ -209,6 +216,7 @@ fn collector_loop(
                         &mut force,
                         &mut scroll,
                         last_sampled_mask,
+                        multi_gpu,
                         &mut state_changed,
                     ) {
                         return;
@@ -253,14 +261,14 @@ fn collector_loop(
         let slow_due = force
             || matches!(active_tab, 3 | 5)
             || now.saturating_duration_since(last_slow_at) >= Duration::from_secs(3);
-        let mask = adaptive_sample_mask(active_tab, slow_due);
+        let mask = adaptive_sample_mask(active_tab, slow_due, multi_gpu);
         if slow_due {
             last_slow_at = now;
         }
 
         let fresh = collector.sample_masked(mask);
         last_sampled_mask = mask;
-        let mut merged = merge_snapshot(&last_snapshot, fresh);
+        let mut merged = merge_snapshot(&last_snapshot, fresh, mask);
         if let Some(ref mut gpus) = merged.gpus {
             stabilize_gpus(last_snapshot.gpus.as_deref(), gpus, &mut gpu_empty_grace);
         }
@@ -318,7 +326,7 @@ fn fetch_sorted_env(pid: u32, start_id: u64) -> InspectedEnv {
 }
 
 /// Computes the minimal [`LiveMask`] required for `active_tab` while keeping core wave series live.
-pub(crate) fn adaptive_sample_mask(active_tab: usize, slow_due: bool) -> LiveMask {
+pub(crate) fn adaptive_sample_mask(active_tab: usize, slow_due: bool, multi_gpu: bool) -> LiveMask {
     let mut mask = LiveMask::CPU
         | LiveMask::MEMORY
         | LiveMask::GPU
@@ -331,7 +339,7 @@ pub(crate) fn adaptive_sample_mask(active_tab: usize, slow_due: bool) -> LiveMas
     if matches!(active_tab, 0 | 1 | 2 | 4) {
         mask = mask | LiveMask::PROCESSES;
     }
-    if matches!(active_tab, 2 | 4) {
+    if matches!(active_tab, 2 | 4) || (active_tab == 0 && multi_gpu && slow_due) {
         mask = mask | LiveMask::GPU_PROCESSES;
     }
     if slow_due {
@@ -353,6 +361,7 @@ fn handle_cmd(
     force: &mut bool,
     scroll: &mut GraphScroll,
     last_sampled_mask: LiveMask,
+    multi_gpu: bool,
     state_changed: &mut bool,
 ) -> bool {
     match cmd {
@@ -374,7 +383,7 @@ fn handle_cmd(
         CollectorCommand::SetActiveTab(tab) => {
             if tab != *active_tab {
                 *active_tab = tab;
-                let needed = adaptive_sample_mask(tab, false);
+                let needed = adaptive_sample_mask(tab, false, multi_gpu);
                 if !*paused && !last_sampled_mask.contains(needed) {
                     *force = true;
                 }
@@ -439,7 +448,11 @@ fn publish_state(
     *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
-fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot {
+fn merge_snapshot(
+    prev: &LiveSnapshot,
+    mut fresh: LiveSnapshot,
+    sampled_mask: LiveMask,
+) -> LiveSnapshot {
     if fresh.cpu.is_none() {
         fresh.cpu = prev.cpu.clone();
     }
@@ -448,6 +461,20 @@ fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot 
     }
     if fresh.gpus.is_none() {
         fresh.gpus = prev.gpus.clone();
+    } else if sampled_mask.contains(LiveMask::GPU)
+        && !sampled_mask.contains(LiveMask::GPU_PROCESSES)
+        && let (Some(fresh_gpus), Some(prev_gpus)) = (fresh.gpus.as_mut(), prev.gpus.as_deref())
+    {
+        for g in fresh_gpus.iter_mut() {
+            if !g.suspended
+                && g.processes.is_empty()
+                && let Some(p) = prev_gpus
+                    .iter()
+                    .find(|p| p.card_id == g.card_id && p.name == g.name)
+            {
+                g.processes = p.processes.clone();
+            }
+        }
     }
     if fresh.npus.is_none() {
         fresh.npus = prev.npus.clone();
@@ -594,17 +621,26 @@ mod tests {
         let slow = LiveMask::FILESYSTEMS | LiveMask::SENSORS | LiveMask::BATTERY | LiveMask::NPU;
 
         for tab in 0..=5 {
-            let fast_mask = adaptive_sample_mask(tab, false);
-            let slow_mask = adaptive_sample_mask(tab, true);
+            let fast_mask = adaptive_sample_mask(tab, false, false);
+            let slow_mask = adaptive_sample_mask(tab, true, false);
+            let slow_multi_mask = adaptive_sample_mask(tab, true, true);
             assert!(fast_mask.contains(always), "tab {tab} missing core mask");
             assert!(slow_mask.contains(always), "tab {tab} missing core mask");
             assert!(slow_mask.contains(slow), "tab {tab} slow missing slow mask");
 
             match tab {
-                0 | 1 => {
+                0 => {
                     assert!(fast_mask.contains(LiveMask::PROCESSES));
                     assert!(!fast_mask.contains(LiveMask::GPU_PROCESSES));
                     assert!(!slow_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(slow_multi_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::NPU));
+                }
+                1 => {
+                    assert!(fast_mask.contains(LiveMask::PROCESSES));
+                    assert!(!fast_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!slow_mask.contains(LiveMask::GPU_PROCESSES));
+                    assert!(!slow_multi_mask.contains(LiveMask::GPU_PROCESSES));
                     assert!(!fast_mask.contains(LiveMask::NPU));
                 }
                 2 => {
@@ -638,7 +674,48 @@ mod tests {
         pressure.cpu = Some(cpu_psi);
         prev.pressure = Some(pressure.clone());
 
-        let merged = merge_snapshot(&prev, LiveSnapshot::default());
+        let merged = merge_snapshot(&prev, LiveSnapshot::default(), LiveMask::EMPTY);
         assert_eq!(merged.pressure, Some(pressure));
+    }
+
+    #[test]
+    fn merge_snapshot_preserves_gpu_processes_when_gpu_processes_not_sampled() {
+        let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
+        gp.pid = 4242;
+        gp.util_pct = Some(12.0);
+        let mut prev_gpu = mk_gpu("Intel Iris Xe", false, Some(20));
+        prev_gpu.processes = vec![gp];
+        let mut prev = LiveSnapshot::default();
+        prev.gpus = Some(vec![prev_gpu]);
+
+        // GPU sampled without GPU_PROCESSES preserves active GPU process list.
+        let mut fresh_active = LiveSnapshot::default();
+        fresh_active.gpus = Some(vec![mk_gpu("Intel Iris Xe", false, Some(15))]);
+        let merged_active = merge_snapshot(&prev, fresh_active, LiveMask::GPU);
+        assert_eq!(merged_active.gpus.as_ref().unwrap()[0].processes.len(), 1);
+        assert_eq!(
+            merged_active.gpus.as_ref().unwrap()[0].processes[0].pid,
+            4242
+        );
+
+        // Newly suspended GPU clears processes even when GPU_PROCESSES is unsampled.
+        let mut fresh_susp = LiveSnapshot::default();
+        fresh_susp.gpus = Some(vec![mk_gpu("Intel Iris Xe", true, None)]);
+        let merged_susp = merge_snapshot(&prev, fresh_susp, LiveMask::GPU);
+        assert!(merged_susp.gpus.as_ref().unwrap()[0].processes.is_empty());
+
+        // Sampling with GPU_PROCESSES replaces processes normally (empty clears old list).
+        let mut fresh_with_procs = LiveSnapshot::default();
+        fresh_with_procs.gpus = Some(vec![mk_gpu("Intel Iris Xe", false, Some(5))]);
+        let merged_with_procs = merge_snapshot(
+            &prev,
+            fresh_with_procs,
+            LiveMask::GPU | LiveMask::GPU_PROCESSES,
+        );
+        assert!(
+            merged_with_procs.gpus.as_ref().unwrap()[0]
+                .processes
+                .is_empty()
+        );
     }
 }

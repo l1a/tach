@@ -413,6 +413,13 @@ impl TelemetryHistory {
                 .or_insert_with(|| GraphScale::new(1024))
                 .update_peak(tx_max);
         }
+        let seen: HashSet<&str> = nets.iter().map(|n| n.interface.as_str()).collect();
+        self.net_iface_rx.retain(|k, _| seen.contains(k.as_str()));
+        self.net_iface_tx.retain(|k, _| seen.contains(k.as_str()));
+        self.net_iface_rx_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
+        self.net_iface_tx_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
         self.net_rx_total.push(rx_sum);
         self.net_tx_total.push(tx_sum);
         self.net_rx_ceil.update_peak(self.net_rx_total.max());
@@ -451,6 +458,13 @@ impl TelemetryHistory {
                 .or_insert_with(|| GraphScale::new(4096))
                 .update_peak(w_max);
         }
+        let seen: HashSet<&str> = disks.iter().map(|d| d.device.as_str()).collect();
+        self.disk_dev_read.retain(|k, _| seen.contains(k.as_str()));
+        self.disk_dev_write.retain(|k, _| seen.contains(k.as_str()));
+        self.disk_dev_read_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
+        self.disk_dev_write_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
         self.disk_read_total.push(r_sum);
         self.disk_write_total.push(w_sum);
         self.disk_read_ceil.update_peak(self.disk_read_total.max());
@@ -952,5 +966,28 @@ mod tests {
         let disk_missing = hist.disk_series(Some("nope"), now);
         assert_eq!(disk_missing.pinned_name, None);
         assert_eq!(disk_missing.lower_now, 2_400.0);
+
+        // Next tick without `eth0` or `nvme0n1` prunes stale entries and falls back to aggregate.
+        let mut wlan_only = retch_sysinfo::NetIoSnapshot::default();
+        wlan_only.interface = "wlan0".to_string();
+        wlan_only.rx_bytes_per_sec = 700.0;
+        wlan_only.tx_bytes_per_sec = 400.0;
+        hist.push_net(&[wlan_only]);
+
+        let mut sda_only = retch_sysinfo::DiskIoSnapshot::default();
+        sda_only.device = "sda".to_string();
+        sda_only.read_bytes_per_sec = 800.0;
+        sda_only.write_bytes_per_sec = 900.0;
+        hist.push_disk(&[sda_only]);
+
+        let eth_gone = hist.net_series(Some("eth0"), now);
+        assert_eq!(eth_gone.pinned_name, None);
+        assert_eq!(eth_gone.upper_now, 400.0);
+        assert_eq!(eth_gone.lower_now, 700.0);
+
+        let nvme_gone = hist.disk_series(Some("nvme0n1"), now);
+        assert_eq!(nvme_gone.pinned_name, None);
+        assert_eq!(nvme_gone.upper_now, 800.0);
+        assert_eq!(nvme_gone.lower_now, 900.0);
     }
 }
