@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, TabArg};
 use crate::ui::theme::{ColorOverrides, Theme, ThemeId};
+use crate::ui::views::processes::SortColumn;
 
 /// Minimum allowed sampling interval in milliseconds.
 pub const MIN_INTERVAL_MS: u64 = 200;
@@ -101,6 +102,37 @@ const TOP_LEVEL_KEY_BLOCKS: &[(&str, &str)] = &[
         r#"# Number of rolling history samples retained for wave graphs (clamped to 30..=600).
 # history_len = 120"#,
     ),
+    (
+        "process_sort",
+        r#"# Default sort column on Processes ("pid", "user", "state", "cpu", "gpu",
+# "memory", "disk_io", "uptime", or "name").
+# process_sort = "cpu""#,
+    ),
+    (
+        "process_sort_desc",
+        r#"# Sort descending on Processes (omitted uses the chosen column's default direction).
+# process_sort_desc = true"#,
+    ),
+    (
+        "process_tree",
+        r#"# Start Processes tab in tree view instead of flat table view.
+# process_tree = false"#,
+    ),
+    (
+        "overview_gpu",
+        r#"# Featured GPU on Overview ("auto", adapter index, card ID, or name substring).
+# overview_gpu = "auto""#,
+    ),
+    (
+        "net_interface",
+        r#"# Pin Network waves to one interface name (use "all" for aggregate traffic).
+# net_interface = "all""#,
+    ),
+    (
+        "disk_device",
+        r#"# Pin Disk I/O waves to one device name (use "all" for aggregate throughput).
+# disk_device = "all""#,
+    ),
 ];
 
 const DEFAULT_COLORS_BLOCK: &str = r##"# Optional semantic color overrides (alias: [custom_theme]).
@@ -148,6 +180,12 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "include_fuse",
     "include_loopback",
     "history_len",
+    "process_sort",
+    "process_sort_desc",
+    "process_tree",
+    "overview_gpu",
+    "net_interface",
+    "disk_device",
 ];
 
 /// All recognized `[colors]` / `[custom_theme]` keys (must stay 1:1 with [`ColorOverrides`]).
@@ -197,6 +235,12 @@ pub struct FileConfig {
     pub include_fuse: Option<bool>,
     pub include_loopback: Option<bool>,
     pub history_len: Option<usize>,
+    pub process_sort: Option<String>,
+    pub process_sort_desc: Option<bool>,
+    pub process_tree: Option<bool>,
+    pub overview_gpu: Option<String>,
+    pub net_interface: Option<String>,
+    pub disk_device: Option<String>,
 }
 
 /// Resolved runtime settings after merging defaults, config file, env, and CLI flags.
@@ -212,6 +256,12 @@ pub struct AppConfig {
     pub include_fuse: bool,
     pub include_loopback: bool,
     pub history_len: usize,
+    pub process_sort: SortColumn,
+    pub process_sort_desc: bool,
+    pub process_tree: bool,
+    pub overview_gpu: Option<String>,
+    pub net_interface: Option<String>,
+    pub disk_device: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -227,6 +277,12 @@ impl Default for AppConfig {
             include_fuse: false,
             include_loopback: false,
             history_len: DEFAULT_HISTORY_LEN,
+            process_sort: SortColumn::Cpu,
+            process_sort_desc: true,
+            process_tree: false,
+            overview_gpu: None,
+            net_interface: None,
+            disk_device: None,
         }
     }
 }
@@ -265,6 +321,12 @@ pub struct EffectiveConfig {
     pub include_fuse: bool,
     pub include_loopback: bool,
     pub history_len: usize,
+    pub process_sort: String,
+    pub process_sort_desc: bool,
+    pub process_tree: bool,
+    pub overview_gpu: Option<String>,
+    pub net_interface: Option<String>,
+    pub disk_device: Option<String>,
 }
 
 /// Complete configuration diagnostic report for `--print-config` and `--check-config`.
@@ -753,6 +815,13 @@ pub fn build_config_report(cli: &Cli, env_no_color: bool) -> Result<ConfigReport
             "warning: history_len {len} is outside {MIN_HISTORY_LEN}..={MAX_HISTORY_LEN} (clamped to {clamped})"
         ));
     }
+    if let Some(raw_sort) = loaded.file.process_sort.as_deref()
+        && SortColumn::parse_name(raw_sort).is_none()
+    {
+        warnings.push(format!(
+            "warning: unrecognized process_sort {raw_sort:?} (expected pid, user, state, cpu, gpu, memory, disk_io, uptime, or name)"
+        ));
+    }
     let themes_dirs = collect_themes_dirs(cli.config.as_deref());
     let merged = merge_config(loaded.file.clone(), cli, env_no_color, &themes_dirs)?;
     let effective = EffectiveConfig {
@@ -768,6 +837,12 @@ pub fn build_config_report(cli: &Cli, env_no_color: bool) -> Result<ConfigReport
         include_fuse: merged.include_fuse,
         include_loopback: merged.include_loopback,
         history_len: merged.history_len,
+        process_sort: merged.process_sort.config_name().to_string(),
+        process_sort_desc: merged.process_sort_desc,
+        process_tree: merged.process_tree,
+        overview_gpu: merged.overview_gpu,
+        net_interface: merged.net_interface,
+        disk_device: merged.disk_device,
     };
     Ok(ConfigReport {
         source_path: loaded.source_path,
@@ -838,9 +913,27 @@ pub fn format_config_report_text(report: &ConfigReport) -> String {
     let _ = writeln!(out, "  tab:              {}", eff.tab);
     let _ = writeln!(out, "  mirrored:         {}", eff.mirrored);
     let _ = writeln!(out, "  no_color:         {}", eff.no_color);
-    let _ = writeln!(out, "  include_fuse:     {}", eff.include_fuse);
-    let _ = writeln!(out, "  include_loopback: {}", eff.include_loopback);
-    let _ = writeln!(out, "  history_len:      {}", eff.history_len);
+    let _ = writeln!(out, "  include_fuse:      {}", eff.include_fuse);
+    let _ = writeln!(out, "  include_loopback:  {}", eff.include_loopback);
+    let _ = writeln!(out, "  history_len:       {}", eff.history_len);
+    let _ = writeln!(out, "  process_sort:      {}", eff.process_sort);
+    let _ = writeln!(out, "  process_sort_desc: {}", eff.process_sort_desc);
+    let _ = writeln!(out, "  process_tree:      {}", eff.process_tree);
+    let _ = writeln!(
+        out,
+        "  overview_gpu:      {}",
+        eff.overview_gpu.as_deref().unwrap_or("auto")
+    );
+    let _ = writeln!(
+        out,
+        "  net_interface:     {}",
+        eff.net_interface.as_deref().unwrap_or("all")
+    );
+    let _ = writeln!(
+        out,
+        "  disk_device:       {}",
+        eff.disk_device.as_deref().unwrap_or("all")
+    );
 
     out.push_str("\nWarnings:\n");
     if report.warnings.is_empty() {
@@ -1063,6 +1156,17 @@ fn resolve_theme(
     Ok((Theme::from_id(ThemeId::None, no_color), None))
 }
 
+fn normalize_pin_setting(raw: Option<String>, reset_word: &str) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(reset_word) {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 /// Merges defaults, parsed file config, `NO_COLOR`, and CLI flags into an [`AppConfig`].
 pub fn merge_config(
     file: FileConfig,
@@ -1093,6 +1197,20 @@ pub fn merge_config(
     if let Some(len) = file.history_len {
         cfg.history_len = len.clamp(MIN_HISTORY_LEN, MAX_HISTORY_LEN);
     }
+    cfg.process_sort = file
+        .process_sort
+        .as_deref()
+        .and_then(SortColumn::parse_name)
+        .unwrap_or(SortColumn::Cpu);
+    cfg.process_sort_desc = file
+        .process_sort_desc
+        .unwrap_or_else(|| cfg.process_sort.default_descending());
+    if let Some(tree) = file.process_tree {
+        cfg.process_tree = tree;
+    }
+    cfg.overview_gpu = normalize_pin_setting(file.overview_gpu.clone(), "auto");
+    cfg.net_interface = normalize_pin_setting(file.net_interface.clone(), "all");
+    cfg.disk_device = normalize_pin_setting(file.disk_device.clone(), "all");
 
     if let Some(ms) = cli.interval {
         cfg.interval_ms = ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
@@ -1750,6 +1868,91 @@ mod tests {
         let (_, created_new, fresh_adds) = merge_config_file(Some(&fresh_path)).unwrap();
         assert!(created_new);
         assert!(!fresh_adds.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_process_and_pin_defaults_parse_warn_and_merge_idempotently() {
+        let cli = Cli::parse_from(["tach"]);
+
+        // Column default direction applies when process_sort_desc is omitted.
+        let pid_file = FileConfig {
+            process_sort: Some("pid".to_string()),
+            process_tree: Some(true),
+            overview_gpu: Some("auto".to_string()),
+            net_interface: Some("all".to_string()),
+            disk_device: Some("all".to_string()),
+            ..Default::default()
+        };
+        let pid_cfg = merge_config(pid_file, &cli, false, &[]).unwrap();
+        assert_eq!(pid_cfg.process_sort, SortColumn::Pid);
+        assert!(!pid_cfg.process_sort_desc);
+        assert!(pid_cfg.process_tree);
+        assert_eq!(pid_cfg.overview_gpu, None);
+        assert_eq!(pid_cfg.net_interface, None);
+        assert_eq!(pid_cfg.disk_device, None);
+
+        // Explicit process_sort_desc and device pins override defaults.
+        let pinned_file = FileConfig {
+            process_sort: Some("rss".to_string()),
+            process_sort_desc: Some(false),
+            overview_gpu: Some("1".to_string()),
+            net_interface: Some("eth0".to_string()),
+            disk_device: Some("nvme0n1".to_string()),
+            ..Default::default()
+        };
+        let pinned_cfg = merge_config(pinned_file, &cli, false, &[]).unwrap();
+        assert_eq!(pinned_cfg.process_sort, SortColumn::Memory);
+        assert!(!pinned_cfg.process_sort_desc);
+        assert_eq!(pinned_cfg.overview_gpu.as_deref(), Some("1"));
+        assert_eq!(pinned_cfg.net_interface.as_deref(), Some("eth0"));
+        assert_eq!(pinned_cfg.disk_device.as_deref(), Some("nvme0n1"));
+
+        // Invalid process_sort emits a warning in build_config_report and falls back to Cpu.
+        let dir = temp_test_dir("pins");
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "process_sort = \"bogus\"\noverview_gpu = \"card1\"\nnet_interface = \"wlan0\"\ndisk_device = \"sda\"\n",
+        )
+        .unwrap();
+        let report_cli = Cli::parse_from(["tach", "--config", cfg_path.to_str().unwrap()]);
+        let report = build_config_report(&report_cli, false).unwrap();
+        assert_eq!(report.effective.process_sort, "cpu");
+        assert!(report.effective.process_sort_desc);
+        assert_eq!(report.effective.overview_gpu.as_deref(), Some("card1"));
+        assert_eq!(report.effective.net_interface.as_deref(), Some("wlan0"));
+        assert_eq!(report.effective.disk_device.as_deref(), Some("sda"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("process_sort") && w.contains("bogus")),
+            "expected invalid process_sort warning: {:?}",
+            report.warnings
+        );
+
+        // Generated config includes all 6 new keys and merge_defaults is idempotent on it.
+        let generated = default_config_content();
+        for key in [
+            "process_sort",
+            "process_sort_desc",
+            "process_tree",
+            "overview_gpu",
+            "net_interface",
+            "disk_device",
+        ] {
+            assert!(
+                generated.contains(&format!("# {key} = ")),
+                "missing {key} in generated config"
+            );
+        }
+        let (_merged, added) = merge_defaults(&generated);
+        assert!(
+            added.is_empty(),
+            "expected idempotent merge_defaults on generated config, got {added:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -110,6 +110,37 @@ impl SortColumn {
     pub const fn default_descending(self) -> bool {
         !matches!(self, Self::Pid | Self::User | Self::State | Self::Name)
     }
+
+    /// Parses a process sort column name from `config.toml`.
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pid" => Some(Self::Pid),
+            "user" => Some(Self::User),
+            "state" | "s" => Some(Self::State),
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "mem" | "memory" | "rss" => Some(Self::Memory),
+            "io" | "disk" | "disk_io" | "disk-io" => Some(Self::DiskIo),
+            "up" | "uptime" => Some(Self::Uptime),
+            "name" | "cmd" | "command" => Some(Self::Name),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `config.toml` key value for this sort column.
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            Self::Pid => "pid",
+            Self::User => "user",
+            Self::State => "state",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Memory => "memory",
+            Self::DiskIo => "disk_io",
+            Self::Uptime => "uptime",
+            Self::Name => "name",
+        }
+    }
 }
 
 /// Ordered selectable signals shown in the signal modal.

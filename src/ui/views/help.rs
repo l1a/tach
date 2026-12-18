@@ -31,6 +31,14 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Toggle mirrored / stacked I/O waves (Overview, Net/Disk)",
     ),
     (
+        "G",
+        "Cycle / pin featured GPU on Overview (Esc resets to Auto)",
+    ),
+    (
+        "n / d / Click",
+        "Pin Net interface or Disk device wave on Net/Disk (Esc resets)",
+    ),
+    (
         "↑/↓ j/k Ctrl-U/D",
         "Scroll Processes, Inspector, Net/Disk & Sensors (PgUp/PgDn/Home/End)",
     ),

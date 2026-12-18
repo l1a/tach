@@ -14,9 +14,10 @@ use ratatui::widgets::Widget;
 use crate::collector::TelemetryState;
 use crate::format::{
     format_bit_rate, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
-    format_pct, format_rate, format_temp, format_watts, truncate_ellipsis,
+    format_pct, format_psi_short, format_rate, format_temp, format_watts, truncate_ellipsis,
 };
 use crate::history::{effective_gpu_util_pct, gpu_series_key};
+use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
 use crate::ui::views::gpu::{EngineRow, engine_ramp, gpu_suspended_badge, resolve_gpu_engines};
 use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel, RateUnit};
@@ -33,6 +34,9 @@ pub fn render(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    overview_gpu_pin: Option<&str>,
+    pinned_net: Option<&str>,
+    pinned_disk: Option<&str>,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -58,8 +62,27 @@ pub fn render(
         .split(area);
 
     render_cpu_band(buf, rows[0], state, scroll_frac, anims, now, theme);
-    render_mem_gpu_band(buf, rows[1], state, scroll_frac, anims, now, theme);
-    render_io_band(buf, rows[2], state, scroll_frac, mirrored, now, theme);
+    render_mem_gpu_band(
+        buf,
+        rows[1],
+        state,
+        scroll_frac,
+        overview_gpu_pin,
+        anims,
+        now,
+        theme,
+    );
+    render_io_band(
+        buf,
+        rows[2],
+        state,
+        scroll_frac,
+        mirrored,
+        pinned_net,
+        pinned_disk,
+        now,
+        theme,
+    );
     render_top_procs_band(buf, rows[3], state, theme);
 }
 
@@ -99,22 +122,26 @@ fn render_cpu_band(
         .load_avg
         .map(|[a, b, c]| format!("  load {a:.2} {b:.2} {c:.2}"))
         .unwrap_or_default();
-    draw_section_header_spans(
-        buf,
-        header_area,
-        "CPU",
-        &[
-            (&cpu_lead, theme.cpu),
-            (&cpu_usr, theme.cpu),
-            (" ", theme.fg_muted),
-            (&cpu_sys, theme.cpu_sys),
-            (" ", theme.fg_muted),
-            (&cpu_io, theme.cpu_iowait),
-            (&cpu_load, theme.fg_muted),
-        ],
-        theme.cpu,
-        theme,
-    );
+    let cpu_psi = state
+        .snapshot
+        .pressure
+        .as_ref()
+        .and_then(|p| p.cpu.as_ref())
+        .map(|p| (format_psi_short(&p.some), p.some.avg10));
+    let mut cpu_spans = vec![
+        (cpu_lead.as_str(), theme.cpu),
+        (cpu_usr.as_str(), theme.cpu),
+        (" ", theme.fg_muted),
+        (cpu_sys.as_str(), theme.cpu_sys),
+        (" ", theme.fg_muted),
+        (cpu_io.as_str(), theme.cpu_iowait),
+        (cpu_load.as_str(), theme.fg_muted),
+    ];
+    if let Some((ref psi_text, avg10)) = cpu_psi {
+        cpu_spans.push(("  psi ", theme.fg_dim));
+        cpu_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
+    }
+    draw_section_header_spans(buf, header_area, "CPU", &cpu_spans, theme.cpu, theme);
 
     let cols = if body.width >= 68 {
         Layout::default()
@@ -160,11 +187,13 @@ fn render_cpu_band(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_mem_gpu_band(
     buf: &mut Buffer,
     area: Rect,
     state: &TelemetryState,
     scroll_frac: f64,
+    overview_gpu_pin: Option<&str>,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -188,11 +217,22 @@ fn render_mem_gpu_band(
             format_bytes(mem.total_bytes),
             format_pct(pct)
         );
-        draw_section_header(
+        let mem_psi = state
+            .snapshot
+            .pressure
+            .as_ref()
+            .and_then(|p| p.memory.as_ref())
+            .map(|p| (format_psi_short(&p.some), p.some.avg10));
+        let mut mem_spans = vec![(metric.as_str(), theme.mem_active)];
+        if let Some((ref psi_text, avg10)) = mem_psi {
+            mem_spans.push(("  psi ", theme.fg_dim));
+            mem_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
+        }
+        draw_section_header_spans(
             buf,
             Rect::new(m_area.x, m_area.y, m_area.width, 1),
             "Memory",
-            &metric,
+            &mem_spans,
             theme.mem_active,
             theme,
         );
@@ -314,7 +354,7 @@ fn render_mem_gpu_band(
         return;
     }
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
-    if let Some((gpu_idx, gpu)) = select_overview_gpu(gpus) {
+    if let Some((gpu_idx, gpu, is_pinned)) = resolve_overview_gpu(gpus, overview_gpu_pin) {
         let key = gpu_series_key(gpu_idx, &gpu.name);
         let known = state
             .history
@@ -327,10 +367,15 @@ fn render_mem_gpu_band(
         } else {
             format_gpu_overview_metrics(gpu, !known.is_empty())
         };
+        let gpu_title = if is_pinned {
+            format!("GPU [pin] {}", truncate_ellipsis(&gpu.name, 14))
+        } else {
+            format!("GPU {}", truncate_ellipsis(&gpu.name, 18))
+        };
         draw_section_header(
             buf,
             Rect::new(g_area.x, g_area.y, g_area.width, 1),
-            &format!("GPU {}", truncate_ellipsis(&gpu.name, 18)),
+            &gpu_title,
             &state_tag,
             if gpu.suspended {
                 theme.fg_dim
@@ -467,6 +512,37 @@ pub(crate) fn select_overview_gpu(
     })
 }
 
+/// Selects the pinned GPU on `1 Overview` (by index, `card_id`, or name substring),
+/// falling back to [`select_overview_gpu`] when unpinned or unmatched.
+pub(crate) fn resolve_overview_gpu<'a>(
+    gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+    pin: Option<&str>,
+) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot, bool)> {
+    if let Some(raw) = pin.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(idx) = raw.parse::<usize>()
+            && let Some(gpu) = gpus.get(idx)
+        {
+            return Some((idx, gpu, true));
+        }
+        if let Some((idx, gpu)) = gpus.iter().enumerate().find(|(_, g)| {
+            g.card_id
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(raw))
+        }) {
+            return Some((idx, gpu, true));
+        }
+        let lower = raw.to_ascii_lowercase();
+        if let Some((idx, gpu)) = gpus
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.name.to_ascii_lowercase().contains(&lower))
+        {
+            return Some((idx, gpu, true));
+        }
+    }
+    select_overview_gpu(gpus).map(|(idx, gpu)| (idx, gpu, false))
+}
+
 fn format_gpu_overview_metrics(
     gpu: &retch_sysinfo::GpuLiveSnapshot,
     has_known_engines: bool,
@@ -567,12 +643,15 @@ pub(crate) fn render_overview_gpu_engines(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_io_band(
     buf: &mut Buffer,
     area: Rect,
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    pinned_net: Option<&str>,
+    pinned_disk: Option<&str>,
     now: Instant,
     theme: &Theme,
 ) {
@@ -585,14 +664,17 @@ fn render_io_band(
         state.history.capacity(),
         state.sample_interval,
     ));
-    let rx_now = state.history.net_rx_total.latest().unwrap_or(0.0);
-    let tx_now = state.history.net_tx_total.latest().unwrap_or(0.0);
-    let tx_str = format!("↑ {}", format_bit_rate(tx_now));
-    let rx_str = format!("↓ {}", format_bit_rate(rx_now));
+    let net_series = state.history.net_series(pinned_net, now);
+    let tx_str = format!("↑ {}", format_bit_rate(net_series.upper_now));
+    let rx_str = format!("↓ {}", format_bit_rate(net_series.lower_now));
+    let net_title = match net_series.pinned_name {
+        Some(ref name) => format!("Net [{}]", truncate_ellipsis(name, 10)),
+        None => "Net".to_string(),
+    };
     draw_section_header_spans(
         buf,
         Rect::new(cols[0].x, cols[0].y, cols[0].width, 1),
-        "Net",
+        &net_title,
         &[
             (&tx_str, theme.net_tx),
             ("  ", theme.fg_muted),
@@ -603,17 +685,11 @@ fn render_io_band(
     );
     if cols[0].height >= 2 {
         DualWavePanel {
-            upper: &state.history.net_tx_total.to_vec(),
-            lower: &state.history.net_rx_total.to_vec(),
+            upper: &net_series.upper,
+            lower: &net_series.lower,
             window: state.history.capacity(),
-            upper_max: state
-                .history
-                .net_tx_ceil
-                .ceiling_with_peak_at(state.history.net_tx_total.max(), now),
-            lower_max: state
-                .history
-                .net_rx_ceil
-                .ceiling_with_peak_at(state.history.net_rx_total.max(), now),
+            upper_max: net_series.upper_max,
+            lower_max: net_series.lower_max,
             upper_tag: "TX",
             lower_tag: "RX",
             upper_ramp: theme.net_tx_ramp,
@@ -638,35 +714,43 @@ fn render_io_band(
         cols[1].width.saturating_sub(1),
         cols[1].height,
     );
-    let r_now = state.history.disk_read_total.latest().unwrap_or(0.0);
-    let w_now = state.history.disk_write_total.latest().unwrap_or(0.0);
-    let r_str = format!("R {}", format_rate(r_now));
-    let w_str = format!("W {}", format_rate(w_now));
+    let disk_series = state.history.disk_series(pinned_disk, now);
+    let r_str = format!("R {}", format_rate(disk_series.upper_now));
+    let w_str = format!("W {}", format_rate(disk_series.lower_now));
+    let disk_title = match disk_series.pinned_name {
+        Some(ref name) => format!("Disk [{}]", truncate_ellipsis(name, 10)),
+        None => "Disk".to_string(),
+    };
+    let io_psi = state
+        .snapshot
+        .pressure
+        .as_ref()
+        .and_then(|p| p.io.as_ref())
+        .map(|p| (format_psi_short(&p.some), p.some.avg10));
+    let mut disk_spans = vec![
+        (r_str.as_str(), theme.disk_r),
+        ("  ", theme.fg_muted),
+        (w_str.as_str(), theme.disk_w),
+    ];
+    if let Some((ref psi_text, avg10)) = io_psi {
+        disk_spans.push(("  psi ", theme.fg_dim));
+        disk_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
+    }
     draw_section_header_spans(
         buf,
         Rect::new(d_area.x, d_area.y, d_area.width, 1),
-        "Disk",
-        &[
-            (&r_str, theme.disk_r),
-            ("  ", theme.fg_muted),
-            (&w_str, theme.disk_w),
-        ],
+        &disk_title,
+        &disk_spans,
         theme.disk_r,
         theme,
     );
     if d_area.height >= 2 {
         DualWavePanel {
-            upper: &state.history.disk_read_total.to_vec(),
-            lower: &state.history.disk_write_total.to_vec(),
+            upper: &disk_series.upper,
+            lower: &disk_series.lower,
             window: state.history.capacity(),
-            upper_max: state
-                .history
-                .disk_read_ceil
-                .ceiling_with_peak_at(state.history.disk_read_total.max(), now),
-            lower_max: state
-                .history
-                .disk_write_ceil
-                .ceiling_with_peak_at(state.history.disk_write_total.max(), now),
+            upper_max: disk_series.upper_max,
+            lower_max: disk_series.lower_max,
             upper_tag: "READ",
             lower_tag: "WRITE",
             upper_ramp: theme.disk_r_ramp,
@@ -834,5 +918,36 @@ mod tests {
             mk_gpu("Card1", true, None, 0),
         ];
         assert_eq!(select_overview_gpu(&case7).map(|(i, _)| i), Some(0));
+    }
+
+    #[test]
+    fn resolve_overview_gpu_pins_by_index_card_id_or_name_and_falls_back() {
+        let mut g0 = mk_gpu("Intel Iris Xe", false, Some(25), 2);
+        g0.card_id = Some("card0".to_string());
+        let mut g1 = mk_gpu("NVIDIA GeForce MX550", true, None, 0);
+        g1.card_id = Some("card1".to_string());
+        let gpus = [g0, g1];
+
+        assert_eq!(
+            resolve_overview_gpu(&gpus, None).map(|(i, _, p)| (i, p)),
+            Some((0, false))
+        );
+        assert_eq!(
+            resolve_overview_gpu(&gpus, Some("1")).map(|(i, _, p)| (i, p)),
+            Some((1, true))
+        );
+        assert_eq!(
+            resolve_overview_gpu(&gpus, Some("CARD1")).map(|(i, _, p)| (i, p)),
+            Some((1, true))
+        );
+        assert_eq!(
+            resolve_overview_gpu(&gpus, Some("mx550")).map(|(i, _, p)| (i, p)),
+            Some((1, true))
+        );
+        assert_eq!(
+            resolve_overview_gpu(&gpus, Some("nonexistent")).map(|(i, _, p)| (i, p)),
+            Some((0, false))
+        );
+        assert!(resolve_overview_gpu(&[], Some("0")).is_none());
     }
 }

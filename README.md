@@ -6,19 +6,20 @@ Combining `btop`-class system depth with smooth-scrolling 2×4 braille area wave
 
 ## Status
 
-Current `v0.3.8` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.11`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.9` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
-- **Unified Overview (`1`)**: CPU wave + P/E-aware core grid, segmented Memory + ZRAM/Swap bar, GPU wave + slim VRAM meter/compact inline engine readout/D3cold status, side-by-side mirrored Net TX/RX (`bps`/`Kbps`/`Mbps`/`Gbps`) and Disk R/W (`B/s`/`KiB/s`/`MiB/s`) waves, and top processes table.
-- **CPU (`2`)**: Breakdown waves (user/sys/iowait), per-core matrix with MHz and P/E badges, load average, uptime, RAPL power, and a conditional mini Top Processes table when vertical space permits (`Enter` jumps to `5 Processes`).
+- **Unified Overview (`1`)**: CPU wave + P/E-aware core grid, segmented Memory + ZRAM/Swap bar, GPU wave + slim VRAM meter/compact inline engine readout/D3cold status (with multi-GPU pinning via `G`/`overview_gpu`), Linux Pressure Stall Information (`psi`) readouts on CPU/Memory/Disk headers, side-by-side mirrored Net TX/RX (`bps`/`Kbps`/`Mbps`/`Gbps`) and Disk R/W (`B/s`/`KiB/s`/`MiB/s`) waves (following active NIC/disk pins), and top processes table.
+- **CPU (`2`)**: Breakdown waves (user/sys/iowait), per-core matrix with MHz and P/E badges, load average, uptime, RAPL power, Linux CPU PSI triplet (`10s/60s/300s`), and a conditional mini Top Processes table when vertical space permits (`Enter` jumps to `5 Processes`).
 - **GPU/NPU (`3`)**: Per-GPU utilization and VRAM waves, per-engine utilization breakdown (`GFX`, `Compute`, `Copy`, `Video`, etc.), clocks, temp, power, memory bus busy %, D3cold indicator, scrollable `GPU Processes` table (sortable by `GPU%`/`VRAM`/`CPU%`/`PID`/`COMMAND` with `Enter`/`i` jumping straight into the Process Inspector), live NPU utilization wave/telemetry, and battery telemetry.
-- **Net/Disk (`4`)**: Consistent with `Overview` (Network left, Disk right): scrollable per-interface mirrored Net TX/RX in bits/sec with packet rates, errors, and link speed, and scrollable per-device mirrored Disk R/W in bytes/sec with IOPS, `busy%`, and filesystem glow bars (scrollbars + overflow badges, `↑`/`↓`/`j`/`k`/`Ctrl-U`/`Ctrl-D`/wheel, `←`/`→`/`[`/`]`/click to focus pane).
+- **Net/Disk (`4`)**: Consistent with `Overview` (Network left, Disk right): scrollable per-interface mirrored Net TX/RX in bits/sec with packet rates, errors, and link speed, scrollable per-device mirrored Disk R/W in bytes/sec with IOPS, `busy%`, Linux I/O PSI triplet, and filesystem glow bars, plus per-NIC/per-disk wave pinning (`n`/`d`/click row/`Esc` or `net_interface`/`disk_device` config), scrollbars + overflow badges, `↑`/`↓`/`j`/`k`/`Ctrl-U`/`Ctrl-D`/wheel, and `←`/`→`/`[`/`]`/click to focus pane.
 - **Processes (`5`)**: Tree/flat views (`t`), live filter (`/`), full column sorting across all visible columns (`PID`, `USER`, `S`, `CPU%`, width-gated `GPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND` via click, `s`/`S`/`<`/`>`/`←`/`→`, `c`/`g`/`M`/`p`/`u`/`U`/`n`/`d`, and `r`/`R` to reverse — works in both table and inspector views), full-tab `rustnet`-style Process Inspector (`i`/`Enter`) backed by on-demand `retch_sysinfo::inspect_process` (identity, scheduling/CPU, memory/faults/OOM, disk I/O & FDs/handles, conditional `GPU` card with per-engine bars, conditional `Network & Sockets` card showing TCP/UDP endpoints/states and Unix socket counts, lineage & direct-children subtree totals, paths & wrapped command line, expandable on-demand `Environment` viewer via `e` with sensitive values masked by default and `v` reveal/mask toggle, 3-row continuity strip, vertical scrollbar + overflow badge, inspector-first `↑`/`↓`/`j`/`k`/`Ctrl-U`/`Ctrl-D`/`PgUp`/`PgDn`/wheel scrolling and `←`/`→`/`[`/`]` process switching), and PID-reuse-safe signaling (`K`/`x`).
 - **Sensors (`6`)**: Grouped thermal readings with sparklines and thresholds, fan RPM glow bars, RAPL/hwmon power draw, and battery telemetry.
 - **Headless modes**: `--json` (single warmed snapshot) and `--jsonl` (streaming NDJSON).
 - **Shell completions, desktop integration & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted), Linux `.desktop` entry (`Terminal=true`) with scalable SVG and 256×256 PNG icons packaged across RPM/DEB/AUR/tarballs, and `man tach` (`man/tach.1`).
-- **Config management CLI**: `--generate-config`, `--write-config [PATH]`, `--merge-config`, `--print-config` (supports `--json`), and `--check-config` (exits non-zero on errors or warnings, supports `--json`).
+- **Config management CLI**: `--generate-config`, `--write-config [PATH]`, `--merge-config`, `--print-config` (supports `--json`), and `--check-config` (exits non-zero on errors or warnings, supports `--json`), including persistent defaults for `process_sort`, `process_sort_desc`, `process_tree`, `overview_gpu`, `net_interface`, and `disk_device`.
+- **Tab-adaptive polling**: Skips `PROCESSES` and `GPU_PROCESSES` scans on tabs that do not display them (while keeping core wave series live and immediately refreshing on tab switch).
 - **Themes**: `none` (default — inherits terminal default background/foreground with ANSI accents), `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi`, plus external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, and `NO_COLOR` / `--no-color`.
 
 ## Build & Run
@@ -66,6 +67,8 @@ tach --check-config                    # validate config (non-zero exit on error
 - `+` / `-`: Faster / slower sampling interval (`200 ms`–`10 s`)
 - `T`: Cycle theme
 - `m`: Toggle mirrored dual-horizon / stacked I/O wave layout
+- `G`: Cycle / pin featured GPU on `Overview` (`Esc` resets to Auto)
+- `n` / `d` / Click: Pin Network interface or Disk device wave on `Net/Disk` (`Esc` resets)
 - `?` / `h`: Toggle help overlay
 - `q` / `Ctrl-C`: Quit
 

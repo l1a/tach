@@ -11,7 +11,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
-use crate::format::{format_duration, format_freq_mhz, format_pct, format_watts};
+use crate::format::{
+    format_duration, format_freq_mhz, format_pct, format_psi_triplet, format_watts,
+};
 use crate::ui::theme::Theme;
 use crate::ui::views::dashboard::render_top_procs_table;
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
@@ -144,6 +146,14 @@ pub fn render(
     }
     if let Some(r) = cpu.procs_running {
         bd_parts.push(format!("run {r}"));
+    }
+    if let Some(cpu_psi) = state
+        .snapshot
+        .pressure
+        .as_ref()
+        .and_then(|p| p.cpu.as_ref())
+    {
+        bd_parts.push(format!("psi {}", format_psi_triplet(&cpu_psi.some)));
     }
     let bd_header = bd_parts.join("  ");
     draw_section_header(buf, chunks[2], "Breakdown", &bd_header, theme.accent, theme);

@@ -221,6 +221,18 @@ fn merge_known_engines<'a>(
     }
 }
 
+/// Resolved dual-channel I/O wave series (either pinned to one device or aggregate).
+#[derive(Debug, Clone)]
+pub struct DualIoSeries {
+    pub upper: Vec<f64>,
+    pub lower: Vec<f64>,
+    pub upper_max: f64,
+    pub lower_max: f64,
+    pub upper_now: f64,
+    pub lower_now: f64,
+    pub pinned_name: Option<String>,
+}
+
 /// Rolling time-series history across all telemetry subsystems.
 #[derive(Debug, Clone)]
 pub struct TelemetryHistory {
@@ -243,12 +255,16 @@ pub struct TelemetryHistory {
     pub net_tx_ceil: GraphScale,
     pub net_iface_rx: HashMap<String, RingSeries>,
     pub net_iface_tx: HashMap<String, RingSeries>,
+    pub net_iface_rx_ceil: HashMap<String, GraphScale>,
+    pub net_iface_tx_ceil: HashMap<String, GraphScale>,
     pub disk_read_total: RingSeries,
     pub disk_write_total: RingSeries,
     pub disk_read_ceil: GraphScale,
     pub disk_write_ceil: GraphScale,
     pub disk_dev_read: HashMap<String, RingSeries>,
     pub disk_dev_write: HashMap<String, RingSeries>,
+    pub disk_dev_read_ceil: HashMap<String, GraphScale>,
+    pub disk_dev_write_ceil: HashMap<String, GraphScale>,
     pub sensor_temps: HashMap<String, RingSeries>,
 }
 
@@ -276,12 +292,16 @@ impl TelemetryHistory {
             net_tx_ceil: GraphScale::new(1024),
             net_iface_rx: HashMap::new(),
             net_iface_tx: HashMap::new(),
+            net_iface_rx_ceil: HashMap::new(),
+            net_iface_tx_ceil: HashMap::new(),
             disk_read_total: RingSeries::new(cap),
             disk_write_total: RingSeries::new(cap),
             disk_read_ceil: GraphScale::new(4096),
             disk_write_ceil: GraphScale::new(4096),
             disk_dev_read: HashMap::new(),
             disk_dev_write: HashMap::new(),
+            disk_dev_read_ceil: HashMap::new(),
+            disk_dev_write_ceil: HashMap::new(),
             sensor_temps: HashMap::new(),
         }
     }
@@ -368,15 +388,38 @@ impl TelemetryHistory {
         for n in nets {
             rx_sum += n.rx_bytes_per_sec.max(0.0);
             tx_sum += n.tx_bytes_per_sec.max(0.0);
-            self.net_iface_rx
+            let rx_max = {
+                let s = self
+                    .net_iface_rx
+                    .entry(n.interface.clone())
+                    .or_insert_with(|| RingSeries::new(self.cap));
+                s.push(n.rx_bytes_per_sec);
+                s.max()
+            };
+            self.net_iface_rx_ceil
                 .entry(n.interface.clone())
-                .or_insert_with(|| RingSeries::new(self.cap))
-                .push(n.rx_bytes_per_sec);
-            self.net_iface_tx
+                .or_insert_with(|| GraphScale::new(1024))
+                .update_peak(rx_max);
+            let tx_max = {
+                let s = self
+                    .net_iface_tx
+                    .entry(n.interface.clone())
+                    .or_insert_with(|| RingSeries::new(self.cap));
+                s.push(n.tx_bytes_per_sec);
+                s.max()
+            };
+            self.net_iface_tx_ceil
                 .entry(n.interface.clone())
-                .or_insert_with(|| RingSeries::new(self.cap))
-                .push(n.tx_bytes_per_sec);
+                .or_insert_with(|| GraphScale::new(1024))
+                .update_peak(tx_max);
         }
+        let seen: HashSet<&str> = nets.iter().map(|n| n.interface.as_str()).collect();
+        self.net_iface_rx.retain(|k, _| seen.contains(k.as_str()));
+        self.net_iface_tx.retain(|k, _| seen.contains(k.as_str()));
+        self.net_iface_rx_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
+        self.net_iface_tx_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
         self.net_rx_total.push(rx_sum);
         self.net_tx_total.push(tx_sum);
         self.net_rx_ceil.update_peak(self.net_rx_total.max());
@@ -390,20 +433,124 @@ impl TelemetryHistory {
         for d in disks {
             r_sum += d.read_bytes_per_sec.max(0.0);
             w_sum += d.write_bytes_per_sec.max(0.0);
-            self.disk_dev_read
+            let r_max = {
+                let s = self
+                    .disk_dev_read
+                    .entry(d.device.clone())
+                    .or_insert_with(|| RingSeries::new(self.cap));
+                s.push(d.read_bytes_per_sec);
+                s.max()
+            };
+            self.disk_dev_read_ceil
                 .entry(d.device.clone())
-                .or_insert_with(|| RingSeries::new(self.cap))
-                .push(d.read_bytes_per_sec);
-            self.disk_dev_write
+                .or_insert_with(|| GraphScale::new(4096))
+                .update_peak(r_max);
+            let w_max = {
+                let s = self
+                    .disk_dev_write
+                    .entry(d.device.clone())
+                    .or_insert_with(|| RingSeries::new(self.cap));
+                s.push(d.write_bytes_per_sec);
+                s.max()
+            };
+            self.disk_dev_write_ceil
                 .entry(d.device.clone())
-                .or_insert_with(|| RingSeries::new(self.cap))
-                .push(d.write_bytes_per_sec);
+                .or_insert_with(|| GraphScale::new(4096))
+                .update_peak(w_max);
         }
+        let seen: HashSet<&str> = disks.iter().map(|d| d.device.as_str()).collect();
+        self.disk_dev_read.retain(|k, _| seen.contains(k.as_str()));
+        self.disk_dev_write.retain(|k, _| seen.contains(k.as_str()));
+        self.disk_dev_read_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
+        self.disk_dev_write_ceil
+            .retain(|k, _| seen.contains(k.as_str()));
         self.disk_read_total.push(r_sum);
         self.disk_write_total.push(w_sum);
         self.disk_read_ceil.update_peak(self.disk_read_total.max());
         self.disk_write_ceil
             .update_peak(self.disk_write_total.max());
+    }
+
+    /// Resolves network TX (upper) and RX (lower) series for a pinned interface or aggregate.
+    pub fn net_series(&self, pinned: Option<&str>, now: Instant) -> DualIoSeries {
+        if let Some(name) = pinned
+            && let (Some(tx), Some(rx)) = (self.net_iface_tx.get(name), self.net_iface_rx.get(name))
+        {
+            let tx_peak = tx.max();
+            let rx_peak = rx.max();
+            return DualIoSeries {
+                upper: tx.to_vec(),
+                lower: rx.to_vec(),
+                upper_max: self
+                    .net_iface_tx_ceil
+                    .get(name)
+                    .map_or(tx_peak.max(1024.0), |c| {
+                        c.ceiling_with_peak_at(tx_peak, now)
+                    }),
+                lower_max: self
+                    .net_iface_rx_ceil
+                    .get(name)
+                    .map_or(rx_peak.max(1024.0), |c| {
+                        c.ceiling_with_peak_at(rx_peak, now)
+                    }),
+                upper_now: tx.latest().unwrap_or(0.0),
+                lower_now: rx.latest().unwrap_or(0.0),
+                pinned_name: Some(name.to_string()),
+            };
+        }
+        DualIoSeries {
+            upper: self.net_tx_total.to_vec(),
+            lower: self.net_rx_total.to_vec(),
+            upper_max: self
+                .net_tx_ceil
+                .ceiling_with_peak_at(self.net_tx_total.max(), now),
+            lower_max: self
+                .net_rx_ceil
+                .ceiling_with_peak_at(self.net_rx_total.max(), now),
+            upper_now: self.net_tx_total.latest().unwrap_or(0.0),
+            lower_now: self.net_rx_total.latest().unwrap_or(0.0),
+            pinned_name: None,
+        }
+    }
+
+    /// Resolves disk read (upper) and write (lower) series for a pinned device or aggregate.
+    pub fn disk_series(&self, pinned: Option<&str>, now: Instant) -> DualIoSeries {
+        if let Some(name) = pinned
+            && let (Some(read), Some(write)) =
+                (self.disk_dev_read.get(name), self.disk_dev_write.get(name))
+        {
+            let r_peak = read.max();
+            let w_peak = write.max();
+            return DualIoSeries {
+                upper: read.to_vec(),
+                lower: write.to_vec(),
+                upper_max: self
+                    .disk_dev_read_ceil
+                    .get(name)
+                    .map_or(r_peak.max(4096.0), |c| c.ceiling_with_peak_at(r_peak, now)),
+                lower_max: self
+                    .disk_dev_write_ceil
+                    .get(name)
+                    .map_or(w_peak.max(4096.0), |c| c.ceiling_with_peak_at(w_peak, now)),
+                upper_now: read.latest().unwrap_or(0.0),
+                lower_now: write.latest().unwrap_or(0.0),
+                pinned_name: Some(name.to_string()),
+            };
+        }
+        DualIoSeries {
+            upper: self.disk_read_total.to_vec(),
+            lower: self.disk_write_total.to_vec(),
+            upper_max: self
+                .disk_read_ceil
+                .ceiling_with_peak_at(self.disk_read_total.max(), now),
+            lower_max: self
+                .disk_write_ceil
+                .ceiling_with_peak_at(self.disk_write_total.max(), now),
+            upper_now: self.disk_read_total.latest().unwrap_or(0.0),
+            lower_now: self.disk_write_total.latest().unwrap_or(0.0),
+            pinned_name: None,
+        }
     }
 
     /// Returns `true` when any auto-scaled I/O ceiling is mid-transition at `now`.
@@ -412,6 +559,22 @@ impl TelemetryHistory {
             || self.net_tx_ceil.is_transitioning(now)
             || self.disk_read_ceil.is_transitioning(now)
             || self.disk_write_ceil.is_transitioning(now)
+            || self
+                .net_iface_rx_ceil
+                .values()
+                .any(|s| s.is_transitioning(now))
+            || self
+                .net_iface_tx_ceil
+                .values()
+                .any(|s| s.is_transitioning(now))
+            || self
+                .disk_dev_read_ceil
+                .values()
+                .any(|s| s.is_transitioning(now))
+            || self
+                .disk_dev_write_ceil
+                .values()
+                .any(|s| s.is_transitioning(now))
     }
 
     /// Pushes sensor temperature readings keyed by `"{chip}:{label}"`.
@@ -750,5 +913,81 @@ mod tests {
         assert_eq!(known[0].0, "GFX");
         assert_eq!(known[1].0, "Copy");
         assert_eq!(known[2].0, "Media");
+    }
+
+    #[test]
+    fn dual_io_series_returns_pinned_device_and_falls_back_to_aggregate() {
+        let mut hist = TelemetryHistory::new(10);
+        let mut eth0 = retch_sysinfo::NetIoSnapshot::default();
+        eth0.interface = "eth0".to_string();
+        eth0.rx_bytes_per_sec = 100.0;
+        eth0.tx_bytes_per_sec = 200.0;
+        let mut wlan0 = retch_sysinfo::NetIoSnapshot::default();
+        wlan0.interface = "wlan0".to_string();
+        wlan0.rx_bytes_per_sec = 500.0;
+        wlan0.tx_bytes_per_sec = 300.0;
+        hist.push_net(&[eth0, wlan0]);
+
+        let mut nvme = retch_sysinfo::DiskIoSnapshot::default();
+        nvme.device = "nvme0n1".to_string();
+        nvme.read_bytes_per_sec = 1_000.0;
+        nvme.write_bytes_per_sec = 2_000.0;
+        let mut sda = retch_sysinfo::DiskIoSnapshot::default();
+        sda.device = "sda".to_string();
+        sda.read_bytes_per_sec = 300.0;
+        sda.write_bytes_per_sec = 400.0;
+        hist.push_disk(&[nvme, sda]);
+
+        let now = Instant::now();
+        let net_agg = hist.net_series(None, now);
+        assert_eq!(net_agg.pinned_name, None);
+        assert_eq!(net_agg.upper_now, 500.0);
+        assert_eq!(net_agg.lower_now, 600.0);
+
+        let net_pin = hist.net_series(Some("eth0"), now);
+        assert_eq!(net_pin.pinned_name.as_deref(), Some("eth0"));
+        assert_eq!(net_pin.upper_now, 200.0);
+        assert_eq!(net_pin.lower_now, 100.0);
+
+        let net_missing = hist.net_series(Some("missing0"), now);
+        assert_eq!(net_missing.pinned_name, None);
+        assert_eq!(net_missing.upper_now, 500.0);
+
+        let disk_agg = hist.disk_series(None, now);
+        assert_eq!(disk_agg.pinned_name, None);
+        assert_eq!(disk_agg.upper_now, 1_300.0);
+        assert_eq!(disk_agg.lower_now, 2_400.0);
+
+        let disk_pin = hist.disk_series(Some("nvme0n1"), now);
+        assert_eq!(disk_pin.pinned_name.as_deref(), Some("nvme0n1"));
+        assert_eq!(disk_pin.upper_now, 1_000.0);
+        assert_eq!(disk_pin.lower_now, 2_000.0);
+
+        let disk_missing = hist.disk_series(Some("nope"), now);
+        assert_eq!(disk_missing.pinned_name, None);
+        assert_eq!(disk_missing.lower_now, 2_400.0);
+
+        // Next tick without `eth0` or `nvme0n1` prunes stale entries and falls back to aggregate.
+        let mut wlan_only = retch_sysinfo::NetIoSnapshot::default();
+        wlan_only.interface = "wlan0".to_string();
+        wlan_only.rx_bytes_per_sec = 700.0;
+        wlan_only.tx_bytes_per_sec = 400.0;
+        hist.push_net(&[wlan_only]);
+
+        let mut sda_only = retch_sysinfo::DiskIoSnapshot::default();
+        sda_only.device = "sda".to_string();
+        sda_only.read_bytes_per_sec = 800.0;
+        sda_only.write_bytes_per_sec = 900.0;
+        hist.push_disk(&[sda_only]);
+
+        let eth_gone = hist.net_series(Some("eth0"), now);
+        assert_eq!(eth_gone.pinned_name, None);
+        assert_eq!(eth_gone.upper_now, 400.0);
+        assert_eq!(eth_gone.lower_now, 700.0);
+
+        let nvme_gone = hist.disk_series(Some("nvme0n1"), now);
+        assert_eq!(nvme_gone.pinned_name, None);
+        assert_eq!(nvme_gone.upper_now, 800.0);
+        assert_eq!(nvme_gone.lower_now, 900.0);
     }
 }
