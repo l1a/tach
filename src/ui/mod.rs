@@ -1264,6 +1264,7 @@ mod tests {
     #[test]
     fn gpu_views_keep_engines_visible_and_avoid_empty_dashes() {
         let mut state = sample_state();
+        state.static_hw.gpus.clear();
         let mut active_gpu = retch_sysinfo::GpuLiveSnapshot::default();
         active_gpu.name = "Intel Iris Xe".to_string();
         active_gpu.card_id = Some("card1".to_string());
@@ -3265,6 +3266,110 @@ mod tests {
         assert!(
             !full.contains("Network & Sockets"),
             "empty network card should be omitted"
+        );
+    }
+
+    #[test]
+    fn hybrid_gpu_badges_and_overview_selection_render_cleanly() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let render_text = |term: &mut Terminal<TestBackend>, st: &TelemetryState, tab: usize| {
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    st,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+
+        let mut state = sample_state();
+        let mut dgpu_info = retch_sysinfo::GpuInfo::default();
+        dgpu_info.name = "Discrete GPU".to_string();
+        dgpu_info.gpu_type = Some("Discrete".to_string());
+        let mut igpu_info = retch_sysinfo::GpuInfo::default();
+        igpu_info.name = "Integrated GPU".to_string();
+        igpu_info.gpu_type = Some("Integrated".to_string());
+        state.static_hw.gpus = vec![dgpu_info, igpu_info];
+
+        // 1. Suspended Integrated GPU shows `[suspended]` (not `[D3cold]`) on Overview and GPU tab;
+        //    suspended Discrete GPU shows `[D3cold]` on GPU tab.
+        let mut dgpu_susp = retch_sysinfo::GpuLiveSnapshot::default();
+        dgpu_susp.name = "Discrete GPU".to_string();
+        dgpu_susp.card_id = Some("card0".to_string());
+        dgpu_susp.vendor = Some("NVIDIA".to_string());
+        dgpu_susp.suspended = true;
+        let mut igpu_susp = retch_sysinfo::GpuLiveSnapshot::default();
+        igpu_susp.name = "Integrated GPU".to_string();
+        igpu_susp.card_id = Some("card1".to_string());
+        igpu_susp.vendor = Some("Intel".to_string());
+        igpu_susp.suspended = true;
+
+        state.snapshot.gpus = Some(vec![igpu_susp.clone()]);
+        let ov_igpu_susp = render_text(&mut terminal, &state, 0);
+        assert!(
+            ov_igpu_susp.contains("[suspended]") && !ov_igpu_susp.contains("[D3cold]"),
+            "expected [suspended] for Integrated GPU on Overview: {ov_igpu_susp}"
+        );
+
+        state.snapshot.gpus = Some(vec![dgpu_susp.clone(), igpu_susp]);
+        let gpu_both_susp = render_text(&mut terminal, &state, 2);
+        assert!(
+            gpu_both_susp.contains("[D3cold]") && gpu_both_susp.contains("[suspended]"),
+            "expected [D3cold] on Discrete GPU and [suspended] on Integrated GPU: {gpu_both_susp}"
+        );
+
+        // 2. Hybrid 2-GPU active state: idle dGPU (0 procs) vs active iGPU (1 proc + engine history).
+        //    Overview should feature gpu1 with its `gpu_series_key(1, ...)` engines and history.
+        let mut dgpu_idle = retch_sysinfo::GpuLiveSnapshot::default();
+        dgpu_idle.name = "Discrete GPU".to_string();
+        dgpu_idle.card_id = Some("card0".to_string());
+        dgpu_idle.vendor = Some("NVIDIA".to_string());
+        dgpu_idle.util_pct = Some(0);
+        let mut igpu_active = retch_sysinfo::GpuLiveSnapshot::default();
+        igpu_active.name = "Integrated GPU".to_string();
+        igpu_active.card_id = Some("card1".to_string());
+        igpu_active.vendor = Some("Intel".to_string());
+        igpu_active.util_pct = Some(12);
+        let mut eng = retch_sysinfo::GpuEngineSnapshot::default();
+        eng.name = "GFX".to_string();
+        eng.kind = retch_sysinfo::GpuEngineKind::Graphics;
+        eng.util_pct = 12.0;
+        igpu_active.engines = vec![eng];
+        let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
+        gp.pid = 4242;
+        gp.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp.util_pct = Some(12.0);
+        igpu_active.processes = vec![gp];
+
+        let gpus = vec![dgpu_idle, igpu_active];
+        state.history.push_gpus(&gpus);
+        state.snapshot.gpus = Some(gpus);
+
+        let ov_hybrid = render_text(&mut terminal, &state, 0);
+        assert!(
+            ov_hybrid.contains("GPU Integrated GPU"),
+            "expected Overview to select active Integrated GPU: {ov_hybrid}"
+        );
+        assert!(
+            ov_hybrid.contains("12.0%") && ov_hybrid.contains("Eng  GFX 12%"),
+            "expected Overview to show gpu1 history/engines: {ov_hybrid}"
         );
     }
 }

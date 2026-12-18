@@ -18,7 +18,7 @@ use crate::format::{
 };
 use crate::history::{effective_gpu_util_pct, gpu_series_key};
 use crate::ui::theme::Theme;
-use crate::ui::views::gpu::{EngineRow, engine_ramp, resolve_gpu_engines};
+use crate::ui::views::gpu::{EngineRow, engine_ramp, gpu_suspended_badge, resolve_gpu_engines};
 use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
 use crate::ui::widgets::core_grid::render_core_grid;
@@ -314,8 +314,8 @@ fn render_mem_gpu_band(
         return;
     }
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
-    if let Some(gpu) = gpus.first() {
-        let key = gpu_series_key(0, &gpu.name);
+    if let Some((gpu_idx, gpu)) = select_overview_gpu(gpus) {
+        let key = gpu_series_key(gpu_idx, &gpu.name);
         let known = state
             .history
             .gpu_known_engines
@@ -323,7 +323,7 @@ fn render_mem_gpu_band(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let state_tag = if gpu.suspended {
-            "[D3cold]".to_string()
+            gpu_suspended_badge(gpu, &state.static_hw.gpus).to_string()
         } else {
             format_gpu_overview_metrics(gpu, !known.is_empty())
         };
@@ -362,7 +362,7 @@ fn render_mem_gpu_band(
             let bx = g_area.x + vram_lbl.len() as u16;
             if has_vram_pct {
                 let vram_pct = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
-                let vram_anim = anims.sample("ov.gpu0.vram", vram_pct, now);
+                let vram_anim = anims.sample(&format!("ov.gpu.{gpu_idx}.vram"), vram_pct, now);
                 let vram_tail = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
                     (Some(u), Some(t)) => {
                         format!(" {}/{}", format_bytes_compact(u), format_bytes_compact(t))
@@ -443,6 +443,28 @@ fn render_mem_gpu_band(
             theme,
         );
     }
+}
+
+/// Selects the most informative GPU to feature on `1 Overview` on multi-GPU hosts.
+///
+/// Prefers non-suspended adapters, then actively busy adapters (`util >= 1%`, ranked by
+/// whole-percent utilization), then adapters with active GPU processes (ranked by process
+/// count), falling back to the lowest index so idle layouts stay stable.
+pub(crate) fn select_overview_gpu(
+    gpus: &[retch_sysinfo::GpuLiveSnapshot],
+) -> Option<(usize, &retch_sysinfo::GpuLiveSnapshot)> {
+    gpus.iter().enumerate().max_by(|(ia, a), (ib, b)| {
+        let key = |g: &retch_sysinfo::GpuLiveSnapshot| {
+            let active = !g.suspended;
+            let util = effective_gpu_util_pct(g).unwrap_or(0.0);
+            let busy = active && util >= 1.0;
+            let busy_util = if busy { util.round() as u32 } else { 0 };
+            let has_procs = active && !g.processes.is_empty();
+            let proc_count = if active { g.processes.len() } else { 0 };
+            (active, busy, busy_util, has_procs, proc_count)
+        };
+        key(a).cmp(&key(b)).then_with(|| ib.cmp(ia))
+    })
 }
 
 fn format_gpu_overview_metrics(
@@ -736,5 +758,81 @@ pub(crate) fn render_top_procs_table(
             truncate_ellipsis(&line, area.width as usize),
             style,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retch_sysinfo::{GpuLiveSnapshot, GpuProcessSnapshot};
+
+    fn mk_gpu(
+        name: &str,
+        suspended: bool,
+        util_pct: Option<u32>,
+        proc_count: usize,
+    ) -> GpuLiveSnapshot {
+        let mut g = GpuLiveSnapshot::default();
+        g.name = name.to_string();
+        g.suspended = suspended;
+        g.util_pct = util_pct;
+        g.processes = (0..proc_count)
+            .map(|i| {
+                let mut p = GpuProcessSnapshot::default();
+                p.pid = 100 + i as u32;
+                p
+            })
+            .collect();
+        g
+    }
+
+    #[test]
+    fn select_overview_gpu_ranks_active_busy_and_process_adapters() {
+        // 1. Empty -> None; single GPU -> Some((0, ...)).
+        assert!(select_overview_gpu(&[]).is_none());
+        let single = [mk_gpu("Solo", false, Some(0), 0)];
+        assert_eq!(select_overview_gpu(&single).map(|(i, _)| i), Some(0));
+
+        // 2. Suspended card0 + active card1 -> picks 1.
+        let case2 = [
+            mk_gpu("Card0", true, None, 0),
+            mk_gpu("Card1", false, Some(0), 0),
+        ];
+        assert_eq!(select_overview_gpu(&case2).map(|(i, _)| i), Some(1));
+
+        // 3. Active idle card0 (0 procs) + active idle card1 (with processes) -> picks 1.
+        let case3 = [
+            mk_gpu("Card0", false, Some(0), 0),
+            mk_gpu("Card1", false, Some(0), 2),
+        ];
+        assert_eq!(select_overview_gpu(&case3).map(|(i, _)| i), Some(1));
+
+        // 4. Active heavy card0 (82%, 1 proc) + light card1 (2%, 5 procs) -> picks 0.
+        let case4 = [
+            mk_gpu("Card0", false, Some(82), 1),
+            mk_gpu("Card1", false, Some(2), 5),
+        ];
+        assert_eq!(select_overview_gpu(&case4).map(|(i, _)| i), Some(0));
+
+        // 5. Active busy card0 (50%, 0 procs) + light card1 (1%, 1 proc) -> picks 0.
+        let case5 = [
+            mk_gpu("Card0", false, Some(50), 0),
+            mk_gpu("Card1", false, Some(1), 1),
+        ];
+        assert_eq!(select_overview_gpu(&case5).map(|(i, _)| i), Some(0));
+
+        // 6. Both active, idle < 1%, 0 procs -> picks 0.
+        let case6 = [
+            mk_gpu("Card0", false, Some(0), 0),
+            mk_gpu("Card1", false, Some(0), 0),
+        ];
+        assert_eq!(select_overview_gpu(&case6).map(|(i, _)| i), Some(0));
+
+        // 7. Both suspended -> picks 0.
+        let case7 = [
+            mk_gpu("Card0", true, None, 0),
+            mk_gpu("Card1", true, None, 0),
+        ];
+        assert_eq!(select_overview_gpu(&case7).map(|(i, _)| i), Some(0));
     }
 }

@@ -6,7 +6,7 @@ Combining `btop`-class system depth with smooth-scrolling 2×4 braille area wave
 
 ## Status
 
-Current `v0.3.7` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.10`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.8` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.11`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
