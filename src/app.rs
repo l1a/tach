@@ -33,8 +33,8 @@ use crate::ui::views::dashboard::resolve_overview_gpu;
 use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
 use crate::ui::views::io::IoPane;
 use crate::ui::views::processes::{
-    SIGNALS, SortColumn, build_display_rows, build_inspector_yank_text, header_click_sort,
-    toggle_collapse_all, toggle_collapse_selected,
+    SIGNALS, SortColumn, build_display_rows, build_inspector_yank_text, expand_ancestors,
+    header_click_sort, toggle_collapse_all, toggle_collapse_selected,
 };
 use crate::ui::{UiState, render_frame};
 
@@ -838,12 +838,13 @@ fn handle_key(
                 && ui.proc_ui.filter.trim().is_empty() =>
         {
             if let Some(procs) = state.snapshot.processes.as_deref() {
+                let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
                 let had_collapsed = ui.proc_ui.collapsed_pids.iter().any(|&pid| {
                     procs
                         .iter()
                         .any(|p| p.ppid == pid && p.ppid != p.pid && p.ppid != 0)
                 });
-                let collapsed = toggle_collapse_all(procs, &mut ui.proc_ui);
+                let collapsed = toggle_collapse_all(procs, gpus, &mut ui.proc_ui);
                 let msg = if collapsed {
                     "Collapsed all subtrees"
                 } else if had_collapsed {
@@ -914,8 +915,17 @@ fn handle_key(
                 let visible = build_display_rows(procs, gpus, &ui.proc_ui)
                     .iter()
                     .any(|r| r.proc.pid == pid);
-                if !visible && !ui.proc_ui.filter.is_empty() {
-                    ui.proc_ui.filter.clear();
+                if !visible {
+                    if !ui.proc_ui.filter.is_empty() {
+                        ui.proc_ui.filter.clear();
+                    }
+                    expand_ancestors(pid, procs, &mut ui.proc_ui);
+                }
+                if let Some(pos) = build_display_rows(procs, gpus, &ui.proc_ui)
+                    .iter()
+                    .position(|r| r.proc.pid == pid)
+                {
+                    ui.proc_ui.selected = pos;
                 }
                 ui.proc_ui.selected_pid = Some(pid);
                 ui.proc_ui.show_inspector = true;
@@ -1889,7 +1899,10 @@ mod tests {
         use crate::ui::views::gpu::GpuProcSort;
 
         let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut init = mk_proc_fixture(1, "init", 0.5);
+        init.ppid = 0;
         let mut state = test_state_with_procs(vec![
+            init,
             mk_proc_fixture(100, "alpha", 10.0),
             mk_proc_fixture(200, "beta", 20.0),
         ]);
@@ -1952,12 +1965,18 @@ mod tests {
         send(&mut ui, KeyCode::Char('R'), KeyModifiers::NONE);
         assert!(ui.gpu_ui.descending);
 
-        // Enter jumps to Tab 5 inspecting top GPU row (PID 200) and clears blocking filter.
+        // Enter jumps to Tab 5 inspecting top GPU row (PID 200), clearing filter and unfolding ancestors.
+        ui.proc_ui.tree_view = true;
+        ui.proc_ui.collapsed_pids.insert(1);
+        ui.proc_ui.selected = 0;
         send(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(ui.active_tab, 4);
         assert_eq!(ui.proc_ui.selected_pid, Some(200));
         assert!(ui.proc_ui.show_inspector);
         assert!(ui.proc_ui.filter.is_empty());
+        assert!(!ui.proc_ui.collapsed_pids.contains(&1));
+        sync_inspect_target(&mut ui, &collector, &state);
+        assert_eq!(ui.proc_ui.last_inspect_target, Some((200, 2000)));
 
         // `g` on Tab 5 selects SortColumn::Gpu and forces show_gpu_col.
         send(&mut ui, KeyCode::Char('g'), KeyModifiers::NONE);
