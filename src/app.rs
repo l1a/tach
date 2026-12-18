@@ -557,6 +557,7 @@ fn handle_key(
             KeyCode::Char('u') => {
                 if ui.active_tab == 4 && ui.proc_ui.show_inspector {
                     let step = (ui.proc_ui.inspector_area.height / 2).max(4) as usize;
+                    ui.proc_ui.scroll_to_env = false;
                     ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(step);
                 } else if ui.active_tab == 4 {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
@@ -575,6 +576,7 @@ fn handle_key(
             KeyCode::Char('d') => {
                 if ui.active_tab == 4 && ui.proc_ui.show_inspector {
                     let step = (ui.proc_ui.inspector_area.height / 2).max(4) as usize;
+                    ui.proc_ui.scroll_to_env = false;
                     ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(step);
                 } else if ui.active_tab == 4 {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
@@ -657,6 +659,21 @@ fn handle_key(
         {
             ui.proc_ui.show_inspector = false;
             ui.proc_ui.inspector_scroll = 0;
+            ui.proc_ui.reset_env_view();
+        }
+        KeyCode::Char('e') if ui.active_tab == 4 && ui.proc_ui.show_inspector => {
+            if ui.proc_ui.show_env {
+                ui.proc_ui.reset_env_view();
+            } else {
+                ui.proc_ui.show_env = true;
+                ui.proc_ui.reveal_env_secrets = false;
+                ui.proc_ui.scroll_to_env = true;
+            }
+        }
+        KeyCode::Char('v')
+            if ui.active_tab == 4 && ui.proc_ui.show_inspector && ui.proc_ui.show_env =>
+        {
+            ui.proc_ui.reveal_env_secrets = !ui.proc_ui.reveal_env_secrets;
         }
         KeyCode::Esc if ui.active_tab == 4 && !ui.proc_ui.filter.is_empty() => {
             ui.proc_ui.filter.clear();
@@ -750,6 +767,7 @@ fn handle_key(
         }
         KeyCode::Up | KeyCode::Char('k') => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                ui.proc_ui.scroll_to_env = false;
                 ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(1);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
@@ -766,6 +784,7 @@ fn handle_key(
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                ui.proc_ui.scroll_to_env = false;
                 ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(1);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
@@ -819,6 +838,7 @@ fn handle_key(
         KeyCode::PageUp => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
                 let step = ui.proc_ui.inspector_area.height.saturating_sub(2).max(4) as usize;
+                ui.proc_ui.scroll_to_env = false;
                 ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(step);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(10);
@@ -836,6 +856,7 @@ fn handle_key(
         KeyCode::PageDown => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
                 let step = ui.proc_ui.inspector_area.height.saturating_sub(2).max(4) as usize;
+                ui.proc_ui.scroll_to_env = false;
                 ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(step);
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(10);
@@ -852,6 +873,7 @@ fn handle_key(
         }
         KeyCode::Home => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                ui.proc_ui.scroll_to_env = false;
                 ui.proc_ui.inspector_scroll = 0;
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = 0;
@@ -870,6 +892,7 @@ fn handle_key(
         }
         KeyCode::End => {
             if ui.active_tab == 4 && ui.proc_ui.show_inspector {
+                ui.proc_ui.scroll_to_env = false;
                 ui.proc_ui.inspector_scroll = usize::MAX;
             } else if ui.active_tab == 4 {
                 ui.proc_ui.selected = usize::MAX;
@@ -909,9 +932,12 @@ fn step_inspected_process(ui: &mut UiState, state: &TelemetryState, delta: isize
     } else {
         cur.saturating_add(delta as usize).min(max_idx)
     };
-    ui.proc_ui.selected = next;
-    ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
-    ui.proc_ui.inspector_scroll = 0;
+    if next != cur {
+        ui.proc_ui.selected = next;
+        ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
+        ui.proc_ui.inspector_scroll = 0;
+        ui.proc_ui.reset_env_view();
+    }
 }
 
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -983,9 +1009,6 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 if area.height > 0 && mouse.row >= area.y && mouse.row < area.bottom() {
                     ui.proc_ui.selected = ui.proc_ui.scroll + (mouse.row - area.y) as usize;
                     ui.proc_ui.selected_pid = None;
-                    if ui.proc_ui.show_inspector {
-                        ui.proc_ui.inspector_scroll = 0;
-                    }
                     return true;
                 }
             }
@@ -1035,9 +1058,9 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
                     ui.proc_ui.selected_pid = None;
-                    ui.proc_ui.inspector_scroll = 0;
                     true
                 } else if insp.height > 0 {
+                    ui.proc_ui.scroll_to_env = false;
                     ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(2);
                     true
                 } else {
@@ -1103,8 +1126,10 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
                     ui.proc_ui.selected_pid = None;
                     ui.proc_ui.inspector_scroll = 0;
+                    ui.proc_ui.reset_env_view();
                     true
                 } else if insp.height > 0 {
+                    ui.proc_ui.scroll_to_env = false;
                     ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(2);
                     true
                 } else {
@@ -1157,6 +1182,7 @@ fn switch_tab(ui: &mut UiState, collector: &CollectorHandle, idx: usize) {
     if next != 4 {
         ui.proc_ui.show_inspector = false;
         ui.proc_ui.inspector_scroll = 0;
+        ui.proc_ui.reset_env_view();
     }
     ui.active_tab = next;
     collector.send(CollectorCommand::SetActiveTab(ui.active_tab));
@@ -1179,8 +1205,18 @@ fn sync_inspect_target(ui: &mut UiState, collector: &CollectorHandle, state: &Te
         None
     };
     if desired != ui.proc_ui.last_inspect_target {
+        let prev = ui.proc_ui.last_inspect_target;
         ui.proc_ui.last_inspect_target = desired;
+        ui.proc_ui.reset_env_view();
+        if prev.is_some() && desired.is_some() {
+            ui.proc_ui.inspector_scroll = 0;
+        }
         collector.send(CollectorCommand::SetInspectTarget(desired));
+    }
+    let desired_env = if ui.proc_ui.show_env { desired } else { None };
+    if desired_env != ui.proc_ui.last_env_target {
+        ui.proc_ui.last_env_target = desired_env;
+        collector.send(CollectorCommand::SetEnvTarget(desired_env));
     }
 }
 
@@ -1374,6 +1410,8 @@ mod tests {
             paused: false,
             inspected_target: None,
             inspected_detail: None,
+            inspected_env_target: None,
+            inspected_env: crate::collector::InspectedEnv::Closed,
         }
     }
 
@@ -1485,6 +1523,81 @@ mod tests {
         assert_eq!(ui.proc_ui.sort, SortColumn::DiskIo);
         assert_eq!(ui.proc_ui.selected_pid, Some(10));
         assert_eq!(ui.proc_ui.inspector_scroll, 6);
+    }
+
+    #[test]
+    fn inspector_env_toggle_reveal_and_auto_reset() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let state = test_state_with_procs(vec![
+            mk_proc_fixture(10, "alpha", 50.0),
+            mk_proc_fixture(20, "beta", 20.0),
+        ]);
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.show_inspector = true;
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode| {
+            handle_key(
+                key_event(code, KeyModifiers::NONE),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        // `v` is ignored while env viewer is closed.
+        send(&mut ui, KeyCode::Char('v'));
+        assert!(!ui.proc_ui.show_env);
+        assert!(!ui.proc_ui.reveal_env_secrets);
+
+        // `e` opens env viewer masked by default and requests scrolling to it.
+        send(&mut ui, KeyCode::Char('e'));
+        assert!(ui.proc_ui.show_env);
+        assert!(!ui.proc_ui.reveal_env_secrets);
+        assert!(ui.proc_ui.scroll_to_env);
+
+        // `v` toggles secret reveal while open.
+        send(&mut ui, KeyCode::Char('v'));
+        assert!(ui.proc_ui.reveal_env_secrets);
+
+        // Boundary step (no process change) preserves open env viewer and reveal state.
+        send(&mut ui, KeyCode::Left);
+        assert!(ui.proc_ui.show_env);
+        assert!(ui.proc_ui.reveal_env_secrets);
+
+        // Switching process resets env viewer and secret visibility.
+        send(&mut ui, KeyCode::Right);
+        assert!(!ui.proc_ui.show_env);
+        assert!(!ui.proc_ui.reveal_env_secrets);
+
+        // Closing inspector with Esc also resets env viewer.
+        send(&mut ui, KeyCode::Char('e'));
+        send(&mut ui, KeyCode::Char('v'));
+        send(&mut ui, KeyCode::Esc);
+        assert!(!ui.proc_ui.show_inspector);
+        assert!(!ui.proc_ui.show_env);
+        assert!(!ui.proc_ui.reveal_env_secrets);
+
+        // Switching away from tab 4 resets env viewer too.
+        ui.proc_ui.show_inspector = true;
+        send(&mut ui, KeyCode::Char('e'));
+        send(&mut ui, KeyCode::Char('v'));
+        send(&mut ui, KeyCode::Char('1'));
+        assert_eq!(ui.active_tab, 0);
+        assert!(!ui.proc_ui.show_inspector);
+        assert!(!ui.proc_ui.show_env);
+        assert!(!ui.proc_ui.reveal_env_secrets);
     }
 
     #[test]

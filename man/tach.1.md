@@ -144,7 +144,10 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Reverse sort direction (works in both table and inspector views).
 
 `i`, `Enter`
-: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`).
+: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`). Displays identity, scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, conditional `GPU` and `Network & Sockets` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `Environment` prompt.
+
+`e`, `v`
+: Inside the Process Inspector, `e` toggles the on-demand environment viewer (fetched once per open via PID-reuse-safe `inspect_process_env`, never polled automatically or emitted in `--json`/`--jsonl`, and automatically cleared on close, tab switch, or process switch). Sensitive values are masked by default; `v` toggles revealing or re-masking them.
 
 `K`, `x`
 : Open the PID-reuse-safe signal confirmation modal (`j`/`k` or `Up`/`Down` to choose signal, `Enter` to send, `Esc`/`q` to cancel).

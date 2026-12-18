@@ -12,7 +12,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
-use retch_sysinfo::{GpuLiveSnapshot, ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState};
+use retch_sysinfo::{
+    GpuLiveSnapshot, ProcessDetail, ProcessEnvVar, ProcessSignal, ProcessSnapshot, ProcessState,
+    SocketProtocol, SocketState,
+};
+
+use crate::collector::InspectedEnv;
 
 use crate::format::{
     format_bytes, format_bytes_compact, format_count, format_cpu_time_ms, format_duration,
@@ -132,6 +137,10 @@ pub struct ProcessUiState {
     pub inspector_scroll: usize,
     pub inspector_area: Rect,
     pub last_inspect_target: Option<(u32, u64)>,
+    pub show_env: bool,
+    pub reveal_env_secrets: bool,
+    pub scroll_to_env: bool,
+    pub last_env_target: Option<(u32, u64)>,
     pub signal_modal: Option<(u32, u64, String, usize)>, // (pid, start_id, name, signal_idx)
     pub table_area: Rect,
     pub header_row: u16,
@@ -186,6 +195,13 @@ impl ProcessUiState {
         self.reset_after_sort();
     }
 
+    /// Closes the expandable environment viewer and resets secret visibility to masked.
+    pub fn reset_env_view(&mut self) {
+        self.show_env = false;
+        self.reveal_env_secrets = false;
+        self.scroll_to_env = false;
+    }
+
     fn reset_after_sort(&mut self) {
         if !self.show_inspector {
             self.selected = 0;
@@ -211,6 +227,10 @@ impl Default for ProcessUiState {
             inspector_scroll: 0,
             inspector_area: Rect::default(),
             last_inspect_target: None,
+            show_env: false,
+            reveal_env_secrets: false,
+            scroll_to_env: false,
+            last_env_target: None,
             signal_modal: None,
             table_area: Rect::default(),
             header_row: 0,
@@ -545,6 +565,8 @@ pub fn render(
     gpus: &[GpuLiveSnapshot],
     detail: Option<&ProcessDetail>,
     detail_target: Option<(u32, u64)>,
+    env: &InspectedEnv,
+    env_target: Option<(u32, u64)>,
     ui: &mut ProcessUiState,
     anims: &mut BarAnimations,
     now: Instant,
@@ -570,6 +592,7 @@ pub fn render(
         ui.selected_pid = None;
         ui.show_inspector = false;
         ui.inspector_scroll = 0;
+        ui.reset_env_view();
     } else {
         ui.selected = ui.selected.min(rows.len() - 1);
         ui.selected_pid = Some(rows[ui.selected].proc.pid);
@@ -655,6 +678,8 @@ pub fn render(
             procs,
             gpus,
             active_detail,
+            env,
+            env_target,
             ui,
             anims,
             now,
@@ -1010,6 +1035,7 @@ fn render_process_row(
 enum InspRow {
     Blank,
     Heading(&'static str),
+    HeadingWithMeta(&'static str, String),
     Kv {
         label: &'static str,
         value: String,
@@ -1063,6 +1089,8 @@ fn render_full_inspector(
     procs: &[ProcessSnapshot],
     gpus: &[GpuLiveSnapshot],
     detail: Option<&ProcessDetail>,
+    env: &InspectedEnv,
+    env_target: Option<(u32, u64)>,
     ui: &mut ProcessUiState,
     anims: &mut BarAnimations,
     now: Instant,
@@ -1099,8 +1127,10 @@ fn render_full_inspector(
     let memory = build_memory_card(p, detail, theme);
     let io_card = build_io_card(p, detail, theme);
     let gpu_card = build_gpu_card(p, gpus, theme);
+    let network_card = build_network_card(detail, full_w, theme);
     let lineage_card = build_lineage_card(p, procs, full_w, theme);
     let paths_card = build_paths_card(p, detail, full_w, theme);
+    let env_card = build_env_card(p, detail, env, env_target, ui, full_w, theme);
 
     let mut lines = Vec::new();
     if two_col {
@@ -1150,6 +1180,12 @@ fn render_full_inspector(
         }
     }
 
+    if !network_card.is_empty() {
+        lines.push(LayoutLine::Single(InspRow::Blank));
+        for r in network_card {
+            lines.push(LayoutLine::Single(r));
+        }
+    }
     lines.push(LayoutLine::Single(InspRow::Blank));
     for r in lineage_card {
         lines.push(LayoutLine::Single(r));
@@ -1158,10 +1194,29 @@ fn render_full_inspector(
     for r in paths_card {
         lines.push(LayoutLine::Single(r));
     }
+    let env_start_line = if !env_card.is_empty() {
+        lines.push(LayoutLine::Single(InspRow::Blank));
+        let start = lines.len();
+        for r in env_card {
+            lines.push(LayoutLine::Single(r));
+        }
+        Some(start)
+    } else {
+        None
+    };
 
     let visible = body.height as usize;
     let total = lines.len();
     let max_scroll = total.saturating_sub(visible);
+    let env_ready = env_target == Some((p.pid, p.start_id)) && !matches!(env, InspectedEnv::Closed);
+    if ui.scroll_to_env {
+        if let Some(idx) = env_start_line {
+            ui.inspector_scroll = idx;
+        }
+        if env_ready {
+            ui.scroll_to_env = false;
+        }
+    }
     ui.inspector_scroll = ui.inspector_scroll.min(max_scroll);
     ui.inspector_area = body;
 
@@ -1257,6 +1312,20 @@ fn draw_insp_row(
         InspRow::Heading(title) => {
             let text = format!(" ▸ {title}");
             buf.set_string(x, y, truncate_ellipsis(&text, width), accent_bold);
+        }
+        InspRow::HeadingWithMeta(title, meta) => {
+            let head = format!(" ▸ {title}");
+            let head_w = head.chars().count();
+            buf.set_string(x, y, truncate_ellipsis(&head, width), accent_bold);
+            if head_w + 2 < width {
+                let tail = format!("  {meta}");
+                buf.set_string(
+                    x + head_w as u16,
+                    y,
+                    truncate_ellipsis(&tail, width - head_w),
+                    dim,
+                );
+            }
         }
         InspRow::Kv {
             label,
@@ -1719,6 +1788,571 @@ fn build_gpu_card(p: &ProcessSnapshot, gpus: &[GpuLiveSnapshot], theme: &Theme) 
     let mut rows = vec![InspRow::Heading("GPU")];
     rows.extend(body);
     rows
+}
+
+fn format_socket_endpoint(addr: std::net::IpAddr, port: u16) -> String {
+    match addr {
+        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn socket_proto_label(proto: SocketProtocol) -> (&'static str, bool) {
+    match proto {
+        SocketProtocol::Tcp => ("TCP ", true),
+        SocketProtocol::Tcp6 => ("TCP6", true),
+        SocketProtocol::Udp => ("UDP ", false),
+        SocketProtocol::Udp6 => ("UDP6", false),
+        _ => ("SOCK", true),
+    }
+}
+
+fn socket_state_label(state: SocketState) -> &'static str {
+    match state {
+        SocketState::Listen => "LISTEN",
+        SocketState::Established => "ESTABLISHED",
+        SocketState::SynSent => "SYN_SENT",
+        SocketState::SynRecv => "SYN_RECV",
+        SocketState::FinWait1 => "FIN_WAIT1",
+        SocketState::FinWait2 => "FIN_WAIT2",
+        SocketState::TimeWait => "TIME_WAIT",
+        SocketState::Close => "CLOSE",
+        SocketState::CloseWait => "CLOSE_WAIT",
+        SocketState::LastAck => "LAST_ACK",
+        SocketState::Closing => "CLOSING",
+        SocketState::Bound => "BOUND",
+        _ => "OTHER",
+    }
+}
+
+fn build_network_card(
+    detail: Option<&ProcessDetail>,
+    full_w: usize,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    let sockets = detail.map(|d| d.sockets.as_slice()).unwrap_or(&[]);
+    let unix = detail.and_then(|d| d.unix_sockets).filter(|&n| n > 0);
+    if sockets.is_empty() && unix.is_none() {
+        return Vec::new();
+    }
+
+    let mut rows = vec![InspRow::Heading("Network & Sockets")];
+    if sockets.is_empty()
+        && let Some(u) = unix
+    {
+        rows.push(kv_row(
+            "Unix",
+            format!("{u} open socket{}", if u == 1 { "" } else { "s" }),
+        ));
+        return rows;
+    }
+
+    let mut tcp_listen = 0usize;
+    let mut tcp_estab = 0usize;
+    let mut tcp_other = 0usize;
+    let mut udp_count = 0usize;
+    for s in sockets {
+        if matches!(s.protocol, SocketProtocol::Udp | SocketProtocol::Udp6) {
+            udp_count += 1;
+        } else {
+            match s.state {
+                SocketState::Listen => tcp_listen += 1,
+                SocketState::Established => tcp_estab += 1,
+                _ => tcp_other += 1,
+            }
+        }
+    }
+    let mut summary_parts = Vec::new();
+    if tcp_listen > 0 {
+        summary_parts.push(format!("{tcp_listen} listening"));
+    }
+    if tcp_estab > 0 {
+        summary_parts.push(format!("{tcp_estab} established"));
+    }
+    if tcp_other > 0 {
+        summary_parts.push(format!("{tcp_other} other TCP"));
+    }
+    if udp_count > 0 {
+        summary_parts.push(format!("{udp_count} UDP"));
+    }
+    if let Some(u) = unix {
+        summary_parts.push(format!("{u} Unix"));
+    }
+    if !summary_parts.is_empty() {
+        rows.push(kv_row("Summary", summary_parts.join(" · ")));
+    }
+
+    let endpoint_w = full_w.saturating_sub(21).max(16);
+    let dim = Style::default().fg(theme.fg_dim);
+    let fg = Style::default().fg(theme.fg);
+    let tcp_style = Style::default()
+        .fg(theme.net_rx)
+        .add_modifier(Modifier::BOLD);
+    let udp_style = Style::default()
+        .fg(theme.net_tx)
+        .add_modifier(Modifier::BOLD);
+
+    for sock in sockets.iter().take(32) {
+        let (proto_lbl, is_tcp) = socket_proto_label(sock.protocol);
+        let proto_style = if is_tcp { tcp_style } else { udp_style };
+        let state_lbl = socket_state_label(sock.state);
+        let state_color = match sock.state {
+            SocketState::Listen => theme.accent,
+            SocketState::Established => theme.good,
+            SocketState::Bound => theme.fg_muted,
+            SocketState::SynSent
+            | SocketState::SynRecv
+            | SocketState::FinWait1
+            | SocketState::FinWait2
+            | SocketState::CloseWait
+            | SocketState::LastAck
+            | SocketState::Closing => theme.warn,
+            _ => theme.fg_dim,
+        };
+        let local = format_socket_endpoint(sock.local_addr, sock.local_port);
+        let endpoint = match (sock.remote_addr, sock.remote_port) {
+            (Some(raddr), Some(rport)) if !(raddr.is_unspecified() && rport == 0) => {
+                format!("{local} → {}", format_socket_endpoint(raddr, rport))
+            }
+            _ => local,
+        };
+        rows.push(InspRow::Spans(vec![
+            ("  ".to_string(), dim),
+            (proto_lbl.to_string(), proto_style),
+            ("  ".to_string(), dim),
+            (format!("{state_lbl:<11}"), Style::default().fg(state_color)),
+            ("  ".to_string(), dim),
+            (truncate_ellipsis(&endpoint, endpoint_w), fg),
+        ]));
+    }
+    if sockets.len() > 32 {
+        rows.push(InspRow::Text {
+            text: format!("  ... +{} more sockets", sockets.len() - 32),
+            style: dim,
+        });
+    }
+    rows
+}
+
+fn sanitize_env_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+pub(crate) fn is_sensitive_env_var(key: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+
+    // Value-based checks run regardless of key name.
+    if let Some(scheme_pos) = value.find("://") {
+        let scheme = value[..scheme_pos].to_ascii_lowercase();
+        let after_scheme = &value[scheme_pos + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            let net_scheme = matches!(
+                scheme.as_str(),
+                "http"
+                    | "https"
+                    | "postgres"
+                    | "postgresql"
+                    | "mysql"
+                    | "redis"
+                    | "rediss"
+                    | "amqp"
+                    | "amqps"
+                    | "mongodb"
+                    | "mongodb+srv"
+                    | "ftp"
+                    | "ftps"
+                    | "ldap"
+                    | "ldaps"
+            );
+            if userinfo.contains(':') || net_scheme {
+                return true;
+            }
+        }
+    }
+
+    const SECRET_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "pk_live_",
+        "rk_live_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "glpat-",
+        "npm_",
+        "pypi-",
+        "AIza",
+        "-----BEGIN ",
+    ];
+    if SECRET_PREFIXES.iter().any(|pfx| value.starts_with(pfx)) {
+        return true;
+    }
+    if (value.starts_with("AKIA") || value.starts_with("ASIA"))
+        && value.len() >= 16
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+    if value.starts_with("eyJ")
+        && !value.chars().any(char::is_whitespace)
+        && value.bytes().filter(|&b| b == b'.').count() >= 2
+    {
+        return true;
+    }
+    let val_lower = value.to_ascii_lowercase();
+    if val_lower.starts_with("bearer ") || val_lower.starts_with("basic ") {
+        return true;
+    }
+
+    // Key-name checks (skip benign system variables).
+    let upper = key.to_ascii_uppercase();
+    const BENIGN_EXACT: &[&str] = &[
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DESKTOP_SESSION",
+        "SESSION_MANAGER",
+        "GNOME_KEYRING_CONTROL",
+        "GNOME_KEYRING_PID",
+        "XDG_SESSION_ID",
+    ];
+    if BENIGN_EXACT.contains(&upper.as_str()) {
+        return false;
+    }
+
+    let normalized: String = upper
+        .chars()
+        .map(|c| if matches!(c, '-' | '.') { '_' } else { c })
+        .collect();
+
+    const SENSITIVE_TOKENS: &[&str] = &[
+        "AUTH",
+        "SECRET",
+        "SECRETS",
+        "TOKEN",
+        "TOKENS",
+        "PASSWORD",
+        "PASSWD",
+        "PASS",
+        "PASSPHRASE",
+        "APIKEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "CRED",
+        "CREDS",
+        "PRIVATE",
+        "PRIVKEY",
+        "BEARER",
+        "JWT",
+        "COOKIE",
+        "COOKIES",
+        "OAUTH",
+        "SIGNING",
+        "ENCRYPTION",
+        "PAT",
+        "WEBHOOK",
+        "DSN",
+    ];
+    if normalized
+        .split('_')
+        .any(|tok| SENSITIVE_TOKENS.contains(&tok))
+    {
+        return true;
+    }
+
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "SECRET",
+        "TOKEN",
+        "PASSWD",
+        "PASSWORD",
+        "PASSPHRASE",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "PRIV_KEY",
+        "ACCESS_KEY",
+        "AUTH_KEY",
+        "CLIENT_KEY",
+        "SIGNING_KEY",
+        "MASTER_KEY",
+        "SSH_KEY",
+        "GPG_KEY",
+        "PGP_KEY",
+        "TLS_KEY",
+        "SSL_KEY",
+        "ENCRYPTION_KEY",
+        "SESSION_ID",
+        "SESSION_KEY",
+        "COOKIE",
+        "CREDENTIAL",
+        "BEARER",
+        "BASIC_AUTH",
+        "AUTH_HEADER",
+        "AUTHORIZATION",
+        "DATABASE_URL",
+        "DB_URL",
+        "REDIS_URL",
+        "MONGO_URL",
+        "CONNECTION_STRING",
+        "CONN_STR",
+        "CONNSTR",
+        "PGPASSWORD",
+        "MYSQL_PWD",
+    ];
+    if SENSITIVE_SUBSTRINGS
+        .iter()
+        .any(|needle| normalized.contains(needle))
+    {
+        return true;
+    }
+
+    normalized.ends_with("_KEY") || normalized.ends_with("_KEYS")
+}
+
+fn display_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let limit = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn take_display_chunk(
+    chars: &[char],
+    pos: &mut usize,
+    max_cols: usize,
+    reserve_ellipsis: bool,
+) -> String {
+    let total_w: usize = chars[*pos..].iter().map(|&c| char_display_width(c)).sum();
+    if total_w <= max_cols {
+        let chunk: String = chars[*pos..].iter().collect();
+        *pos = chars.len();
+        return chunk;
+    }
+    let limit = if reserve_ellipsis {
+        max_cols.saturating_sub(1)
+    } else {
+        max_cols
+    };
+    let mut chunk = String::new();
+    let mut used = 0usize;
+    while *pos < chars.len() {
+        let ch = chars[*pos];
+        let w = char_display_width(ch);
+        if used > 0 && used + w > limit {
+            break;
+        }
+        chunk.push(ch);
+        used += w;
+        *pos += 1;
+        if used >= limit {
+            break;
+        }
+    }
+    if reserve_ellipsis && *pos < chars.len() {
+        chunk.push('…');
+    }
+    chunk
+}
+
+fn build_env_card(
+    p: &ProcessSnapshot,
+    detail: Option<&ProcessDetail>,
+    env: &InspectedEnv,
+    env_target: Option<(u32, u64)>,
+    ui: &ProcessUiState,
+    full_w: usize,
+    theme: &Theme,
+) -> Vec<InspRow> {
+    if !ui.show_env {
+        if let Some(n) = detail.and_then(|d| d.env_count).filter(|&n| n > 0) {
+            return vec![InspRow::HeadingWithMeta(
+                "Environment",
+                format!("({n} vars · press e to view)"),
+            )];
+        }
+        return Vec::new();
+    }
+
+    let dim = Style::default().fg(theme.fg_dim);
+    let fg = Style::default().fg(theme.fg);
+    let key_style = Style::default().fg(theme.accent);
+    let warn = Style::default().fg(theme.warn);
+
+    if env_target != Some((p.pid, p.start_id)) {
+        return vec![InspRow::HeadingWithMeta(
+            "Environment",
+            "(loading…)".to_string(),
+        )];
+    }
+
+    match env {
+        InspectedEnv::Closed => vec![InspRow::HeadingWithMeta(
+            "Environment",
+            "(loading…)".to_string(),
+        )],
+        InspectedEnv::Unavailable => vec![
+            InspRow::HeadingWithMeta("Environment", "(unavailable · e hide)".to_string()),
+            InspRow::Text {
+                text: "  Environment unreadable (insufficient permissions or process exited)."
+                    .to_string(),
+                style: dim,
+            },
+        ],
+        InspectedEnv::Loaded(vars) if vars.is_empty() => vec![
+            InspRow::HeadingWithMeta("Environment", "(0 vars · e hide)".to_string()),
+            InspRow::Text {
+                text: "  Process exposes no environment variables.".to_string(),
+                style: dim,
+            },
+        ],
+        InspectedEnv::Loaded(vars) => {
+            let masked_count = vars
+                .iter()
+                .filter(|v: &&ProcessEnvVar| is_sensitive_env_var(&v.key, &v.value))
+                .count();
+            let meta = if masked_count == 0 {
+                format!("({} vars · e hide)", vars.len())
+            } else if !ui.reveal_env_secrets {
+                format!(
+                    "({} vars · {masked_count} masked · v reveal · e hide)",
+                    vars.len()
+                )
+            } else {
+                format!(
+                    "({} vars · {masked_count} revealed · v mask · e hide)",
+                    vars.len()
+                )
+            };
+            let mut rows = vec![InspRow::HeadingWithMeta("Environment", meta)];
+            let max_line = full_w.max(20);
+            let cont_indent = "    ";
+            let cont_w = max_line.saturating_sub(cont_indent.len()).max(8);
+            for var in vars {
+                let clean_key = sanitize_env_text(&var.key);
+                let prefix = format!("  {clean_key}=");
+                let prefix_w = display_width(&prefix);
+                if var.value.is_empty() {
+                    if prefix_w + 8 > max_line {
+                        rows.push(InspRow::Spans(vec![(
+                            truncate_display_width(&prefix, max_line),
+                            key_style,
+                        )]));
+                        rows.push(InspRow::Spans(vec![
+                            (cont_indent.to_string(), dim),
+                            ("(empty)".to_string(), dim),
+                        ]));
+                    } else {
+                        rows.push(InspRow::Spans(vec![
+                            (prefix, key_style),
+                            ("(empty)".to_string(), dim),
+                        ]));
+                    }
+                    continue;
+                }
+                let sensitive = is_sensitive_env_var(&var.key, &var.value);
+                if sensitive && !ui.reveal_env_secrets {
+                    if prefix_w + 8 > max_line {
+                        rows.push(InspRow::Spans(vec![(
+                            truncate_display_width(&prefix, max_line),
+                            key_style,
+                        )]));
+                        rows.push(InspRow::Spans(vec![
+                            (cont_indent.to_string(), dim),
+                            ("••••••••".to_string(), warn),
+                        ]));
+                    } else {
+                        rows.push(InspRow::Spans(vec![
+                            (prefix, key_style),
+                            ("••••••••".to_string(), warn),
+                        ]));
+                    }
+                    continue;
+                }
+                let val_style = if sensitive { warn } else { fg };
+                let clean_val = sanitize_env_text(&var.value);
+                let chars: Vec<char> = clean_val.chars().collect();
+                let mut pos = 0usize;
+                if prefix_w + 4 <= max_line {
+                    let first_w = max_line - prefix_w;
+                    for line_idx in 0..4usize {
+                        if pos >= chars.len() {
+                            break;
+                        }
+                        let cap = if line_idx == 0 { first_w } else { cont_w };
+                        let chunk = take_display_chunk(&chars, &mut pos, cap, line_idx == 3);
+                        let lead = if line_idx == 0 {
+                            (prefix.clone(), key_style)
+                        } else {
+                            (cont_indent.to_string(), dim)
+                        };
+                        rows.push(InspRow::Spans(vec![lead, (chunk, val_style)]));
+                    }
+                } else {
+                    rows.push(InspRow::Spans(vec![(
+                        truncate_display_width(&prefix, max_line),
+                        key_style,
+                    )]));
+                    for line_idx in 0..4usize {
+                        if pos >= chars.len() {
+                            break;
+                        }
+                        let chunk = take_display_chunk(&chars, &mut pos, cont_w, line_idx == 3);
+                        rows.push(InspRow::Spans(vec![
+                            (cont_indent.to_string(), dim),
+                            (chunk, val_style),
+                        ]));
+                    }
+                }
+            }
+            rows
+        }
+    }
 }
 
 fn build_lineage_card(
@@ -2227,6 +2861,8 @@ mod tests {
             &[],
             None,
             None,
+            &InspectedEnv::Closed,
+            None,
             &mut ui,
             &mut anims,
             Instant::now(),
@@ -2283,6 +2919,8 @@ mod tests {
             &procs,
             &[gpu],
             None,
+            None,
+            &InspectedEnv::Closed,
             None,
             &mut ui_gpu,
             &mut anims,
@@ -2427,6 +3065,8 @@ mod tests {
             &[],
             None,
             None,
+            &InspectedEnv::Closed,
+            None,
             &mut ui,
             &mut anims,
             Instant::now(),
@@ -2516,5 +3156,101 @@ mod tests {
         let card = build_gpu_card(&procs[2], &[gpu], &theme);
         assert!(!card.is_empty());
         assert!(matches!(card[0], InspRow::Heading("GPU")));
+    }
+
+    #[test]
+    fn env_sensitivity_sanitization_and_socket_endpoint_helpers() {
+        for (key, val) in [
+            ("API_KEY", "abc123"),
+            ("GITHUB_TOKEN", "something"),
+            ("DB_PASSWORD", "hunter2"),
+            ("MY_CUSTOM_VAR", "ghp_0123456789abcdef"),
+            ("OPENAI", "sk-live-secret-12345"),
+            ("AWS_ID", "AKIAIOSFODNN7EXAMPLE"),
+            ("URL", "postgres://user:pass@db.internal:5432/app"),
+            ("AUTH", "Bearer eyJhbGciOiJIUzI1NiJ9.aaa.bbb"),
+            ("CERT", "-----BEGIN PRIVATE KEY-----"),
+            ("JWT_VAL", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"),
+            ("CUSTOM_KEY", "xyz"),
+            ("XDG_API_KEY", "secret-val"),
+            ("XDG_SECRET_TOKEN", "secret-tok"),
+            ("X-API-KEY", "abc"),
+            ("API-KEY", "abc"),
+            ("SESSION-ID", "abc"),
+            ("app.access.key", "abc"),
+            ("REDISCLI_AUTH", "pw"),
+            ("COMPOSER_AUTH", "{}"),
+            ("DOCKER_AUTH_CONFIG", "{}"),
+        ] {
+            assert!(
+                is_sensitive_env_var(key, val),
+                "expected sensitive for {key}={val}"
+            );
+        }
+        for (key, val) in [
+            ("API_KEY", ""),
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/alice"),
+            ("SHELL", "/bin/zsh"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_SESSION_ID", "3"),
+            ("SSH_AUTH_SOCK", "/run/user/1000/ssh"),
+            ("XAUTHORITY", "/run/user/1000/xauth"),
+            ("DESKTOP_SESSION", "hyprland"),
+            ("RUST_LOG", "info"),
+        ] {
+            assert!(
+                !is_sensitive_env_var(key, val),
+                "expected benign for {key}={val}"
+            );
+        }
+
+        assert_eq!(sanitize_env_text("a\nb\rc\td\x1b[31m"), "a b c d [31m");
+        assert_eq!(
+            format_socket_endpoint("127.0.0.1".parse().unwrap(), 8080),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            format_socket_endpoint("::1".parse().unwrap(), 443),
+            "[::1]:443"
+        );
+
+        // Wide CJK key and value wrap strictly within display-column budget.
+        assert_eq!(display_width("日本語"), 6);
+        assert!(display_width(&truncate_display_width("日本語テスト", 7)) <= 7);
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let p = mk_proc(77, 1, "cjk", 1.0, 100, 0.0);
+        let env_vars: Vec<ProcessEnvVar> = serde_json::from_value(serde_json::json!([
+            { "key": "日本語キー名", "value": "あいうえおかきくけこさしすせそ" }
+        ]))
+        .unwrap();
+        let ui = ProcessUiState {
+            show_env: true,
+            ..Default::default()
+        };
+        let rows = build_env_card(
+            &p,
+            None,
+            &InspectedEnv::Loaded(env_vars),
+            Some((p.pid, p.start_id)),
+            &ui,
+            24,
+            &theme,
+        );
+        let mut rendered_val = String::new();
+        for row in rows.iter().skip(1) {
+            if let InspRow::Spans(spans) = row {
+                let line: String = spans.iter().map(|(t, _)| t.as_str()).collect();
+                assert!(
+                    display_width(&line) <= 24,
+                    "wide env row exceeded 24 cols ({}): {line:?}",
+                    display_width(&line)
+                );
+                if spans.len() == 2 {
+                    rendered_val.push_str(&spans[1].0);
+                }
+            }
+        }
+        assert_eq!(rendered_val, "あいうえおかきくけこさしすせそ");
     }
 }
