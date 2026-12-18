@@ -27,11 +27,15 @@ use serde::Serialize;
 
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
+use crate::format::format_osc52_clipboard;
 use crate::ui::theme::{Theme, ThemeId};
 use crate::ui::views::dashboard::resolve_overview_gpu;
 use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
 use crate::ui::views::io::IoPane;
-use crate::ui::views::processes::{SIGNALS, SortColumn, build_display_rows, header_click_sort};
+use crate::ui::views::processes::{
+    SIGNALS, SortColumn, build_display_rows, build_inspector_yank_text, expand_ancestors,
+    header_click_sort, toggle_collapse_all, toggle_collapse_selected,
+};
 use crate::ui::{UiState, render_frame};
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
@@ -470,6 +474,10 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                     ) {
                         break 'main;
                     }
+                    if let Some(seq) = ui.pending_osc52.take() {
+                        let mut out = io::stdout();
+                        let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                    }
                     sync_inspect_target(&mut ui, &collector, &state);
                     needs_redraw = true;
                 }
@@ -551,6 +559,20 @@ fn handle_key(
             KeyCode::Char(c) => {
                 ui.proc_ui.filter.push(c);
             }
+            _ => {}
+        }
+        return false;
+    }
+
+    // Live filter text input mode for env & sockets inside Process Inspector.
+    if ui.active_tab == 4 && ui.proc_ui.show_inspector && ui.proc_ui.inspector_filter_active {
+        match key.code {
+            KeyCode::Esc => ui.proc_ui.reset_inspector_filter(),
+            KeyCode::Enter => ui.proc_ui.inspector_filter_active = false,
+            KeyCode::Backspace => {
+                ui.proc_ui.inspector_filter.pop();
+            }
+            KeyCode::Char(c) => ui.proc_ui.inspector_filter.push(c),
             _ => {}
         }
         return false;
@@ -719,12 +741,53 @@ fn handle_key(
         KeyCode::Char('R') if ui.active_tab == 2 && ui.gpu_ui.has_processes() => {
             ui.gpu_ui.toggle_sort_order();
         }
+        KeyCode::Esc
+            if ui.active_tab == 4
+                && ui.proc_ui.show_inspector
+                && !ui.proc_ui.inspector_filter.is_empty() =>
+        {
+            ui.proc_ui.reset_inspector_filter();
+        }
         KeyCode::Esc | KeyCode::Char('i') | KeyCode::Enter
             if ui.active_tab == 4 && ui.proc_ui.show_inspector =>
         {
             ui.proc_ui.show_inspector = false;
             ui.proc_ui.inspector_scroll = 0;
             ui.proc_ui.reset_env_view();
+            ui.proc_ui.reset_inspector_filter();
+        }
+        KeyCode::Char('/') if ui.active_tab == 4 && ui.proc_ui.show_inspector => {
+            ui.proc_ui.inspector_filter_active = true;
+        }
+        KeyCode::Char(c @ ('y' | 'Y')) if ui.active_tab == 4 && ui.proc_ui.show_inspector => {
+            if let Some(procs) = state.snapshot.processes.as_deref() {
+                let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                let rows = build_display_rows(procs, gpus, &ui.proc_ui);
+                let sel = ui
+                    .proc_ui
+                    .selected_pid
+                    .and_then(|pid| rows.iter().find(|r| r.proc.pid == pid))
+                    .or_else(|| rows.get(ui.proc_ui.selected));
+                if let Some(row) = sel {
+                    let p = row.proc;
+                    let detail = state.inspected_detail.as_ref().filter(|d| {
+                        d.pid == p.pid
+                            && d.start_id == p.start_id
+                            && state
+                                .inspected_target
+                                .is_none_or(|t| t == (p.pid, p.start_id))
+                    });
+                    let full = c == 'Y';
+                    let text = build_inspector_yank_text(p, detail, full);
+                    ui.pending_osc52 = Some(format_osc52_clipboard(&text));
+                    let msg = if full {
+                        format!("Copied summary for PID {} (OSC 52)", p.pid)
+                    } else {
+                        format!("Copied command for PID {} (OSC 52)", p.pid)
+                    };
+                    ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+                }
+            }
         }
         KeyCode::Char('e') if ui.active_tab == 4 && ui.proc_ui.show_inspector => {
             if ui.proc_ui.show_env {
@@ -748,6 +811,49 @@ fn handle_key(
         }
         KeyCode::Char('t') if ui.active_tab == 4 && !ui.proc_ui.show_inspector => {
             ui.proc_ui.tree_view = !ui.proc_ui.tree_view;
+        }
+        KeyCode::Char('z')
+            if ui.active_tab == 4
+                && !ui.proc_ui.show_inspector
+                && ui.proc_ui.tree_view
+                && ui.proc_ui.filter.trim().is_empty() =>
+        {
+            if let Some(procs) = state.snapshot.processes.as_deref() {
+                let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                if let Some((pid, collapsed)) =
+                    toggle_collapse_selected(procs, gpus, &mut ui.proc_ui)
+                {
+                    let verb = if collapsed { "Collapsed" } else { "Expanded" };
+                    ui.toast = Some((
+                        format!("{verb} PID {pid}"),
+                        Instant::now() + Duration::from_secs(2),
+                    ));
+                }
+            }
+        }
+        KeyCode::Char('Z')
+            if ui.active_tab == 4
+                && !ui.proc_ui.show_inspector
+                && ui.proc_ui.tree_view
+                && ui.proc_ui.filter.trim().is_empty() =>
+        {
+            if let Some(procs) = state.snapshot.processes.as_deref() {
+                let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                let had_collapsed = ui.proc_ui.collapsed_pids.iter().any(|&pid| {
+                    procs
+                        .iter()
+                        .any(|p| p.ppid == pid && p.ppid != p.pid && p.ppid != 0)
+                });
+                let collapsed = toggle_collapse_all(procs, gpus, &mut ui.proc_ui);
+                let msg = if collapsed {
+                    "Collapsed all subtrees"
+                } else if had_collapsed {
+                    "Expanded all subtrees"
+                } else {
+                    "No collapsible subtrees"
+                };
+                ui.toast = Some((msg.to_string(), Instant::now() + Duration::from_secs(2)));
+            }
         }
         KeyCode::Char('s') | KeyCode::Char('>') if ui.active_tab == 4 => {
             ui.proc_ui.cycle_sort();
@@ -809,8 +915,17 @@ fn handle_key(
                 let visible = build_display_rows(procs, gpus, &ui.proc_ui)
                     .iter()
                     .any(|r| r.proc.pid == pid);
-                if !visible && !ui.proc_ui.filter.is_empty() {
-                    ui.proc_ui.filter.clear();
+                if !visible {
+                    if !ui.proc_ui.filter.is_empty() {
+                        ui.proc_ui.filter.clear();
+                    }
+                    expand_ancestors(pid, procs, &mut ui.proc_ui);
+                }
+                if let Some(pos) = build_display_rows(procs, gpus, &ui.proc_ui)
+                    .iter()
+                    .position(|r| r.proc.pid == pid)
+                {
+                    ui.proc_ui.selected = pos;
                 }
                 ui.proc_ui.selected_pid = Some(pid);
                 ui.proc_ui.show_inspector = true;
@@ -1002,6 +1117,7 @@ fn step_inspected_process(ui: &mut UiState, state: &TelemetryState, delta: isize
         ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
         ui.proc_ui.inspector_scroll = 0;
         ui.proc_ui.reset_env_view();
+        ui.proc_ui.reset_inspector_filter();
     }
 }
 
@@ -1220,6 +1336,7 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                     ui.proc_ui.selected_pid = None;
                     ui.proc_ui.inspector_scroll = 0;
                     ui.proc_ui.reset_env_view();
+                    ui.proc_ui.reset_inspector_filter();
                     true
                 } else if insp.height > 0 {
                     ui.proc_ui.scroll_to_env = false;
@@ -1276,6 +1393,7 @@ fn switch_tab(ui: &mut UiState, collector: &CollectorHandle, idx: usize) {
         ui.proc_ui.show_inspector = false;
         ui.proc_ui.inspector_scroll = 0;
         ui.proc_ui.reset_env_view();
+        ui.proc_ui.reset_inspector_filter();
     }
     ui.active_tab = next;
     collector.send(CollectorCommand::SetActiveTab(ui.active_tab));
@@ -1301,6 +1419,7 @@ fn sync_inspect_target(ui: &mut UiState, collector: &CollectorHandle, state: &Te
         let prev = ui.proc_ui.last_inspect_target;
         ui.proc_ui.last_inspect_target = desired;
         ui.proc_ui.reset_env_view();
+        ui.proc_ui.reset_inspector_filter();
         if prev.is_some() && desired.is_some() {
             ui.proc_ui.inspector_scroll = 0;
         }
@@ -1503,6 +1622,7 @@ mod tests {
             paused: false,
             inspected_target: None,
             inspected_detail: None,
+            inspected_history: crate::collector::InspectedHistory::new(),
             inspected_env_target: None,
             inspected_env: crate::collector::InspectedEnv::Closed,
         }
@@ -1779,7 +1899,10 @@ mod tests {
         use crate::ui::views::gpu::GpuProcSort;
 
         let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut init = mk_proc_fixture(1, "init", 0.5);
+        init.ppid = 0;
         let mut state = test_state_with_procs(vec![
+            init,
             mk_proc_fixture(100, "alpha", 10.0),
             mk_proc_fixture(200, "beta", 20.0),
         ]);
@@ -1842,12 +1965,18 @@ mod tests {
         send(&mut ui, KeyCode::Char('R'), KeyModifiers::NONE);
         assert!(ui.gpu_ui.descending);
 
-        // Enter jumps to Tab 5 inspecting top GPU row (PID 200) and clears blocking filter.
+        // Enter jumps to Tab 5 inspecting top GPU row (PID 200), clearing filter and unfolding ancestors.
+        ui.proc_ui.tree_view = true;
+        ui.proc_ui.collapsed_pids.insert(1);
+        ui.proc_ui.selected = 0;
         send(&mut ui, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(ui.active_tab, 4);
         assert_eq!(ui.proc_ui.selected_pid, Some(200));
         assert!(ui.proc_ui.show_inspector);
         assert!(ui.proc_ui.filter.is_empty());
+        assert!(!ui.proc_ui.collapsed_pids.contains(&1));
+        sync_inspect_target(&mut ui, &collector, &state);
+        assert_eq!(ui.proc_ui.last_inspect_target, Some((200, 2000)));
 
         // `g` on Tab 5 selects SortColumn::Gpu and forces show_gpu_col.
         send(&mut ui, KeyCode::Char('g'), KeyModifiers::NONE);
@@ -1885,5 +2014,82 @@ mod tests {
         // Clicking row 12 (slot 1) toggles pinning for `eth1`.
         assert!(handle_mouse(click(12), &mut ui, &collector));
         assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("eth1"));
+    }
+
+    #[test]
+    fn inspector_filter_osc52_and_tree_fold_keys_work() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut parent = mk_proc_fixture(100, "parent", 50.0);
+        parent.cmdline = "/usr/bin/parent --flag".to_string();
+        let mut child = mk_proc_fixture(101, "child", 10.0);
+        child.ppid = 100;
+        let state = test_state_with_procs(vec![parent, child]);
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.tree_view = true;
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode| {
+            handle_key(
+                key_event(code, KeyModifiers::NONE),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        // `z` collapses selected parent, `Z` expands all then collapses all in tree view.
+        send(&mut ui, KeyCode::Char('z'));
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        send(&mut ui, KeyCode::Char('Z'));
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+        send(&mut ui, KeyCode::Char('Z'));
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        ui.proc_ui.collapsed_pids.clear();
+
+        // Enter Inspector, filter via `/`, keep with Enter, clear on first Esc, close on second Esc.
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.selected_pid = Some(100);
+        send(&mut ui, KeyCode::Char('/'));
+        assert!(ui.proc_ui.inspector_filter_active);
+        send(&mut ui, KeyCode::Char('8'));
+        send(&mut ui, KeyCode::Char('0'));
+        send(&mut ui, KeyCode::Enter);
+        assert!(!ui.proc_ui.inspector_filter_active);
+        assert_eq!(ui.proc_ui.inspector_filter, "80");
+
+        // `y` and `Y` queue OSC 52 clipboard payloads with toast feedback.
+        send(&mut ui, KeyCode::Char('y'));
+        let seq_cmd = ui.pending_osc52.take().expect("OSC 52 cmd payload");
+        assert_eq!(seq_cmd, format_osc52_clipboard("/usr/bin/parent --flag"));
+        assert!(ui.toast.is_some());
+
+        send(&mut ui, KeyCode::Char('Y'));
+        let seq_sum = ui.pending_osc52.take().expect("OSC 52 summary payload");
+        assert!(seq_sum.starts_with("\x1b]52;c;") && seq_sum.ends_with('\x07'));
+
+        // First Esc clears filter without closing Inspector; second Esc closes Inspector.
+        send(&mut ui, KeyCode::Esc);
+        assert!(ui.proc_ui.show_inspector);
+        assert!(ui.proc_ui.inspector_filter.is_empty());
+
+        // Switching process via `]` also clears any kept inspector filter.
+        ui.proc_ui.inspector_filter = "tcp".to_string();
+        send(&mut ui, KeyCode::Char(']'));
+        assert_eq!(ui.proc_ui.selected_pid, Some(101));
+        assert!(ui.proc_ui.inspector_filter.is_empty());
+
+        send(&mut ui, KeyCode::Esc);
+        assert!(!ui.proc_ui.show_inspector);
     }
 }

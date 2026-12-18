@@ -11,10 +11,61 @@ use std::time::{Duration, Instant};
 
 use retch_sysinfo::{
     GpuLiveSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, ProcessDetail,
-    ProcessEnvVar, StaticHardware, inspect_process, inspect_process_env,
+    ProcessEnvVar, ProcessSnapshot, StaticHardware, inspect_process, inspect_process_env,
 };
 
-use crate::history::{GraphScroll, TelemetryHistory};
+use crate::history::{GraphScroll, RingSeries, TelemetryHistory};
+
+const INSPECT_HISTORY_CAP: usize = 40;
+
+/// Bounded per-process live history ring buffers scoped to the currently inspected `(pid, start_id)`.
+#[derive(Debug, Clone)]
+pub struct InspectedHistory {
+    pub target: Option<(u32, u64)>,
+    pub cpu_pct: RingSeries,
+    pub mem_rss_bytes: RingSeries,
+    pub io_bytes_per_sec: RingSeries,
+}
+
+impl Default for InspectedHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InspectedHistory {
+    /// Creates an empty per-process history buffer with no active target.
+    pub fn new() -> Self {
+        Self {
+            target: None,
+            cpu_pct: RingSeries::new(INSPECT_HISTORY_CAP),
+            mem_rss_bytes: RingSeries::new(INSPECT_HISTORY_CAP),
+            io_bytes_per_sec: RingSeries::new(INSPECT_HISTORY_CAP),
+        }
+    }
+
+    /// Clears all retained series and binds the buffer to `target`.
+    pub fn reset(&mut self, target: Option<(u32, u64)>) {
+        self.target = target;
+        self.cpu_pct = RingSeries::new(INSPECT_HISTORY_CAP);
+        self.mem_rss_bytes = RingSeries::new(INSPECT_HISTORY_CAP);
+        self.io_bytes_per_sec = RingSeries::new(INSPECT_HISTORY_CAP);
+    }
+
+    /// Appends one telemetry sample when `proc` matches the bound `(pid, start_id)` target.
+    pub fn push_proc(&mut self, proc: &ProcessSnapshot) {
+        if self.target != Some((proc.pid, proc.start_id)) {
+            return;
+        }
+        self.cpu_pct.push(f64::from(proc.cpu_pct));
+        self.mem_rss_bytes.push(proc.mem_rss_bytes as f64);
+        if proc.disk_read_bytes_per_sec.is_some() || proc.disk_write_bytes_per_sec.is_some() {
+            let r = proc.disk_read_bytes_per_sec.unwrap_or(0.0).max(0.0);
+            let w = proc.disk_write_bytes_per_sec.unwrap_or(0.0).max(0.0);
+            self.io_bytes_per_sec.push(r + w);
+        }
+    }
+}
 
 /// On-demand environment variable fetch state for the currently inspected process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,6 +89,7 @@ pub struct TelemetryState {
     pub paused: bool,
     pub inspected_target: Option<(u32, u64)>,
     pub inspected_detail: Option<ProcessDetail>,
+    pub inspected_history: InspectedHistory,
     pub inspected_env_target: Option<(u32, u64)>,
     pub inspected_env: InspectedEnv,
 }
@@ -99,6 +151,7 @@ impl CollectorHandle {
                     paused: false,
                     inspected_target: None,
                     inspected_detail: None,
+                    inspected_history: InspectedHistory::new(),
                     inspected_env_target: None,
                     inspected_env: InspectedEnv::Closed,
                 });
@@ -161,6 +214,7 @@ fn collector_loop(
     let mut gpu_empty_grace: HashMap<String, u8> = HashMap::new();
     let mut inspect_target: Option<(u32, u64)> = None;
     let mut inspected_detail: Option<ProcessDetail> = None;
+    let mut inspected_history = InspectedHistory::new();
     let mut env_target: Option<(u32, u64)> = None;
     let mut inspected_env = InspectedEnv::Closed;
 
@@ -193,6 +247,8 @@ fn collector_loop(
                     &mut active_tab,
                     &mut inspect_target,
                     &mut inspected_detail,
+                    &mut inspected_history,
+                    &last_snapshot,
                     &mut env_target,
                     &mut inspected_env,
                     &mut force,
@@ -211,6 +267,8 @@ fn collector_loop(
                         &mut active_tab,
                         &mut inspect_target,
                         &mut inspected_detail,
+                        &mut inspected_history,
+                        &last_snapshot,
                         &mut env_target,
                         &mut inspected_env,
                         &mut force,
@@ -240,6 +298,7 @@ fn collector_loop(
                 paused,
                 inspect_target,
                 inspected_detail.clone(),
+                &inspected_history,
                 env_target,
                 inspected_env.clone(),
             );
@@ -278,6 +337,17 @@ fn collector_loop(
         record_history(&mut history, &merged);
         if let Some((pid, start_id)) = inspect_target {
             inspected_detail = inspect_process(pid, Some(start_id));
+            if inspected_history.target != Some((pid, start_id)) {
+                inspected_history.reset(Some((pid, start_id)));
+            }
+            if mask.contains(LiveMask::PROCESSES)
+                && let Some(proc) = merged
+                    .processes
+                    .as_deref()
+                    .and_then(|ps| ps.iter().find(|p| p.pid == pid && p.start_id == start_id))
+            {
+                inspected_history.push_proc(proc);
+            }
             // Do not poll process environment on periodic ticks; only re-read on explicit force refresh.
             if force && env_target == Some((pid, start_id)) {
                 inspected_env = fetch_sorted_env(pid, start_id);
@@ -286,6 +356,9 @@ fn collector_loop(
             inspected_detail = None;
             env_target = None;
             inspected_env = InspectedEnv::Closed;
+            if inspected_history.target.is_some() {
+                inspected_history.reset(None);
+            }
         }
         last_snapshot = merged.clone();
         let sample_time = Instant::now();
@@ -305,6 +378,7 @@ fn collector_loop(
             paused,
             inspected_target: inspect_target,
             inspected_detail: inspected_detail.clone(),
+            inspected_history: inspected_history.clone(),
             inspected_env_target: env_target,
             inspected_env: inspected_env.clone(),
         });
@@ -359,6 +433,8 @@ fn handle_cmd(
     active_tab: &mut usize,
     inspect_target: &mut Option<(u32, u64)>,
     inspected_detail: &mut Option<ProcessDetail>,
+    inspected_history: &mut InspectedHistory,
+    last_snapshot: &LiveSnapshot,
     env_target: &mut Option<(u32, u64)>,
     inspected_env: &mut InspectedEnv,
     force: &mut bool,
@@ -396,6 +472,15 @@ fn handle_cmd(
             if target != *inspect_target {
                 *inspect_target = target;
                 *inspected_detail = target.and_then(|(pid, sid)| inspect_process(pid, Some(sid)));
+                inspected_history.reset(target);
+                if let Some((pid, sid)) = target
+                    && let Some(proc) = last_snapshot
+                        .processes
+                        .as_deref()
+                        .and_then(|ps| ps.iter().find(|p| p.pid == pid && p.start_id == sid))
+                {
+                    inspected_history.push_proc(proc);
+                }
                 if *env_target != target {
                     *env_target = None;
                     *inspected_env = InspectedEnv::Closed;
@@ -431,6 +516,7 @@ fn publish_state(
     paused: bool,
     inspected_target: Option<(u32, u64)>,
     inspected_detail: Option<ProcessDetail>,
+    inspected_history: &InspectedHistory,
     inspected_env_target: Option<(u32, u64)>,
     inspected_env: InspectedEnv,
 ) {
@@ -445,6 +531,7 @@ fn publish_state(
         paused,
         inspected_target,
         inspected_detail,
+        inspected_history: inspected_history.clone(),
         inspected_env_target,
         inspected_env,
     });
@@ -712,5 +799,60 @@ mod tests {
         stabilize_gpus(Some(&prev_gpus), &mut susp_tick, &mut grace);
         carry_forward_gpu_processes(Some(&prev_gpus), &mut susp_tick);
         assert!(susp_tick[0].processes.is_empty());
+    }
+
+    #[test]
+    fn inspected_history_tracks_target_and_resets_on_change() {
+        let mk = |pid: u32, sid: u64, cpu: f32, rss: u64, r: Option<f64>, w: Option<f64>| {
+            let mut p = ProcessSnapshot::default();
+            p.pid = pid;
+            p.start_id = sid;
+            p.cpu_pct = cpu;
+            p.mem_rss_bytes = rss;
+            p.disk_read_bytes_per_sec = r;
+            p.disk_write_bytes_per_sec = w;
+            p
+        };
+
+        let mut hist = InspectedHistory::new();
+        assert_eq!(hist.target, None);
+        hist.push_proc(&mk(10, 100, 12.5, 4096, Some(100.0), Some(50.0)));
+        assert!(hist.cpu_pct.is_empty());
+
+        hist.reset(Some((10, 100)));
+        // Mismatched PID or start_id is ignored.
+        hist.push_proc(&mk(10, 999, 99.0, 9999, Some(999.0), None));
+        hist.push_proc(&mk(11, 100, 99.0, 9999, Some(999.0), None));
+        assert!(hist.cpu_pct.is_empty());
+
+        hist.push_proc(&mk(10, 100, 12.5, 4096, None, None));
+        hist.push_proc(&mk(10, 100, 25.0, 8192, Some(100.0), Some(50.0)));
+        assert_eq!(hist.cpu_pct.to_vec(), vec![12.5, 25.0]);
+        assert_eq!(hist.mem_rss_bytes.to_vec(), vec![4096.0, 8192.0]);
+        assert_eq!(hist.io_bytes_per_sec.to_vec(), vec![150.0]);
+
+        // Switching target clears prior samples.
+        hist.reset(Some((20, 200)));
+        assert_eq!(hist.target, Some((20, 200)));
+        assert!(hist.cpu_pct.is_empty());
+        assert!(hist.mem_rss_bytes.is_empty());
+        assert!(hist.io_bytes_per_sec.is_empty());
+
+        // Capacity is bounded at INSPECT_HISTORY_CAP.
+        for i in 0..(INSPECT_HISTORY_CAP + 5) {
+            hist.push_proc(&mk(
+                20,
+                200,
+                i as f32,
+                1024 + i as u64,
+                Some(i as f64),
+                None,
+            ));
+        }
+        assert_eq!(hist.cpu_pct.len(), INSPECT_HISTORY_CAP);
+        assert_eq!(
+            hist.cpu_pct.latest(),
+            Some((INSPECT_HISTORY_CAP + 4) as f64)
+        );
     }
 }

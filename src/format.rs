@@ -305,6 +305,78 @@ pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Encodes raw bytes using standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Wraps UTF-8 text (capped at 65,536 bytes on a char boundary) in an OSC 52 clipboard escape sequence.
+pub fn format_osc52_clipboard(text: &str) -> String {
+    const MAX_OSC52_BYTES: usize = 65_536;
+    let end = if text.len() <= MAX_OSC52_BYTES {
+        text.len()
+    } else {
+        let mut idx = MAX_OSC52_BYTES;
+        while idx > 0 && !text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    };
+    format!("\x1b]52;c;{}\x07", encode_base64(&text.as_bytes()[..end]))
+}
+
+/// Renders the newest `width` samples as an inline Unicode block sparkline (`▁`..`█`).
+pub fn render_inline_sparkline(
+    samples: &[f64],
+    min_val: f64,
+    max_val: f64,
+    width: usize,
+) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if width == 0 || samples.is_empty() {
+        return String::new();
+    }
+    let start = samples.len().saturating_sub(width);
+    let lo = if min_val.is_finite() { min_val } else { 0.0 };
+    let hi = if max_val.is_finite() && max_val > lo {
+        max_val
+    } else {
+        lo
+    };
+    let span = hi - lo;
+    let mut out = String::with_capacity((samples.len() - start) * 3);
+    for &raw in &samples[start..] {
+        let v = if raw.is_finite() { raw } else { lo };
+        let norm = if span > 0.0 {
+            ((v - lo) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let idx = ((norm * 7.0).round() as usize).min(7);
+        out.push(BARS[idx]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +527,46 @@ mod tests {
         zero.avg300 = f32::INFINITY;
         assert_eq!(format_psi_short(&zero), "0.0%");
         assert_eq!(format_psi_triplet(&zero), "0.0/0.0/0.0%");
+    }
+
+    #[test]
+    fn encode_base64_and_osc52_match_rfc4648_and_cap_utf8() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode_base64(input.as_bytes()), expected);
+        }
+        assert_eq!(format_osc52_clipboard("hello"), "\x1b]52;c;aGVsbG8=\x07");
+
+        // Cap lands strictly on a valid UTF-8 boundary (3-byte char straddling 65,536).
+        let mut s = "a".repeat(65_535);
+        s.push('€'); // bytes 65535..65538
+        s.push('z');
+        let seq = format_osc52_clipboard(&s);
+        let prefix = "\x1b]52;c;";
+        assert!(seq.starts_with(prefix) && seq.ends_with('\x07'));
+        let b64 = &seq[prefix.len()..seq.len() - 1];
+        assert_eq!(b64, encode_base64(&vec![b'a'; 65_535]));
+    }
+
+    #[test]
+    fn render_inline_sparkline_scales_clamps_and_slices_newest() {
+        assert_eq!(render_inline_sparkline(&[], 0.0, 100.0, 8), "");
+        assert_eq!(render_inline_sparkline(&[10.0, 20.0], 0.0, 100.0, 0), "");
+        assert_eq!(
+            render_inline_sparkline(&[0.0, 50.0, 100.0], 0.0, 100.0, 8),
+            "▁▅█"
+        );
+        assert_eq!(
+            render_inline_sparkline(&[0.0, f64::NAN, 30.0, 100.0], 0.0, 100.0, 3),
+            "▁▃█"
+        );
+        assert_eq!(render_inline_sparkline(&[5.0, 5.0], 5.0, 5.0, 4), "▁▁");
     }
 }

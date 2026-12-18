@@ -135,10 +135,13 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Move row selection down, up, by half-page/page, or to top/bottom in the table (mouse click and scroll wheel are also supported). When the Process Inspector is open, these keys scroll the inspector data pane directly (`Left`/`Right`, `[`/`]`, or clicking/wheeling the 3-row continuity strip switch processes).
 
 `/`
-: Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits).
+: Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits). In the process table, supports whitespace-separated AND tokens, `!` negation, and field prefixes `user:`/`u:`, `pid:`, `state:`/`s:`, and `cmd:`/`name:` (unrecognized `:` tokens match literal text). Inside the Process Inspector, filters `Network & Sockets` rows and `Environment` variables (masked secret values are never matched until revealed with `v`).
 
 `t`
 : Toggle between process tree view and flat table view.
+
+`z`, `Z`
+: In unfiltered process tree view, `z` collapses or expands the selected parent row's subtree (showing `▸ ... [+N]`), and `Z` toggles collapsing or expanding all parent subtrees.
 
 `s` / `>` (`S` / `<`), `Left` / `Right`
 : Cycle sort column forward or backward across all table columns (`PID`, `USER`, `S`, `CPU%`, `GPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND`). `GPU%` appears automatically at terminal widths `>= 96` when GPU processes are reported (or when selected with `g`). Click any column header to sort directly; `s`/`S`/`<`/`>` also work while the Process Inspector is open.
@@ -150,10 +153,13 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Reverse sort direction (works in both table and inspector views).
 
 `i`, `Enter`
-: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`). Displays identity, scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, conditional `GPU` and `Network & Sockets` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `Environment` prompt.
+: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`). Displays identity (including Linux `Unit` and `Container` badges when present), scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, live per-process `Trend` sparklines for CPU/RSS/I/O, conditional `GPU` and `Network & Sockets` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `Environment` prompt.
 
 `e`, `v`
 : Inside the Process Inspector, `e` toggles the on-demand environment viewer (fetched once per open via PID-reuse-safe `inspect_process_env`, never polled automatically or emitted in `--json`/`--jsonl`, and automatically cleared on close, tab switch, or process switch). Sensitive values are masked by default; `v` toggles revealing or re-masking them.
+
+`y`, `Y`
+: Inside the Process Inspector, copy the command line (`y`) or a compact metadata summary (`Y`: PID, name, user, optional unit/container/cwd, and command line; never environment variables) to the system clipboard via an OSC 52 terminal escape sequence.
 
 `K`, `x`
 : Open the PID-reuse-safe signal confirmation modal (`j`/`k` or `Up`/`Down` to choose signal, `Enter` to send, `Esc`/`q` to cancel).
