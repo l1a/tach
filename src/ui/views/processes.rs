@@ -2039,7 +2039,13 @@ pub(crate) fn is_sensitive_env_var(key: &str, value: &str) -> bool {
         return false;
     }
 
+    let normalized: String = upper
+        .chars()
+        .map(|c| if matches!(c, '-' | '.') { '_' } else { c })
+        .collect();
+
     const SENSITIVE_TOKENS: &[&str] = &[
+        "AUTH",
         "SECRET",
         "SECRETS",
         "TOKEN",
@@ -2066,8 +2072,8 @@ pub(crate) fn is_sensitive_env_var(key: &str, value: &str) -> bool {
         "WEBHOOK",
         "DSN",
     ];
-    if upper
-        .split(['_', '-', '.'])
+    if normalized
+        .split('_')
         .any(|tok| SENSITIVE_TOKENS.contains(&tok))
     {
         return true;
@@ -2114,12 +2120,84 @@ pub(crate) fn is_sensitive_env_var(key: &str, value: &str) -> bool {
     ];
     if SENSITIVE_SUBSTRINGS
         .iter()
-        .any(|needle| upper.contains(needle))
+        .any(|needle| normalized.contains(needle))
     {
         return true;
     }
 
-    upper.ends_with("_KEY") || upper.ends_with("_KEYS")
+    normalized.ends_with("_KEY") || normalized.ends_with("_KEYS")
+}
+
+fn display_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let limit = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn take_display_chunk(
+    chars: &[char],
+    pos: &mut usize,
+    max_cols: usize,
+    reserve_ellipsis: bool,
+) -> String {
+    let total_w: usize = chars[*pos..].iter().map(|&c| char_display_width(c)).sum();
+    if total_w <= max_cols {
+        let chunk: String = chars[*pos..].iter().collect();
+        *pos = chars.len();
+        return chunk;
+    }
+    let limit = if reserve_ellipsis {
+        max_cols.saturating_sub(1)
+    } else {
+        max_cols
+    };
+    let mut chunk = String::new();
+    let mut used = 0usize;
+    while *pos < chars.len() {
+        let ch = chars[*pos];
+        let w = char_display_width(ch);
+        if used > 0 && used + w > limit {
+            break;
+        }
+        chunk.push(ch);
+        used += w;
+        *pos += 1;
+        if used >= limit {
+            break;
+        }
+    }
+    if reserve_ellipsis && *pos < chars.len() {
+        chunk.push('…');
+    }
+    chunk
 }
 
 fn build_env_card(
@@ -2198,11 +2276,11 @@ fn build_env_card(
             for var in vars {
                 let clean_key = sanitize_env_text(&var.key);
                 let prefix = format!("  {clean_key}=");
-                let prefix_w = prefix.chars().count();
+                let prefix_w = display_width(&prefix);
                 if var.value.is_empty() {
                     if prefix_w + 8 > max_line {
                         rows.push(InspRow::Spans(vec![(
-                            truncate_ellipsis(&prefix, max_line),
+                            truncate_display_width(&prefix, max_line),
                             key_style,
                         )]));
                         rows.push(InspRow::Spans(vec![
@@ -2221,7 +2299,7 @@ fn build_env_card(
                 if sensitive && !ui.reveal_env_secrets {
                     if prefix_w + 8 > max_line {
                         rows.push(InspRow::Spans(vec![(
-                            truncate_ellipsis(&prefix, max_line),
+                            truncate_display_width(&prefix, max_line),
                             key_style,
                         )]));
                         rows.push(InspRow::Spans(vec![
@@ -2243,21 +2321,11 @@ fn build_env_card(
                 if prefix_w + 4 <= max_line {
                     let first_w = max_line - prefix_w;
                     for line_idx in 0..4usize {
-                        let cap = if line_idx == 0 { first_w } else { cont_w };
-                        let remaining = chars.len().saturating_sub(pos);
-                        if remaining == 0 {
+                        if pos >= chars.len() {
                             break;
                         }
-                        let take = if line_idx == 3 && remaining > cap {
-                            cap.saturating_sub(1)
-                        } else {
-                            remaining.min(cap)
-                        };
-                        let mut chunk: String = chars[pos..pos + take].iter().collect();
-                        pos += take;
-                        if line_idx == 3 && pos < chars.len() {
-                            chunk.push('…');
-                        }
+                        let cap = if line_idx == 0 { first_w } else { cont_w };
+                        let chunk = take_display_chunk(&chars, &mut pos, cap, line_idx == 3);
                         let lead = if line_idx == 0 {
                             (prefix.clone(), key_style)
                         } else {
@@ -2267,24 +2335,14 @@ fn build_env_card(
                     }
                 } else {
                     rows.push(InspRow::Spans(vec![(
-                        truncate_ellipsis(&prefix, max_line),
+                        truncate_display_width(&prefix, max_line),
                         key_style,
                     )]));
                     for line_idx in 0..4usize {
-                        let remaining = chars.len().saturating_sub(pos);
-                        if remaining == 0 {
+                        if pos >= chars.len() {
                             break;
                         }
-                        let take = if line_idx == 3 && remaining > cont_w {
-                            cont_w.saturating_sub(1)
-                        } else {
-                            remaining.min(cont_w)
-                        };
-                        let mut chunk: String = chars[pos..pos + take].iter().collect();
-                        pos += take;
-                        if line_idx == 3 && pos < chars.len() {
-                            chunk.push('…');
-                        }
+                        let chunk = take_display_chunk(&chars, &mut pos, cont_w, line_idx == 3);
                         rows.push(InspRow::Spans(vec![
                             (cont_indent.to_string(), dim),
                             (chunk, val_style),
@@ -3116,6 +3174,13 @@ mod tests {
             ("CUSTOM_KEY", "xyz"),
             ("XDG_API_KEY", "secret-val"),
             ("XDG_SECRET_TOKEN", "secret-tok"),
+            ("X-API-KEY", "abc"),
+            ("API-KEY", "abc"),
+            ("SESSION-ID", "abc"),
+            ("app.access.key", "abc"),
+            ("REDISCLI_AUTH", "pw"),
+            ("COMPOSER_AUTH", "{}"),
+            ("DOCKER_AUTH_CONFIG", "{}"),
         ] {
             assert!(
                 is_sensitive_env_var(key, val),
@@ -3130,6 +3195,7 @@ mod tests {
             ("XDG_SESSION_TYPE", "wayland"),
             ("XDG_SESSION_ID", "3"),
             ("SSH_AUTH_SOCK", "/run/user/1000/ssh"),
+            ("XAUTHORITY", "/run/user/1000/xauth"),
             ("DESKTOP_SESSION", "hyprland"),
             ("RUST_LOG", "info"),
         ] {
@@ -3148,5 +3214,43 @@ mod tests {
             format_socket_endpoint("::1".parse().unwrap(), 443),
             "[::1]:443"
         );
+
+        // Wide CJK key and value wrap strictly within display-column budget.
+        assert_eq!(display_width("日本語"), 6);
+        assert!(display_width(&truncate_display_width("日本語テスト", 7)) <= 7);
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let p = mk_proc(77, 1, "cjk", 1.0, 100, 0.0);
+        let env_vars: Vec<ProcessEnvVar> = serde_json::from_value(serde_json::json!([
+            { "key": "日本語キー名", "value": "あいうえおかきくけこさしすせそ" }
+        ]))
+        .unwrap();
+        let ui = ProcessUiState {
+            show_env: true,
+            ..Default::default()
+        };
+        let rows = build_env_card(
+            &p,
+            None,
+            &InspectedEnv::Loaded(env_vars),
+            Some((p.pid, p.start_id)),
+            &ui,
+            24,
+            &theme,
+        );
+        let mut rendered_val = String::new();
+        for row in rows.iter().skip(1) {
+            if let InspRow::Spans(spans) = row {
+                let line: String = spans.iter().map(|(t, _)| t.as_str()).collect();
+                assert!(
+                    display_width(&line) <= 24,
+                    "wide env row exceeded 24 cols ({}): {line:?}",
+                    display_width(&line)
+                );
+                if spans.len() == 2 {
+                    rendered_val.push_str(&spans[1].0);
+                }
+            }
+        }
+        assert_eq!(rendered_val, "あいうえおかきくけこさしすせそ");
     }
 }

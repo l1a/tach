@@ -932,10 +932,12 @@ fn step_inspected_process(ui: &mut UiState, state: &TelemetryState, delta: isize
     } else {
         cur.saturating_add(delta as usize).min(max_idx)
     };
-    ui.proc_ui.selected = next;
-    ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
-    ui.proc_ui.inspector_scroll = 0;
-    ui.proc_ui.reset_env_view();
+    if next != cur {
+        ui.proc_ui.selected = next;
+        ui.proc_ui.selected_pid = Some(rows[next].proc.pid);
+        ui.proc_ui.inspector_scroll = 0;
+        ui.proc_ui.reset_env_view();
+    }
 }
 
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -1007,10 +1009,6 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 if area.height > 0 && mouse.row >= area.y && mouse.row < area.bottom() {
                     ui.proc_ui.selected = ui.proc_ui.scroll + (mouse.row - area.y) as usize;
                     ui.proc_ui.selected_pid = None;
-                    if ui.proc_ui.show_inspector {
-                        ui.proc_ui.inspector_scroll = 0;
-                        ui.proc_ui.reset_env_view();
-                    }
                     return true;
                 }
             }
@@ -1060,8 +1058,6 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                 if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
                     ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
                     ui.proc_ui.selected_pid = None;
-                    ui.proc_ui.inspector_scroll = 0;
-                    ui.proc_ui.reset_env_view();
                     true
                 } else if insp.height > 0 {
                     ui.proc_ui.scroll_to_env = false;
@@ -1209,8 +1205,12 @@ fn sync_inspect_target(ui: &mut UiState, collector: &CollectorHandle, state: &Te
         None
     };
     if desired != ui.proc_ui.last_inspect_target {
+        let prev = ui.proc_ui.last_inspect_target;
         ui.proc_ui.last_inspect_target = desired;
         ui.proc_ui.reset_env_view();
+        if prev.is_some() && desired.is_some() {
+            ui.proc_ui.inspector_scroll = 0;
+        }
         collector.send(CollectorCommand::SetInspectTarget(desired));
     }
     let desired_env = if ui.proc_ui.show_env { desired } else { None };
@@ -1569,6 +1569,11 @@ mod tests {
 
         // `v` toggles secret reveal while open.
         send(&mut ui, KeyCode::Char('v'));
+        assert!(ui.proc_ui.reveal_env_secrets);
+
+        // Boundary step (no process change) preserves open env viewer and reveal state.
+        send(&mut ui, KeyCode::Left);
+        assert!(ui.proc_ui.show_env);
         assert!(ui.proc_ui.reveal_env_secrets);
 
         // Switching process resets env viewer and secret visibility.
