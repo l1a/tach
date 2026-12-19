@@ -102,7 +102,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Force an immediate refresh (outside the `Processes` tab).
 
 `?`, `h`
-: Toggle the help overlay.
+: Toggle the tab-aware help overlay for the current tab or view.
 
 `q`, `Ctrl-C`
 : Quit **tach**.

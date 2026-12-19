@@ -156,7 +156,16 @@ pub fn render_frame(
     }
 
     if ui.show_help {
-        views::help::render_help_modal(buf, area, theme);
+        let help_ctx = views::help::HelpContext {
+            active_tab: ui.active_tab,
+            multi_gpu: state.snapshot.gpus.as_deref().is_some_and(|g| g.len() > 1),
+            overview_gpu_pinned: ui.overview_gpu_pin.is_some(),
+            gpu_has_processes: ui.gpu_ui.has_processes(),
+            show_inspector: ui.proc_ui.show_inspector,
+            show_env: ui.proc_ui.show_env,
+            tree_foldable: ui.proc_ui.tree_view && ui.proc_ui.filter.trim().is_empty(),
+        };
+        views::help::render_help_modal(buf, area, &help_ctx, theme);
     }
 
     let hints: &[(&str, &str)] = if ui.show_help {
@@ -3857,5 +3866,219 @@ mod tests {
             "expected integrated GPU processes retained across suspend: {txt}"
         );
         assert!(txt.contains("4242") && txt.contains("4243"), "{txt}");
+    }
+
+    #[test]
+    fn help_modal_is_tab_and_mode_aware() {
+        let mut state = sample_state();
+        // Isolate host GPUs and processes so assertions are deterministic on any runner.
+        state.static_hw.gpus.clear();
+        state.snapshot.gpus = None;
+        state.snapshot.processes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "pid": 1001, "ppid": 1, "uid": 1000, "user": "alice",
+                "name": "worker", "cmdline": "/usr/bin/worker",
+                "state": "Running", "cpu_pct": 12.5, "mem_rss_bytes": 64_000_000,
+                "mem_virt_bytes": 128_000_000, "mem_pct": 0.5,
+                "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+                "threads": 2, "nice": 0, "uptime_secs": 120, "start_id": 10010
+            }))
+            .unwrap(),
+        ]);
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let render_help = |st: &TelemetryState, ui: &mut UiState| -> String {
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            ui.show_help = true;
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(frame.buffer_mut(), area, st, ui, &theme, Instant::now());
+            })
+            .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        let make_gpu = |id: &str, name: &str, with_proc: bool| -> retch_sysinfo::GpuLiveSnapshot {
+            let mut g = retch_sysinfo::GpuLiveSnapshot::default();
+            g.card_id = Some(id.to_string());
+            g.name = name.to_string();
+            g.vendor = Some("AMD".to_string());
+            g.suspended = false;
+            g.util_pct = Some(25);
+            if with_proc {
+                let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
+                gp.pid = 1001;
+                gp.util_pct = Some(15.0);
+                gp.mem_bytes = Some(128 * 1024 * 1024);
+                gp.kind = retch_sysinfo::GpuProcessKind::Graphics;
+                g.processes.push(gp);
+            }
+            g
+        };
+
+        // Tab 0: Overview (single GPU).
+        state.snapshot.gpus = Some(vec![make_gpu("card0", "GPU A", false)]);
+        let mut ui = UiState {
+            active_tab: 0,
+            ..Default::default()
+        };
+        let ov_single = render_help(&state, &mut ui);
+        assert!(ov_single.contains("Overview Controls"), "{ov_single}");
+        assert!(ov_single.contains("Toggle mirrored"), "{ov_single}");
+        assert!(ov_single.contains("Jump to Processes"), "{ov_single}");
+        assert!(
+            ov_single.contains("Force immediate telemetry refresh"),
+            "{ov_single}"
+        );
+        for absent in [
+            "Cycle / pin featured GPU",
+            "Pin Net interface",
+            "Toggle process tree",
+            "Open signal dialog",
+            "Environment viewer",
+        ] {
+            assert!(
+                !ov_single.contains(absent),
+                "unexpected {absent:?} on Overview: {ov_single}"
+            );
+        }
+
+        // Tab 0: Overview (multi-GPU).
+        state.snapshot.gpus = Some(vec![
+            make_gpu("card0", "GPU A", false),
+            make_gpu("card1", "GPU B", false),
+        ]);
+        let ov_multi = render_help(&state, &mut ui);
+        assert!(ov_multi.contains("Cycle / pin featured GPU"), "{ov_multi}");
+
+        // Tab 1: CPU.
+        ui.active_tab = 1;
+        let cpu = render_help(&state, &mut ui);
+        assert!(cpu.contains("CPU Controls"), "{cpu}");
+        assert!(cpu.contains("Jump to Processes"), "{cpu}");
+        assert!(cpu.contains("Force immediate telemetry refresh"), "{cpu}");
+        for absent in ["Toggle mirrored", "Scroll sensor groups", "Sort:"] {
+            assert!(!cpu.contains(absent), "unexpected {absent:?} on CPU: {cpu}");
+        }
+
+        // Tab 2: GPU/NPU (empty vs active GPU processes).
+        state.snapshot.gpus = Some(vec![make_gpu("card0", "GPU A", false)]);
+        ui.active_tab = 2;
+        ui.gpu_ui.total_rows = 0;
+        let gpu_idle = render_help(&state, &mut ui);
+        assert!(gpu_idle.contains("GPU/NPU Controls"), "{gpu_idle}");
+        assert!(!gpu_idle.contains("Select GPU process"), "{gpu_idle}");
+        assert!(!gpu_idle.contains("Cycle GPU Processes"), "{gpu_idle}");
+
+        state.snapshot.gpus = Some(vec![make_gpu("card0", "GPU A", true)]);
+        let gpu_active = render_help(&state, &mut ui);
+        assert!(gpu_active.contains("Select GPU process"), "{gpu_active}");
+        assert!(gpu_active.contains("Cycle GPU Processes"), "{gpu_active}");
+        for absent in [
+            "Toggle mirrored",
+            "Toggle process tree",
+            "Open signal dialog",
+        ] {
+            assert!(
+                !gpu_active.contains(absent),
+                "unexpected {absent:?} on GPU/NPU: {gpu_active}"
+            );
+        }
+
+        // Tab 3: Net/Disk.
+        ui.active_tab = 3;
+        let io = render_help(&state, &mut ui);
+        assert!(io.contains("Net/Disk Controls"), "{io}");
+        assert!(io.contains("Toggle mirrored"), "{io}");
+        assert!(io.contains("Pin Net interface"), "{io}");
+        assert!(io.contains("Focus Interfaces"), "{io}");
+        for absent in [
+            "Toggle process tree",
+            "Open signal dialog",
+            "Cycle / pin featured GPU",
+        ] {
+            assert!(
+                !io.contains(absent),
+                "unexpected {absent:?} on Net/Disk: {io}"
+            );
+        }
+
+        // Tab 4: Processes (flat vs unfiltered tree).
+        ui.active_tab = 4;
+        ui.proc_ui.show_inspector = false;
+        ui.proc_ui.tree_view = false;
+        let proc_flat = render_help(&state, &mut ui);
+        assert!(proc_flat.contains("Processes Controls"), "{proc_flat}");
+        assert!(proc_flat.contains("Toggle process tree"), "{proc_flat}");
+        assert!(proc_flat.contains("Reverse sort direction"), "{proc_flat}");
+        assert!(!proc_flat.contains("Collapse / expand"), "{proc_flat}");
+        for absent in [
+            "Force immediate telemetry refresh",
+            "Toggle mirrored",
+            "Environment viewer",
+            "Copy command line",
+        ] {
+            assert!(
+                !proc_flat.contains(absent),
+                "unexpected {absent:?} on Processes: {proc_flat}"
+            );
+        }
+
+        ui.proc_ui.tree_view = true;
+        ui.proc_ui.filter.clear();
+        let proc_tree = render_help(&state, &mut ui);
+        assert!(proc_tree.contains("Collapse / expand"), "{proc_tree}");
+
+        // Tab 4: Process Inspector (env closed vs env open).
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.show_env = false;
+        let insp = render_help(&state, &mut ui);
+        assert!(insp.contains("Process Inspector Controls"), "{insp}");
+        assert!(insp.contains("Close Inspector"), "{insp}");
+        assert!(insp.contains("Environment viewer"), "{insp}");
+        assert!(insp.contains("Copy command line"), "{insp}");
+        assert!(!insp.contains("Reveal / mask"), "{insp}");
+        for absent in [
+            "Toggle process tree",
+            "Collapse / expand",
+            "Force immediate telemetry refresh",
+        ] {
+            assert!(
+                !insp.contains(absent),
+                "unexpected {absent:?} on Inspector: {insp}"
+            );
+        }
+
+        ui.proc_ui.show_env = true;
+        let insp_env = render_help(&state, &mut ui);
+        assert!(insp_env.contains("Reveal / mask"), "{insp_env}");
+
+        // Tab 5: Sensors.
+        ui.active_tab = 5;
+        ui.proc_ui.show_inspector = false;
+        ui.proc_ui.show_env = false;
+        let sensors = render_help(&state, &mut ui);
+        assert!(sensors.contains("Sensors Controls"), "{sensors}");
+        assert!(sensors.contains("Scroll sensor groups"), "{sensors}");
+        assert!(
+            sensors.contains("Force immediate telemetry refresh"),
+            "{sensors}"
+        );
+        for absent in [
+            "Toggle mirrored",
+            "Pin Net interface",
+            "Toggle process tree",
+            "Open signal dialog",
+        ] {
+            assert!(
+                !sensors.contains(absent),
+                "unexpected {absent:?} on Sensors: {sensors}"
+            );
+        }
     }
 }
