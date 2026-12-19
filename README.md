@@ -6,7 +6,7 @@ Combining `btop`-class system depth with smooth-scrolling 2×4 braille area wave
 
 ## Status
 
-Current `v0.3.9` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.10` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
@@ -69,7 +69,7 @@ tach --check-config                    # validate config (non-zero exit on error
 - `m`: Toggle mirrored dual-horizon / stacked I/O wave layout
 - `G`: Cycle / pin featured GPU on `Overview` (`Esc` resets to Auto)
 - `n` / `d` / Click: Pin Network interface or Disk device wave on `Net/Disk` (`Esc` resets)
-- `?` / `h`: Toggle help overlay
+- `?` / `h`: Toggle tab-aware help overlay
 - `q` / `Ctrl-C`: Quit
 
 ## License
