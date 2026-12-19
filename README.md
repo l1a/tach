@@ -1,4 +1,10 @@
-# <img src="assets/tach.svg" alt="tach icon" width="28" height="28" valign="middle"> tach
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/l1a/tach/main/assets/brand/tach-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/l1a/tach/main/assets/brand/tach-banner-light.svg" />
+    <img alt="tach" src="https://raw.githubusercontent.com/l1a/tach/main/assets/brand/tach-banner-dark.svg" width="520" />
+  </picture>
+</p>
 
 **tach** is a pure-Rust terminal system monitor with braille wave graphs, mirrored I/O horizons, and animated glow bars.
 
@@ -6,7 +12,7 @@ Combining `btop`-class system depth with smooth-scrolling 2×4 braille area wave
 
 ## Status
 
-Current `v0.3.10` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.11` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
@@ -71,6 +77,16 @@ tach --check-config                    # validate config (non-zero exit on error
 - `n` / `d` / Click: Pin Network interface or Disk device wave on `Net/Disk` (`Esc` resets)
 - `?` / `h`: Toggle tab-aware help overlay
 - `q` / `Ctrl-C`: Quit
+
+## Documentation
+
+Full guides and reference documentation live in the [tach wiki](https://github.com/l1a/tach/wiki):
+
+- [Getting Started](https://github.com/l1a/tach/wiki/Getting-Started) — installation across all channels, completions, and desktop integration
+- [Views and Controls](https://github.com/l1a/tach/wiki/Views-and-Controls) — per-tab guide, Process Inspector, filtering, sorting, and keybindings
+- [Configuration and Theming](https://github.com/l1a/tach/wiki/Configuration-and-Theming) — `config.toml` keys, includes, built-in presets, and external themes
+- [Headless and JSON](https://github.com/l1a/tach/wiki/Headless-and-JSON) — `--json` / `--jsonl` automation, `jq` recipes, and pipeline hygiene
+- [Troubleshooting](https://github.com/l1a/tach/wiki/Troubleshooting) — RAPL permissions, hybrid GPU badges, environment viewer, OSC 52, and macOS quarantine
 
 ## License
 
