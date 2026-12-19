@@ -3,7 +3,7 @@
 
 //! Background live-telemetry collector thread publishing immutable snapshots to the UI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -333,6 +333,12 @@ fn collector_loop(
             if mask.contains(LiveMask::GPU) && !mask.contains(LiveMask::GPU_PROCESSES) {
                 carry_forward_gpu_processes(last_snapshot.gpus.as_deref(), gpus);
             }
+            preserve_suspended_igpu_processes(
+                last_snapshot.gpus.as_deref(),
+                gpus,
+                &static_hw.gpus,
+                merged.processes.as_deref(),
+            );
         }
         record_history(&mut history, &merged);
         if let Some((pid, start_id)) = inspect_target {
@@ -575,6 +581,35 @@ fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot 
     fresh
 }
 
+fn same_gpu(a: &GpuLiveSnapshot, b: &GpuLiveSnapshot) -> bool {
+    let a_id = a
+        .card_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let b_id = b
+        .card_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (a_id, b_id) {
+        (Some(id_a), Some(id_b)) => id_a == id_b,
+        _ => a.name == b.name,
+    }
+}
+
+fn gpu_grace_key(gpu: &GpuLiveSnapshot) -> String {
+    match gpu
+        .card_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => format!("card:{id}"),
+        None => gpu.name.clone(),
+    }
+}
+
 /// Carries forward prior `processes` for active GPUs after [`stabilize_gpus`] when
 /// `LiveMask::GPU` was sampled without `LiveMask::GPU_PROCESSES`.
 fn carry_forward_gpu_processes(prev: Option<&[GpuLiveSnapshot]>, fresh: &mut [GpuLiveSnapshot]) {
@@ -584,11 +619,55 @@ fn carry_forward_gpu_processes(prev: Option<&[GpuLiveSnapshot]>, fresh: &mut [Gp
     for g in fresh.iter_mut() {
         if !g.suspended
             && g.processes.is_empty()
-            && let Some(p) = prev_gpus
-                .iter()
-                .find(|p| p.card_id == g.card_id && p.name == g.name)
+            && let Some(p) = prev_gpus.iter().find(|p| same_gpu(p, g))
         {
             g.processes = p.processes.clone();
+        }
+    }
+}
+
+/// Keeps alive client processes (zeroed to `0.0%` utilization) and last known VRAM on
+/// runtime-suspended integrated GPUs so idle iGPU PM cycles do not collapse the GPU process table.
+/// Discrete GPUs in D3cold are left untouched.
+fn preserve_suspended_igpu_processes(
+    prev: Option<&[GpuLiveSnapshot]>,
+    fresh: &mut [GpuLiveSnapshot],
+    static_gpus: &[retch_sysinfo::GpuInfo],
+    live_procs: Option<&[ProcessSnapshot]>,
+) {
+    let Some(prev_gpus) = prev else {
+        return;
+    };
+    let live_pids: Option<HashSet<u32>> =
+        live_procs.map(|procs| procs.iter().map(|p| p.pid).collect());
+    for g in fresh.iter_mut() {
+        if !g.suspended
+            || !g.processes.is_empty()
+            || !crate::ui::views::gpu::is_integrated_gpu(g, static_gpus)
+        {
+            continue;
+        }
+        let Some(p) = prev_gpus.iter().find(|p| same_gpu(p, g)) else {
+            continue;
+        };
+        let retained: Vec<_> = p
+            .processes
+            .iter()
+            .filter(|gp| live_pids.as_ref().is_none_or(|pids| pids.contains(&gp.pid)))
+            .map(|gp| {
+                let mut cloned = gp.clone();
+                cloned.util_pct = Some(0.0);
+                for eng in &mut cloned.engines {
+                    eng.util_pct = 0.0;
+                }
+                cloned
+            })
+            .collect();
+        if !retained.is_empty() {
+            g.processes = retained;
+            if g.vram_used_bytes.is_none() {
+                g.vram_used_bytes = p.vram_used_bytes;
+            }
         }
     }
 }
@@ -608,22 +687,34 @@ fn is_empty_active_gpu(gpu: &GpuLiveSnapshot) -> bool {
 }
 
 /// Bridges a single-tick empty active GPU frame (such as first wake tick while `fdinfo`
-/// re-warms) without sticking permanently on adapters that genuinely expose no live counters.
+/// re-warms) without sticking permanently on adapters that genuinely expose no live counters,
+/// and preserves the active driver name across D3cold udev fallbacks on matching `card_id`.
 fn stabilize_gpus(
     prev: Option<&[GpuLiveSnapshot]>,
     fresh: &mut [GpuLiveSnapshot],
     empty_grace: &mut HashMap<String, u8>,
 ) {
     for g in fresh.iter_mut() {
-        let key = format!("{}:{}", g.card_id.as_deref().unwrap_or(""), g.name);
+        let key = gpu_grace_key(g);
+        let prev_gpu = prev.and_then(|list| list.iter().find(|p| same_gpu(p, g)));
+        if g.suspended {
+            empty_grace.remove(&key);
+            if let Some(p) = prev_gpu
+                && g.card_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                && !p.name.trim().is_empty()
+                && p.name != g.name
+            {
+                g.name = p.name.clone();
+            }
+            continue;
+        }
         if !is_empty_active_gpu(g) {
             empty_grace.remove(&key);
             continue;
         }
-        let prev_gpu = prev.and_then(|list| {
-            list.iter()
-                .find(|p| p.card_id == g.card_id && p.name == g.name)
-        });
         if let Some(p) = prev_gpu
             && (p.suspended || !is_empty_active_gpu(p))
         {
@@ -854,5 +945,102 @@ mod tests {
             hist.cpu_pct.latest(),
             Some((INSPECT_HISTORY_CAP + 4) as f64)
         );
+    }
+
+    #[test]
+    fn stabilize_gpus_matches_by_card_id_and_preserves_active_name_on_d3cold() {
+        let mut grace = HashMap::new();
+        let mut active = mk_gpu("Discrete Driver Name", false, Some(18));
+        active.card_id = Some("card0".to_string());
+        active.vendor = Some("NVIDIA".to_string());
+        let prev = vec![active];
+
+        // Suspended fallback reports a udev name for the same `card0`: keep the active name.
+        let mut suspended = mk_gpu("PCI Fallback [Discrete]", true, None);
+        suspended.card_id = Some("card0".to_string());
+        suspended.vendor = Some("NVIDIA".to_string());
+        let mut fresh = vec![suspended];
+        stabilize_gpus(Some(&prev), &mut fresh, &mut grace);
+        assert!(fresh[0].suspended);
+        assert_eq!(fresh[0].name, "Discrete Driver Name");
+        assert!(grace.is_empty());
+
+        // Single-tick empty active wake frame still bridges by `card_id` even if name changed.
+        let mut wake_empty = mk_gpu("PCI Fallback [Discrete]", false, None);
+        wake_empty.card_id = Some("card0".to_string());
+        let mut wake_fresh = vec![wake_empty];
+        stabilize_gpus(Some(&prev), &mut wake_fresh, &mut grace);
+        assert_eq!(wake_fresh[0].util_pct, Some(18));
+        assert_eq!(wake_fresh[0].name, "Discrete Driver Name");
+    }
+
+    #[test]
+    fn preserve_suspended_igpu_processes_keeps_alive_pids_at_zero_and_skips_discrete() {
+        let mut igpu_info = retch_sysinfo::GpuInfo::default();
+        igpu_info.name = "Integrated GPU".to_string();
+        igpu_info.gpu_type = Some("Integrated".to_string());
+        let mut dgpu_info = retch_sysinfo::GpuInfo::default();
+        dgpu_info.name = "Discrete GPU".to_string();
+        dgpu_info.gpu_type = Some("Discrete".to_string());
+        let static_gpus = [dgpu_info, igpu_info];
+
+        let mut eng = retch_sysinfo::GpuEngineSnapshot::default();
+        eng.name = "GFX".to_string();
+        eng.kind = retch_sysinfo::GpuEngineKind::Graphics;
+        eng.util_pct = 27.5;
+
+        let mut gp_alive = retch_sysinfo::GpuProcessSnapshot::default();
+        gp_alive.pid = 100;
+        gp_alive.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp_alive.util_pct = Some(27.5);
+        gp_alive.mem_bytes = Some(2048);
+        gp_alive.engines = vec![eng.clone()];
+
+        let mut gp_dead = retch_sysinfo::GpuProcessSnapshot::default();
+        gp_dead.pid = 200;
+        gp_dead.kind = retch_sysinfo::GpuProcessKind::Compute;
+        gp_dead.util_pct = Some(9.0);
+        gp_dead.mem_bytes = Some(1024);
+
+        let mut prev_dgpu = mk_gpu("Discrete GPU", false, Some(40));
+        prev_dgpu.card_id = Some("card0".to_string());
+        prev_dgpu.processes = vec![gp_alive.clone()];
+
+        let mut prev_igpu = mk_gpu("Integrated GPU", false, Some(28));
+        prev_igpu.card_id = Some("card1".to_string());
+        prev_igpu.vram_used_bytes = Some(654_321);
+        prev_igpu.processes = vec![gp_alive, gp_dead];
+
+        let mut fresh_dgpu = mk_gpu("Discrete GPU", true, None);
+        fresh_dgpu.card_id = Some("card0".to_string());
+        let mut fresh_igpu = mk_gpu("Integrated GPU", true, None);
+        fresh_igpu.card_id = Some("card1".to_string());
+
+        let mut alive_proc = ProcessSnapshot::default();
+        alive_proc.pid = 100;
+
+        let mut fresh = vec![fresh_dgpu, fresh_igpu];
+        preserve_suspended_igpu_processes(
+            Some(&[prev_dgpu, prev_igpu]),
+            &mut fresh,
+            &static_gpus,
+            Some(&[alive_proc]),
+        );
+
+        // Discrete D3cold stays empty.
+        assert!(fresh[0].processes.is_empty());
+        assert_eq!(fresh[0].vram_used_bytes, None);
+
+        // Integrated GPU retains only alive PID 100, zeroed to 0.0% while keeping VRAM and kind.
+        assert_eq!(fresh[1].vram_used_bytes, Some(654_321));
+        assert_eq!(fresh[1].processes.len(), 1);
+        assert_eq!(fresh[1].processes[0].pid, 100);
+        assert_eq!(fresh[1].processes[0].util_pct, Some(0.0));
+        assert_eq!(fresh[1].processes[0].mem_bytes, Some(2048));
+        assert_eq!(
+            fresh[1].processes[0].kind,
+            retch_sysinfo::GpuProcessKind::Graphics
+        );
+        assert_eq!(fresh[1].processes[0].engines[0].util_pct, 0.0);
     }
 }

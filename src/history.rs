@@ -177,6 +177,15 @@ pub fn gpu_series_key(idx: usize, name: &str) -> String {
     format!("{idx}:{name}")
 }
 
+/// Returns a stable per-GPU history key preferring `card_id` over `name` so driver/udev
+/// name transitions across D3cold suspend do not reset waves or lose known engines.
+pub fn gpu_identity_key(idx: usize, card_id: Option<&str>, name: &str) -> String {
+    match card_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!("card:{id}"),
+        None => gpu_series_key(idx, name),
+    }
+}
+
 fn effective_gpu_util_from_engines(
     suspended: bool,
     util_pct: Option<u32>,
@@ -346,7 +355,7 @@ impl TelemetryHistory {
     /// Pushes per-GPU utilization and VRAM occupancy readings and remembers observed engines.
     pub fn push_gpus(&mut self, gpus: &[retch_sysinfo::GpuLiveSnapshot]) {
         for (i, g) in gpus.iter().enumerate() {
-            let key = gpu_series_key(i, &g.name);
+            let key = gpu_identity_key(i, g.card_id.as_deref(), &g.name);
             let util = effective_gpu_util_pct(g).map(f64::from).unwrap_or(0.0);
             let vram = g.mem_util_pct.map(f64::from).unwrap_or(0.0);
             self.gpu_util
@@ -989,5 +998,25 @@ mod tests {
         assert_eq!(nvme_gone.pinned_name, None);
         assert_eq!(nvme_gone.upper_now, 800.0);
         assert_eq!(nvme_gone.lower_now, 900.0);
+    }
+
+    #[test]
+    fn gpu_identity_key_prefers_card_id_over_driver_name() {
+        assert_eq!(
+            gpu_identity_key(0, Some("card0"), "NVIDIA GeForce MX550"),
+            "card:card0"
+        );
+        assert_eq!(
+            gpu_identity_key(0, Some(" card0 "), "TU117M [GeForce MX550]"),
+            "card:card0"
+        );
+        assert_eq!(
+            gpu_identity_key(1, Some(""), "Fallback GPU"),
+            gpu_series_key(1, "Fallback GPU")
+        );
+        assert_eq!(
+            gpu_identity_key(1, None, "Fallback GPU"),
+            gpu_series_key(1, "Fallback GPU")
+        );
     }
 }

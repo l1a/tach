@@ -14,14 +14,17 @@ use ratatui::widgets::Widget;
 use crate::collector::TelemetryState;
 use crate::format::{
     format_bit_rate, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
-    format_pct, format_psi_short, format_rate, format_temp, format_watts, truncate_ellipsis,
+    format_pct, format_psi_short, format_rate, format_rate_compact, format_temp, format_watts,
+    truncate_ellipsis,
 };
-use crate::history::{effective_gpu_util_pct, gpu_series_key};
+use crate::history::{effective_gpu_util_pct, gpu_identity_key};
 use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
 use crate::ui::views::gpu::{EngineRow, engine_ramp, gpu_suspended_badge, resolve_gpu_engines};
 use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel, RateUnit};
-use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_spans};
+use crate::ui::widgets::chrome::{
+    draw_section_header, draw_section_header_full, draw_section_header_spans,
+};
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 use crate::ui::widgets::mem_bar::SegmentedMemBar;
@@ -128,7 +131,7 @@ fn render_cpu_band(
         .as_ref()
         .and_then(|p| p.cpu.as_ref())
         .map(|p| (format_psi_short(&p.some), p.some.avg10));
-    let mut cpu_spans = vec![
+    let cpu_spans = vec![
         (cpu_lead.as_str(), theme.cpu),
         (cpu_usr.as_str(), theme.cpu),
         (" ", theme.fg_muted),
@@ -137,11 +140,24 @@ fn render_cpu_band(
         (cpu_io.as_str(), theme.cpu_iowait),
         (cpu_load.as_str(), theme.fg_muted),
     ];
-    if let Some((ref psi_text, avg10)) = cpu_psi {
-        cpu_spans.push(("  psi ", theme.fg_dim));
-        cpu_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
-    }
-    draw_section_header_spans(buf, header_area, "CPU", &cpu_spans, theme.cpu, theme);
+    let cpu_right: Vec<(&str, ratatui::style::Color)> = match cpu_psi {
+        Some((ref psi_text, avg10)) => {
+            vec![
+                ("psi ", theme.fg),
+                (psi_text.as_str(), psi_severity_color(avg10, theme)),
+            ]
+        }
+        None => Vec::new(),
+    };
+    draw_section_header_full(
+        buf,
+        header_area,
+        "CPU",
+        &cpu_spans,
+        &cpu_right,
+        theme.cpu,
+        theme,
+    );
 
     let cols = if body.width >= 68 {
         Layout::default()
@@ -211,28 +227,43 @@ fn render_mem_gpu_band(
         } else {
             0.0
         };
-        let metric = format!(
-            "{} / {} ({})",
-            format_bytes(mem.used_bytes),
-            format_bytes(mem.total_bytes),
-            format_pct(pct)
-        );
         let mem_psi = state
             .snapshot
             .pressure
             .as_ref()
             .and_then(|p| p.memory.as_ref())
             .map(|p| (format_psi_short(&p.some), p.some.avg10));
-        let mut mem_spans = vec![(metric.as_str(), theme.mem_active)];
-        if let Some((ref psi_text, avg10)) = mem_psi {
-            mem_spans.push(("  psi ", theme.fg_dim));
-            mem_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
-        }
-        draw_section_header_spans(
+        let metric = if mem_psi.is_some() && m_area.width < 48 {
+            format!(
+                "{} / {} ({:.0}%)",
+                format_bytes_compact(mem.used_bytes),
+                format_bytes_compact(mem.total_bytes),
+                pct
+            )
+        } else {
+            format!(
+                "{} / {} ({})",
+                format_bytes(mem.used_bytes),
+                format_bytes(mem.total_bytes),
+                format_pct(pct)
+            )
+        };
+        let mem_spans = vec![(metric.as_str(), theme.mem_active)];
+        let mem_right: Vec<(&str, ratatui::style::Color)> = match mem_psi {
+            Some((ref psi_text, avg10)) => {
+                vec![
+                    ("psi ", theme.fg),
+                    (psi_text.as_str(), psi_severity_color(avg10, theme)),
+                ]
+            }
+            None => Vec::new(),
+        };
+        draw_section_header_full(
             buf,
             Rect::new(m_area.x, m_area.y, m_area.width, 1),
             "Memory",
             &mem_spans,
+            &mem_right,
             theme.mem_active,
             theme,
         );
@@ -355,7 +386,7 @@ fn render_mem_gpu_band(
     }
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
     if let Some((gpu_idx, gpu, is_pinned)) = resolve_overview_gpu(gpus, overview_gpu_pin) {
-        let key = gpu_series_key(gpu_idx, &gpu.name);
+        let key = gpu_identity_key(gpu_idx, gpu.card_id.as_deref(), &gpu.name);
         let known = state
             .history
             .gpu_known_engines
@@ -715,8 +746,6 @@ fn render_io_band(
         cols[1].height,
     );
     let disk_series = state.history.disk_series(pinned_disk, now);
-    let r_str = format!("R {}", format_rate(disk_series.upper_now));
-    let w_str = format!("W {}", format_rate(disk_series.lower_now));
     let disk_title = match disk_series.pinned_name {
         Some(ref name) => format!("Disk [{}]", truncate_ellipsis(name, 10)),
         None => "Disk".to_string(),
@@ -727,20 +756,39 @@ fn render_io_band(
         .as_ref()
         .and_then(|p| p.io.as_ref())
         .map(|p| (format_psi_short(&p.some), p.some.avg10));
-    let mut disk_spans = vec![
+    let (r_str, w_str, sep) = if io_psi.is_some() && d_area.width < 46 {
+        (
+            format!("R {}", format_rate_compact(disk_series.upper_now)),
+            format!("W {}", format_rate_compact(disk_series.lower_now)),
+            " ",
+        )
+    } else {
+        (
+            format!("R {}", format_rate(disk_series.upper_now)),
+            format!("W {}", format_rate(disk_series.lower_now)),
+            "  ",
+        )
+    };
+    let disk_spans = vec![
         (r_str.as_str(), theme.disk_r),
-        ("  ", theme.fg_muted),
+        (sep, theme.fg_muted),
         (w_str.as_str(), theme.disk_w),
     ];
-    if let Some((ref psi_text, avg10)) = io_psi {
-        disk_spans.push(("  psi ", theme.fg_dim));
-        disk_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
-    }
-    draw_section_header_spans(
+    let disk_right: Vec<(&str, ratatui::style::Color)> = match io_psi {
+        Some((ref psi_text, avg10)) => {
+            vec![
+                ("psi ", theme.fg),
+                (psi_text.as_str(), psi_severity_color(avg10, theme)),
+            ]
+        }
+        None => Vec::new(),
+    };
+    draw_section_header_full(
         buf,
         Rect::new(d_area.x, d_area.y, d_area.width, 1),
         &disk_title,
         &disk_spans,
+        &disk_right,
         theme.disk_r,
         theme,
     );
