@@ -31,7 +31,7 @@ pub(crate) fn psi_severity_color(avg10: f32, theme: &Theme) -> Color {
     } else if avg10 >= 5.0 {
         theme.warn
     } else {
-        theme.fg_muted
+        theme.good
     }
 }
 
@@ -1313,7 +1313,7 @@ mod tests {
         active_gpu.card_id = Some("card1".to_string());
         active_gpu.vendor = Some("Intel".to_string());
         state.history.gpu_known_engines.insert(
-            crate::history::gpu_series_key(0, "Intel Iris Xe"),
+            crate::history::gpu_identity_key(0, active_gpu.card_id.as_deref(), &active_gpu.name),
             vec![
                 ("GFX".to_string(), retch_sysinfo::GpuEngineKind::Graphics),
                 ("Media".to_string(), retch_sysinfo::GpuEngineKind::Video),
@@ -1413,6 +1413,8 @@ mod tests {
         // 1. VRAM-less integrated GPU omits VRAM row on Overview, omits VRAM:/clk -- on GPU/NPU,
         //    and displays "shared memory" when static hardware marks it Integrated.
         let mut state = sample_state();
+        state.history.gpu_has_vram_pct.clear();
+        state.history.gpu_known_engines.clear();
         let mut igpu_info = retch_sysinfo::GpuInfo::default();
         igpu_info.name = "Intel Iris Xe".to_string();
         igpu_info.gpu_type = Some("Integrated".to_string());
@@ -3586,5 +3588,273 @@ mod tests {
                 && io_pinned.matches('★').count() >= 2,
             "expected pinned Net/Disk headers, PSI triplet, and ★ markers: {io_pinned}"
         );
+    }
+
+    #[test]
+    fn psi_severity_color_uses_good_warn_crit_and_muted_for_nan() {
+        let theme = Theme::from_id(ThemeId::None, false);
+        assert_eq!(psi_severity_color(0.0, &theme), theme.good);
+        assert_eq!(psi_severity_color(4.9, &theme), theme.good);
+        assert_eq!(psi_severity_color(5.0, &theme), theme.warn);
+        assert_eq!(psi_severity_color(24.9, &theme), theme.warn);
+        assert_eq!(psi_severity_color(25.0, &theme), theme.crit);
+        assert_eq!(psi_severity_color(f32::NAN, &theme), theme.fg_muted);
+    }
+
+    #[test]
+    fn psi_renders_unclipped_and_high_contrast_at_80_cols_in_none_theme() {
+        let mut state = sample_state();
+        state.static_hw.cpu_topology.p_cores = Some(8);
+        state.static_hw.cpu_topology.e_cores = Some(8);
+        if let Some(ref mut cpu) = state.snapshot.cpu {
+            cpu.avg_freq_mhz = Some(4250);
+            cpu.context_switches_per_sec = Some(4321.0);
+            cpu.interrupts_per_sec = Some(2109.0);
+            cpu.procs_running = Some(3);
+        }
+        if let Some(ref mut mem) = state.snapshot.memory {
+            mem.total_bytes = 16 * 1024 * 1024 * 1024;
+            mem.used_bytes = 8 * 1024 * 1024 * 1024;
+        }
+        let mut pwr = retch_sysinfo::PowerReading::default();
+        pwr.source = "intel-rapl".to_string();
+        pwr.label = "Package".to_string();
+        pwr.watts = 12.5;
+        let mut sensors = retch_sysinfo::SensorsSnapshot::default();
+        sensors.power = vec![pwr];
+        state.snapshot.sensors = Some(sensors);
+        state.snapshot.load_avg = Some([1.23, 0.98, 0.77]);
+
+        let mut pressure = retch_sysinfo::PressureSnapshot::default();
+        let mut cpu_psi = retch_sysinfo::PsiResource::default();
+        cpu_psi.some.avg10 = 1.2;
+        cpu_psi.some.avg60 = 0.5;
+        cpu_psi.some.avg300 = 0.2;
+        let mut mem_psi = retch_sysinfo::PsiResource::default();
+        mem_psi.some.avg10 = 6.4;
+        let mut io_psi = retch_sysinfo::PsiResource::default();
+        io_psi.some.avg10 = 28.0;
+        pressure.cpu = Some(cpu_psi);
+        pressure.memory = Some(mem_psi);
+        pressure.io = Some(io_psi);
+        state.snapshot.pressure = Some(pressure);
+
+        let theme = Theme::from_id(ThemeId::None, false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let assert_psi_on_row =
+            |buf: &ratatui::buffer::Buffer,
+             label: &str,
+             expected_text: &str,
+             expected_fg: ratatui::style::Color| {
+                let mut found = false;
+                let section = format!("▎ {label}");
+                for y in 0..buf.area.height {
+                    let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    if row.contains(&section) {
+                        let needle = format!("psi {expected_text}");
+                        let pos = row.find(&needle).unwrap_or_else(|| {
+                            panic!("missing {needle:?} on {section:?} row at 80 cols: {row:?}")
+                        });
+                        let col = row[..pos].chars().count() as u16;
+                        assert_eq!(buf[(col, y)].fg, theme.fg, "psi label fg on {section}");
+                        assert_ne!(
+                            buf[(col, y)].fg,
+                            ratatui::style::Color::DarkGray,
+                            "psi label should not be DarkGray on {section}"
+                        );
+                        assert_eq!(
+                            buf[(col + 4, y)].fg,
+                            expected_fg,
+                            "psi value fg mismatch on {section}"
+                        );
+                        assert_ne!(
+                            buf[(col + 4, y)].fg,
+                            ratatui::style::Color::DarkGray,
+                            "psi value should not be DarkGray on {section}"
+                        );
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(found, "did not find row containing {label:?}");
+            };
+
+        // 1 Overview
+        let mut ov_ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ov_ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        assert_psi_on_row(terminal.backend().buffer(), "CPU", "1.2%", theme.good);
+        assert_psi_on_row(terminal.backend().buffer(), "Memory", "6.4%", theme.warn);
+        assert_psi_on_row(terminal.backend().buffer(), "Disk", "28.0%", theme.crit);
+
+        // 2 CPU
+        let mut cpu_ui = UiState {
+            active_tab: 1,
+            mirrored: true,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut cpu_ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        assert_psi_on_row(
+            terminal.backend().buffer(),
+            "Breakdown",
+            "1.2/0.5/0.2%",
+            theme.good,
+        );
+
+        // 4 Net/Disk (half width 39 cols -> short PSI)
+        let mut io_ui = UiState {
+            active_tab: 3,
+            mirrored: true,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut io_ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        assert_psi_on_row(terminal.backend().buffer(), "Disk I/O", "28.0%", theme.crit);
+    }
+
+    #[test]
+    fn multi_gpu_tab_preserves_graph_and_procs_across_igpu_suspend_and_dgpu_name_change() {
+        let mut state = sample_state();
+        let mut dgpu_info = retch_sysinfo::GpuInfo::default();
+        dgpu_info.name = "Discrete GPU".to_string();
+        dgpu_info.gpu_type = Some("Discrete".to_string());
+        let mut igpu_info = retch_sysinfo::GpuInfo::default();
+        igpu_info.name = "Integrated GPU".to_string();
+        igpu_info.gpu_type = Some("Integrated".to_string());
+        state.static_hw.gpus = vec![dgpu_info, igpu_info];
+
+        // Active tick: card0 has VRAM + engine + util; card1 has 2 live processes.
+        let mut eng = retch_sysinfo::GpuEngineSnapshot::default();
+        eng.name = "GFX".to_string();
+        eng.kind = retch_sysinfo::GpuEngineKind::Graphics;
+        eng.util_pct = 35.0;
+
+        let mut dgpu_active = retch_sysinfo::GpuLiveSnapshot::default();
+        dgpu_active.name = "Discrete GPU".to_string();
+        dgpu_active.card_id = Some("card0".to_string());
+        dgpu_active.vendor = Some("NVIDIA".to_string());
+        dgpu_active.util_pct = Some(35);
+        dgpu_active.mem_util_pct = Some(20);
+        dgpu_active.vram_used_bytes = Some(400 * 1024 * 1024);
+        dgpu_active.vram_total_bytes = Some(2048 * 1024 * 1024);
+        dgpu_active.engines = vec![eng];
+
+        let mut gp1 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp1.pid = 4242;
+        gp1.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp1.util_pct = Some(0.0);
+        gp1.mem_bytes = Some(300 * 1024 * 1024);
+        let mut gp2 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp2.pid = 4243;
+        gp2.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp2.util_pct = Some(0.0);
+        gp2.mem_bytes = Some(100 * 1024 * 1024);
+
+        let mut igpu_active = retch_sysinfo::GpuLiveSnapshot::default();
+        igpu_active.name = "Integrated GPU".to_string();
+        igpu_active.card_id = Some("card1".to_string());
+        igpu_active.vendor = Some("Intel".to_string());
+        igpu_active.util_pct = Some(5);
+        igpu_active.processes = vec![gp1.clone(), gp2.clone()];
+
+        state.history.push_gpus(&[dgpu_active, igpu_active]);
+
+        // Suspended tick: card0 reports a different udev name in D3cold; card1 is runtime-suspended
+        // with its carried-forward idle client processes.
+        let mut dgpu_susp = retch_sysinfo::GpuLiveSnapshot::default();
+        dgpu_susp.name = "PCI Fallback [Discrete]".to_string();
+        dgpu_susp.card_id = Some("card0".to_string());
+        dgpu_susp.vendor = Some("NVIDIA".to_string());
+        dgpu_susp.suspended = true;
+
+        let mut igpu_susp = retch_sysinfo::GpuLiveSnapshot::default();
+        igpu_susp.name = "Integrated GPU".to_string();
+        igpu_susp.card_id = Some("card1".to_string());
+        igpu_susp.vendor = Some("Intel".to_string());
+        igpu_susp.suspended = true;
+        igpu_susp.processes = vec![gp1, gp2];
+
+        let card0_key = crate::history::gpu_identity_key(0, Some("card0"), "Discrete GPU");
+        state
+            .history
+            .push_gpus(&[dgpu_susp.clone(), igpu_susp.clone()]);
+        assert_eq!(state.history.gpu_util[&card0_key].len(), 2);
+        assert_eq!(state.history.gpu_vram_pct[&card0_key].len(), 2);
+        assert!(state.history.gpu_has_vram_pct.contains(&card0_key));
+        assert_eq!(state.history.gpu_known_engines[&card0_key].len(), 1);
+
+        state.snapshot.gpus = Some(vec![dgpu_susp, igpu_susp]);
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let mut ui = UiState {
+            active_tab: 2,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let txt: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(txt.contains("[D3cold]"), "expected [D3cold]: {txt}");
+        assert!(txt.contains("[suspended]"), "expected [suspended]: {txt}");
+        assert!(
+            txt.contains("GPU Processes") && txt.contains("2 active"),
+            "expected integrated GPU processes retained across suspend: {txt}"
+        );
+        assert!(txt.contains("4242") && txt.contains("4243"), "{txt}");
     }
 }

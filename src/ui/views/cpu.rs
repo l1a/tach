@@ -12,12 +12,14 @@ use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_duration, format_freq_mhz, format_pct, format_psi_triplet, format_watts,
+    format_duration, format_freq_mhz, format_pct, format_psi_short, format_psi_triplet,
+    format_watts,
 };
+use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
 use crate::ui::views::dashboard::render_top_procs_table;
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
-use crate::ui::widgets::chrome::draw_section_header;
+use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_full};
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 
@@ -147,16 +149,43 @@ pub fn render(
     if let Some(r) = cpu.procs_running {
         bd_parts.push(format!("run {r}"));
     }
-    if let Some(cpu_psi) = state
+    let bd_header = bd_parts.join("  ");
+    let bd_left: Vec<(&str, ratatui::style::Color)> = if bd_header.is_empty() {
+        Vec::new()
+    } else {
+        vec![(bd_header.as_str(), theme.accent)]
+    };
+    let cpu_psi = state
         .snapshot
         .pressure
         .as_ref()
         .and_then(|p| p.cpu.as_ref())
-    {
-        bd_parts.push(format!("psi {}", format_psi_triplet(&cpu_psi.some)));
-    }
-    let bd_header = bd_parts.join("  ");
-    draw_section_header(buf, chunks[2], "Breakdown", &bd_header, theme.accent, theme);
+        .map(|p| {
+            let text = if chunks[2].width >= 52 {
+                format_psi_triplet(&p.some)
+            } else {
+                format_psi_short(&p.some)
+            };
+            (text, p.some.avg10)
+        });
+    let bd_right: Vec<(&str, ratatui::style::Color)> = match cpu_psi {
+        Some((ref psi_text, avg10)) => {
+            vec![
+                ("psi ", theme.fg),
+                (psi_text.as_str(), psi_severity_color(avg10, theme)),
+            ]
+        }
+        None => Vec::new(),
+    };
+    draw_section_header_full(
+        buf,
+        chunks[2],
+        "Breakdown",
+        &bd_left,
+        &bd_right,
+        theme.accent,
+        theme,
+    );
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)

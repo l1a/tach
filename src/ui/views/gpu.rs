@@ -23,7 +23,7 @@ use crate::format::{
     format_battery_state, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
     format_pct, format_temp, format_watts, graph_horizon_secs, truncate_ellipsis,
 };
-use crate::history::{effective_gpu_util_pct, gpu_series_key};
+use crate::history::{effective_gpu_util_pct, gpu_identity_key};
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
 use crate::ui::widgets::chrome::{
@@ -133,6 +133,7 @@ pub struct GpuUiState {
     pub visible_rows: usize,
     pub multi_gpu: bool,
     pub show_cpu_col: bool,
+    pub seen_gpu_procs: bool,
 }
 
 impl Default for GpuUiState {
@@ -149,6 +150,7 @@ impl Default for GpuUiState {
             visible_rows: 0,
             multi_gpu: false,
             show_cpu_col: false,
+            seen_gpu_procs: false,
         }
     }
 }
@@ -212,16 +214,18 @@ pub(crate) struct GpuProcRow<'a> {
     pub proc_info: Option<&'a ProcessSnapshot>,
 }
 
-/// Builds sorted GPU process rows across all non-suspended adapters joined with `procs`.
+/// Builds sorted GPU process rows across active adapters (and runtime-suspended integrated GPUs)
+/// joined with `procs`. Discrete D3cold adapters remain excluded.
 pub(crate) fn build_gpu_proc_rows<'a>(
     gpus: &'a [GpuLiveSnapshot],
     procs: &'a [ProcessSnapshot],
+    static_gpus: &[retch_sysinfo::GpuInfo],
     ui: &GpuUiState,
 ) -> Vec<GpuProcRow<'a>> {
     let by_pid: HashMap<u32, &'a ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
     let mut rows = Vec::new();
     for (gpu_idx, gpu) in gpus.iter().enumerate() {
-        if gpu.suspended {
+        if gpu.suspended && !is_integrated_gpu(gpu, static_gpus) {
             continue;
         }
         for gp in &gpu.processes {
@@ -306,9 +310,10 @@ fn compare_gpu_proc_rows(
 pub(crate) fn selected_gpu_proc_pid(
     gpus: &[GpuLiveSnapshot],
     procs: &[ProcessSnapshot],
+    static_gpus: &[retch_sysinfo::GpuInfo],
     ui: &GpuUiState,
 ) -> Option<u32> {
-    let rows = build_gpu_proc_rows(gpus, procs, ui);
+    let rows = build_gpu_proc_rows(gpus, procs, static_gpus, ui);
     if rows.is_empty() {
         return None;
     }
@@ -400,7 +405,7 @@ pub(crate) fn gpu_tab_layout_heights(
     let rem = area_h.saturating_sub(bat_h + npu_h);
     let min_cards_h = (gpu_count.min(3) as u16) * 6;
     let gpu_procs_h = if gpu_proc_count > 0 && gpu_count > 0 && rem >= min_cards_h + 4 {
-        let desired = (gpu_proc_count as u16).saturating_add(2).clamp(5, 14);
+        let desired = (rem / 3).clamp(6, 10);
         desired.min(rem - min_cards_h)
     } else {
         0
@@ -454,15 +459,27 @@ pub fn render(
     let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
     let live_npus = state.snapshot.npus.as_deref().unwrap_or(&[]);
     let has_static_npu = live_npus.is_empty() && !state.static_hw.npus.is_empty();
-    let gpu_proc_rows = build_gpu_proc_rows(gpus, procs, gpu_ui);
+    let gpu_proc_rows = build_gpu_proc_rows(gpus, procs, &state.static_hw.gpus, gpu_ui);
+    if gpus.is_empty() {
+        gpu_ui.seen_gpu_procs = false;
+    } else if !gpu_proc_rows.is_empty() {
+        gpu_ui.seen_gpu_procs = true;
+    }
     gpu_ui.total_rows = gpu_proc_rows.len();
+    let layout_proc_count = if !gpu_proc_rows.is_empty() {
+        gpu_proc_rows.len()
+    } else if gpu_ui.seen_gpu_procs {
+        1
+    } else {
+        0
+    };
     let (gpu_h, gpu_procs_h, npu_h, bat_h) = gpu_tab_layout_heights(
         area.height,
         gpus.len(),
         !live_npus.is_empty(),
         has_static_npu,
         state.snapshot.battery.is_some(),
-        gpu_proc_rows.len(),
+        layout_proc_count,
     );
     let gpu_area = Rect::new(area.x, area.y, area.width, gpu_h);
 
@@ -512,6 +529,27 @@ pub fn render(
             gpu_ui,
             theme,
         );
+    } else if gpu_procs_h >= 4 && gpu_ui.seen_gpu_procs {
+        draw_section_header(
+            buf,
+            Rect::new(gpu_procs_area.x, gpu_procs_area.y, gpu_procs_area.width, 1),
+            "GPU Processes",
+            "0 active",
+            theme.fg_dim,
+            theme,
+        );
+        buf.set_string(
+            gpu_procs_area.x + 2,
+            gpu_procs_area.y + 2,
+            truncate_ellipsis(
+                "No active GPU processes.",
+                gpu_procs_area.width.saturating_sub(3) as usize,
+            ),
+            Style::default().fg(theme.fg_muted),
+        );
+        gpu_ui.table_area = Rect::default();
+        gpu_ui.header_row = 0;
+        gpu_ui.visible_rows = 0;
     } else {
         gpu_ui.table_area = Rect::default();
         gpu_ui.header_row = 0;
@@ -645,15 +683,21 @@ pub(crate) fn find_static_gpu<'a>(
     static_gpus.iter().find(|s| s.name == gpu.name)
 }
 
+/// Returns `true` when `gpu` matches a static descriptor typed as `"Integrated"`.
+pub(crate) fn is_integrated_gpu(
+    gpu: &GpuLiveSnapshot,
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> bool {
+    find_static_gpu(gpu, static_gpus).and_then(|s| s.gpu_type.as_deref()) == Some("Integrated")
+}
+
 /// Returns the header badge for a runtime-suspended GPU (`[suspended]` for integrated
 /// adapters, `[D3cold]` for discrete or unknown adapters).
 pub(crate) fn gpu_suspended_badge(
     gpu: &GpuLiveSnapshot,
     static_gpus: &[retch_sysinfo::GpuInfo],
 ) -> &'static str {
-    let is_integrated =
-        find_static_gpu(gpu, static_gpus).and_then(|s| s.gpu_type.as_deref()) == Some("Integrated");
-    if is_integrated {
+    if is_integrated_gpu(gpu, static_gpus) {
         "[suspended]"
     } else {
         "[D3cold]"
@@ -709,7 +753,7 @@ fn render_gpu_card(
         return;
     }
 
-    let key = gpu_series_key(idx, &gpu.name);
+    let key = gpu_identity_key(idx, gpu.card_id.as_deref(), &gpu.name);
     let known = state
         .history
         .gpu_known_engines
@@ -1608,6 +1652,16 @@ mod tests {
         // Zero GPU processes leaves full space for GPU/NPU cards.
         let (_, p4, _, _) = gpu_tab_layout_heights(33, 1, true, false, true, 0);
         assert_eq!(p4, 0);
+
+        // Multi-GPU pane height stays constant across active process count changes.
+        let h1 = gpu_tab_layout_heights(31, 2, false, false, true, 1);
+        let h6 = gpu_tab_layout_heights(31, 2, false, false, true, 6);
+        let h8 = gpu_tab_layout_heights(31, 2, false, false, true, 8);
+        let h12 = gpu_tab_layout_heights(31, 2, false, false, true, 12);
+        assert_eq!(h1, h6);
+        assert_eq!(h6, h8);
+        assert_eq!(h8, h12);
+        assert_eq!(h8.0 + h8.1 + h8.2 + h8.3, 31);
     }
 
     #[test]
@@ -1649,11 +1703,19 @@ mod tests {
         g1.processes
             .push(mk_gpu_proc(200, GpuProcessKind::Graphics, None, Some(200)));
         let ui = GpuUiState::default();
-        let rows = build_gpu_proc_rows(&gpus, &[], &ui);
+        let rows = build_gpu_proc_rows(&gpus, &[], &[], &ui);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].gpu_proc.pid, 200);
         assert_eq!(rows[1].gpu_proc.pid, 100);
         assert_eq!(rows[2].gpu_proc.pid, 100);
+
+        // Integrated suspended GPU keeps rows visible when static metadata marks it Integrated.
+        let mut susp_igpu_info = retch_sysinfo::GpuInfo::default();
+        susp_igpu_info.name = "GPU 2".to_string();
+        susp_igpu_info.gpu_type = Some("Integrated".to_string());
+        let rows_with_igpu = build_gpu_proc_rows(&gpus, &[], &[susp_igpu_info], &ui);
+        assert_eq!(rows_with_igpu.len(), 4);
+        assert!(rows_with_igpu.iter().any(|r| r.gpu_proc.pid == 300));
     }
 
     #[test]
@@ -1670,7 +1732,7 @@ mod tests {
                 Some(1024),
             )],
         )];
-        let rows = build_gpu_proc_rows(&gpus, &[], &ui);
+        let rows = build_gpu_proc_rows(&gpus, &[], &[], &ui);
 
         for (multi, w) in [(false, 80u16), (true, 100u16)] {
             let mut buf = Buffer::empty(Rect::new(0, 0, w, 6));
@@ -1723,5 +1785,55 @@ mod tests {
         assert_eq!(gpu_suspended_badge(&igpu, &static_gpus), "[suspended]");
         assert_eq!(gpu_suspended_badge(&dgpu, &static_gpus), "[D3cold]");
         assert_eq!(gpu_suspended_badge(&unknown, &static_gpus), "[D3cold]");
+    }
+
+    #[test]
+    fn gpu_render_retains_placeholder_pane_when_seen_gpu_procs_drops_to_zero() {
+        use crate::ui::theme::ThemeId;
+        let theme = Theme::from_id(ThemeId::None, false);
+        let area = Rect::new(0, 0, 100, 28);
+        let mut buf = Buffer::empty(area);
+        let mut anims = BarAnimations::default();
+        let mut ui = GpuUiState {
+            seen_gpu_procs: true,
+            table_area: Rect::new(0, 10, 100, 4),
+            header_row: 9,
+            visible_rows: 4,
+            ..Default::default()
+        };
+        let mut snap = retch_sysinfo::LiveSnapshot::default();
+        snap.gpus = Some(vec![mk_gpu_with_procs(0, vec![])]);
+        let state = TelemetryState {
+            static_hw: retch_sysinfo::StaticHardware::default(),
+            snapshot: snap,
+            history: crate::history::TelemetryHistory::new(30),
+            scroll: crate::history::GraphScroll::new(std::time::Duration::from_secs(1)),
+            last_sample_at: Instant::now(),
+            sample_interval: std::time::Duration::from_secs(1),
+            sample_count: 1,
+            paused: false,
+            inspected_target: None,
+            inspected_detail: None,
+            inspected_history: crate::collector::InspectedHistory::new(),
+            inspected_env_target: None,
+            inspected_env: crate::collector::InspectedEnv::Closed,
+        };
+        render(
+            &mut buf,
+            area,
+            &state,
+            0.0,
+            &mut ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        let txt: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(txt.contains("GPU Processes"), "{txt}");
+        assert!(txt.contains("0 active"), "{txt}");
+        assert!(txt.contains("No active GPU processes."), "{txt}");
+        assert_eq!(ui.table_area, Rect::default());
+        assert_eq!(ui.header_row, 0);
+        assert_eq!(ui.visible_rows, 0);
     }
 }

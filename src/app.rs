@@ -910,7 +910,8 @@ fn handle_key(
         KeyCode::Char('i') | KeyCode::Enter if ui.active_tab == 2 && ui.gpu_ui.has_processes() => {
             let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
             let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
-            if let Some(pid) = selected_gpu_proc_pid(gpus, procs, &ui.gpu_ui) {
+            if let Some(pid) = selected_gpu_proc_pid(gpus, procs, &state.static_hw.gpus, &ui.gpu_ui)
+            {
                 switch_tab(ui, collector, 4);
                 let visible = build_display_rows(procs, gpus, &ui.proc_ui)
                     .iter()

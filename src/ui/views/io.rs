@@ -423,60 +423,60 @@ fn render_disk_side(
     };
     let r_full = format!("R {}", format_rate(disk_series.upper_now));
     let w_full = format!("W {}", format_rate(disk_series.lower_now));
-    let io_psi_raw = state.snapshot.pressure.as_ref().and_then(|p| p.io.as_ref());
-    let (r_str, w_str, sep, psi_sep, io_psi) = if let Some(p) = io_psi_raw {
-        let triplet = format_psi_triplet(&p.some);
+    let io_psi = state
+        .snapshot
+        .pressure
+        .as_ref()
+        .and_then(|p| p.io.as_ref())
+        .map(|p| {
+            let text = if chunks[0].width >= 44 {
+                format_psi_triplet(&p.some)
+            } else {
+                format_psi_short(&p.some)
+            };
+            (text, p.some.avg10)
+        });
+    let (r_str, w_str, sep) = if let Some((ref psi_text, _)) = io_psi {
         let full_w = 2
             + disk_title.chars().count()
             + 2
             + r_full.chars().count()
             + 2
             + w_full.chars().count()
-            + 6
-            + triplet.chars().count();
+            + 2
+            + (4 + psi_text.chars().count());
         if full_w <= usize::from(chunks[0].width) {
-            (
-                r_full,
-                w_full,
-                "  ",
-                "  psi ",
-                Some((triplet, p.some.avg10)),
-            )
+            (r_full, w_full, "  ")
         } else {
-            let r_cmp = format!("R {}", format_rate_compact(disk_series.upper_now));
-            let w_cmp = format!("W {}", format_rate_compact(disk_series.lower_now));
-            let cmp_w = 2
-                + disk_title.chars().count()
-                + 2
-                + r_cmp.chars().count()
-                + 1
-                + w_cmp.chars().count()
-                + 6
-                + triplet.chars().count();
-            if cmp_w <= usize::from(chunks[0].width) {
-                (r_cmp, w_cmp, " ", "  psi ", Some((triplet, p.some.avg10)))
-            } else {
-                let short = format_psi_short(&p.some);
-                (r_cmp, w_cmp, " ", " psi ", Some((short, p.some.avg10)))
-            }
+            (
+                format!("R {}", format_rate_compact(disk_series.upper_now)),
+                format!("W {}", format_rate_compact(disk_series.lower_now)),
+                " ",
+            )
         }
     } else {
-        (r_full, w_full, "  ", "  psi ", None)
+        (r_full, w_full, "  ")
     };
-    let mut disk_spans = vec![
+    let disk_spans = vec![
         (r_str.as_str(), theme.disk_r),
         (sep, theme.fg_muted),
         (w_str.as_str(), theme.disk_w),
     ];
-    if let Some((ref psi_text, avg10)) = io_psi {
-        disk_spans.push((psi_sep, theme.fg_dim));
-        disk_spans.push((psi_text.as_str(), psi_severity_color(avg10, theme)));
-    }
-    draw_section_header_spans(
+    let disk_right: Vec<(&str, ratatui::style::Color)> = match io_psi {
+        Some((ref psi_text, avg10)) => {
+            vec![
+                ("psi ", theme.fg),
+                (psi_text.as_str(), psi_severity_color(avg10, theme)),
+            ]
+        }
+        None => Vec::new(),
+    };
+    draw_section_header_full(
         buf,
         chunks[0],
         &disk_title,
         &disk_spans,
+        &disk_right,
         theme.disk_r,
         theme,
     );
