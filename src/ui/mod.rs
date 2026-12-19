@@ -3754,6 +3754,7 @@ mod tests {
     #[test]
     fn multi_gpu_tab_preserves_graph_and_procs_across_igpu_suspend_and_dgpu_name_change() {
         let mut state = sample_state();
+        state.history = TelemetryHistory::new(60);
         let mut dgpu_info = retch_sysinfo::GpuInfo::default();
         dgpu_info.name = "Discrete GPU".to_string();
         dgpu_info.gpu_type = Some("Discrete".to_string());
