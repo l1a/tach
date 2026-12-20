@@ -73,8 +73,8 @@ fn event_may_invalidate_watch(event: &Event, targets: &[PathBuf]) -> bool {
         return true;
     }
     match event.kind {
-        EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other) => true,
-        EventKind::Modify(ModifyKind::Name(_)) => event.paths.iter().any(|ev_path| {
+        EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+        | EventKind::Modify(ModifyKind::Name(_)) => event.paths.iter().any(|ev_path| {
             targets.iter().any(|target| {
                 target
                     .ancestors()
@@ -421,6 +421,23 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(event_may_invalidate_watch(&remove_themes_dir, &targets));
+
+        let remove_themes_dir_any = Event {
+            kind: EventKind::Remove(RemoveKind::Any),
+            paths: vec![themes_dir.clone()],
+            attrs: Default::default(),
+        };
+        assert!(event_may_invalidate_watch(&remove_themes_dir_any, &targets));
+
+        for kind in [RemoveKind::Any, RemoveKind::Other] {
+            let remove_file_coarse = Event {
+                kind: EventKind::Remove(kind),
+                paths: vec![targets[0].clone()],
+                attrs: Default::default(),
+            };
+            assert!(event_matches_targets(&remove_file_coarse, &targets));
+            assert!(!event_may_invalidate_watch(&remove_file_coarse, &targets));
+        }
 
         let rename_themes_dir = Event {
             kind: EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any)),
