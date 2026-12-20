@@ -10,6 +10,14 @@
 
 Combining `btop`-class system depth with smooth-scrolling 2×4 braille area waves, mirrored dual-horizon I/O charts, animated 3/8-height slim glow bars, and borderless chrome, `tach` is powered by `retch-sysinfo` (live telemetry engine, `default-features = false, features = ["live"]`).
 
+## Demo
+
+https://github.com/user-attachments/assets/1eedf2dd-28bf-45a8-a03b-b0014a4a8ca3
+
+<p align="center">
+  <img alt="tach Overview (tokyo-night theme)" src="https://raw.githubusercontent.com/l1a/tach/main/assets/brand/tach-overview.png" width="880" />
+</p>
+
 ## Status
 
 Current `v0.3.11` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
