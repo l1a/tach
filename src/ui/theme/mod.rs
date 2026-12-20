@@ -219,7 +219,7 @@ impl ColorOverrides {
 }
 
 /// Semantic color roles and pre-derived glow ramps consumed by widgets and views.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub id: ThemeId,
     pub label: String,

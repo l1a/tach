@@ -131,6 +131,7 @@ pub fn env_in_multiplexer(
         .is_some_and(|t| t.starts_with("tmux") || t.starts_with("screen"))
 }
 
+#[cfg(any(unix, test))]
 fn ends_with_da1(buf: &[u8]) -> bool {
     let Some(mut idx) = buf.len().checked_sub(1) else {
         return false;

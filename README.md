@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/1eedf2dd-28bf-45a8-a03b-b0014a4a8ca3
 
 ## Status
 
-Current `v0.3.12` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.13` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.3.12`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
@@ -34,7 +34,7 @@ Current `v0.3.12` release of [tach](https://github.com/l1a/tach), built on publi
 - **Shell completions, desktop integration & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted), Linux `.desktop` entry (`Terminal=true`) with scalable SVG and 256×256 PNG icons packaged across RPM/DEB/AUR/tarballs, and `man tach` (`man/tach.1`).
 - **Config management CLI**: `--generate-config`, `--write-config [PATH]`, `--merge-config`, `--print-config` (supports `--json`), and `--check-config` (exits non-zero on errors or warnings, supports `--json`), including persistent defaults for `process_sort`, `process_sort_desc`, `process_tree`, `overview_gpu`, `net_interface`, and `disk_device`.
 - **Tab-adaptive polling**: Skips `PROCESSES` and `GPU_PROCESSES` scans on tabs that do not display them (while keeping core wave series live and immediately refreshing on tab switch).
-- **Themes**: `none` (default — inherits terminal default background/foreground and automatically upgrades accents/glow ramps/sub-cell `GlowBar` tips to 24-bit RGB with light/dark ramp adaptation via OSC 4/10/11 palette probing on truecolor Unix terminals, falling back cleanly to 16-color ANSI), `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi` (strict 16-color), plus external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, and `NO_COLOR` / `--no-color`.
+- **Themes**: `none` (default — inherits terminal default background/foreground and automatically upgrades accents/glow ramps/sub-cell `GlowBar` tips to 24-bit RGB with light/dark ramp adaptation via OSC 4/10/11 palette probing on truecolor Unix terminals, falling back cleanly to 16-color ANSI), `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi` (strict 16-color), external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, OS-native live theme hot-reloading (`inotify` / `FSEvents` / `ReadDirectoryChangesW` via `notify`), and `NO_COLOR` / `--no-color`.
 
 ## Build & Run
 
