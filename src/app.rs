@@ -371,7 +371,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     if !cfg.no_color && !active_custom && theme.id == ThemeId::None {
         theme = Theme::from_id_with_palette(ThemeId::None, terminal_palette.as_ref(), false);
     }
-    let mut theme_watcher = (!cfg.no_color)
+    let mut theme_watcher = (!(theme_reload.cli_no_color || theme_reload.env_no_color))
         .then(|| ThemeWatcher::new(&theme_reload.watch_targets))
         .flatten();
     let mut ui = UiState {
@@ -435,6 +435,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                     }
                 }
                 Err(_) => {
+                    watcher.refresh_watches();
                     watcher.schedule_retry(now);
                 }
             }
@@ -1422,7 +1423,7 @@ fn apply_reloaded_theme(
     new_custom: Option<Theme>,
     terminal_palette: Option<&TerminalPalette>,
 ) -> bool {
-    let no_color = theme.no_color;
+    let no_color = new_resolved.no_color;
     *custom_theme = new_custom.map(|c| if no_color { c.into_monochrome() } else { c });
 
     let next_theme = if *active_custom {
@@ -1439,6 +1440,8 @@ fn apply_reloaded_theme(
         } else {
             Theme::from_id_with_palette(new_resolved.id, terminal_palette, no_color)
         }
+    } else if no_color != theme.no_color {
+        Theme::from_id_with_palette(theme.id, terminal_palette, no_color)
     } else {
         return false;
     };
@@ -2316,5 +2319,59 @@ mod tests {
             preview_custom.as_ref().unwrap().accent,
             ratatui::style::Color::Rgb(0xff, 0x88, 0x00)
         );
+
+        // 5. Config `no_color` toggles apply live to both active custom themes and manual previews.
+        let c3_mono = c3.clone().into_monochrome();
+        let mut nc_theme = c3.clone();
+        let mut nc_custom = Some(c3.clone());
+        let mut nc_active = true;
+        assert!(apply_reloaded_theme(
+            &mut nc_theme,
+            &mut nc_custom,
+            &mut nc_active,
+            false,
+            c3_mono.clone(),
+            Some(c3_mono),
+            Some(&pal),
+        ));
+        assert!(nc_theme.no_color);
+        assert!(nc_custom.as_ref().unwrap().no_color);
+        assert!(apply_reloaded_theme(
+            &mut nc_theme,
+            &mut nc_custom,
+            &mut nc_active,
+            false,
+            c3.clone(),
+            Some(c3.clone()),
+            Some(&pal),
+        ));
+        assert!(!nc_theme.no_color);
+        assert!(!nc_custom.as_ref().unwrap().no_color);
+
+        let mut nc_preview = Theme::from_id(ThemeId::Nord, false);
+        let mut nc_preview_custom = Some(c3.clone());
+        let mut nc_preview_active = false;
+        assert!(apply_reloaded_theme(
+            &mut nc_preview,
+            &mut nc_preview_custom,
+            &mut nc_preview_active,
+            true,
+            Theme::from_id(ThemeId::None, true),
+            None,
+            Some(&pal),
+        ));
+        assert_eq!(nc_preview.id, ThemeId::Nord);
+        assert!(nc_preview.no_color);
+        assert!(apply_reloaded_theme(
+            &mut nc_preview,
+            &mut nc_preview_custom,
+            &mut nc_preview_active,
+            true,
+            Theme::from_id(ThemeId::None, false),
+            None,
+            Some(&pal),
+        ));
+        assert_eq!(nc_preview.id, ThemeId::Nord);
+        assert!(!nc_preview.no_color);
     }
 }

@@ -792,8 +792,9 @@ fn collect_watch_targets(
 ) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let mut push_unique = |path: &Path| {
-        if !targets.iter().any(|existing: &PathBuf| existing == path) {
-            targets.push(path.to_path_buf());
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if !targets.iter().any(|existing: &PathBuf| existing == &abs) {
+            targets.push(abs);
         }
     };
     if let Some(src) = source_path {
@@ -2033,5 +2034,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_watch_targets_absolutizes_and_deduplicates_relative_paths() {
+        let rel = Path::new("config.toml");
+        let expected = std::path::absolute(rel).unwrap();
+        let entries = vec![ConfigIncludeEntry {
+            path: rel.to_path_buf(),
+            kind: "include",
+            depth: 1,
+            loaded: true,
+        }];
+        let targets = collect_watch_targets(Some(rel), &entries, Some(&expected));
+        assert_eq!(targets, vec![expected]);
+        assert!(targets[0].is_absolute());
     }
 }

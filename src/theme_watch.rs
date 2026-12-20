@@ -3,11 +3,12 @@
 
 //! OS-native filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`) for live theme reloads.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(80);
@@ -24,10 +25,10 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Returns `true` when `event` represents a non-access mutation relevant to any path in `targets`.
+/// Returns `true` when `event` represents a non-access, non-metadata mutation relevant to any path in `targets`.
 pub fn event_matches_targets(event: &Event, targets: &[PathBuf]) -> bool {
     match event.kind {
-        EventKind::Access(_) => return false,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_)) => return false,
         EventKind::Create(_)
         | EventKind::Modify(_)
         | EventKind::Remove(_)
@@ -66,15 +67,66 @@ pub fn event_matches_targets(event: &Event, targets: &[PathBuf]) -> bool {
     false
 }
 
-fn watch_dir_for_target(target: &Path) -> Option<PathBuf> {
-    let parent = target.parent()?;
-    if !parent.as_os_str().is_empty() && parent.is_dir() {
-        return Some(parent.to_path_buf());
+fn normalize_canonical(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(rest) = s.strip_prefix(r"\\?\")
+            && !rest.starts_with(r"UNC\")
+        {
+            return PathBuf::from(rest);
+        }
     }
-    let grandparent = parent.parent()?;
-    if !grandparent.as_os_str().is_empty() && grandparent.is_dir() {
-        return Some(grandparent.to_path_buf());
+    path
+}
+
+fn expand_targets(raw_targets: &[PathBuf]) -> Vec<PathBuf> {
+    let mut expanded = Vec::with_capacity(raw_targets.len());
+    let mut push_unique = |path: PathBuf| {
+        if !expanded.contains(&path) {
+            expanded.push(path);
+        }
+    };
+    for raw in raw_targets {
+        let abs = std::path::absolute(raw).unwrap_or_else(|_| raw.clone());
+        let canonical = std::fs::canonicalize(&abs).ok().map(normalize_canonical);
+        push_unique(abs.clone());
+        if let Some(canon) = canonical
+            && canon != abs
+        {
+            push_unique(canon);
+        }
     }
+    expanded
+}
+
+fn watch_dirs_for_target(target: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && parent.is_dir() {
+            dirs.push(parent.to_path_buf());
+        }
+        // Also watch the grandparent when it exists so directory remove+recreate cycles
+        // remain observable even before the parent directory is replaced.
+        if let Some(grandparent) = parent.parent()
+            && !grandparent.as_os_str().is_empty()
+            && grandparent.is_dir()
+        {
+            dirs.push(grandparent.to_path_buf());
+        }
+    }
+    dirs
+}
+
+#[cfg(unix)]
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(_dir: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -125,7 +177,8 @@ impl ReloadState {
 /// so atomic renames, direct edits, deletes, and newly created files trigger debounced reloads.
 pub struct ThemeWatcher {
     watcher: RecommendedWatcher,
-    watched_dirs: HashSet<PathBuf>,
+    watched_dirs: HashMap<PathBuf, Option<(u64, u64)>>,
+    raw_targets: Vec<PathBuf>,
     targets: Arc<RwLock<Vec<PathBuf>>>,
     rx: mpsc::Receiver<Instant>,
     reload: ReloadState,
@@ -134,7 +187,8 @@ pub struct ThemeWatcher {
 impl ThemeWatcher {
     /// Creates a new OS-native watcher for `initial_targets`, returning `None` if initialization fails.
     pub fn new(initial_targets: &[PathBuf]) -> Option<Self> {
-        let targets = Arc::new(RwLock::new(initial_targets.to_vec()));
+        let initial_expanded = expand_targets(initial_targets);
+        let targets = Arc::new(RwLock::new(initial_expanded));
         let shared = Arc::clone(&targets);
         let (tx, rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -151,35 +205,74 @@ impl ThemeWatcher {
         .ok()?;
         let mut this = Self {
             watcher,
-            watched_dirs: HashSet::new(),
+            watched_dirs: HashMap::new(),
+            raw_targets: initial_targets.to_vec(),
             targets,
             rx,
             reload: ReloadState::default(),
         };
-        this.update_targets(initial_targets);
+        this.sync_watches(false);
         Some(this)
     }
 
-    /// Updates the watched target paths, adding new parent directories and dropping unused ones.
+    /// Updates the watched target paths, adding new parent directories, re-watching replaced
+    /// directories, and dropping unused ones.
     pub fn update_targets(&mut self, new_targets: &[PathBuf]) {
+        self.raw_targets = new_targets.to_vec();
+        self.sync_watches(false);
+    }
+
+    /// Re-syncs OS directory watches against the current targets (e.g. after a failed reload
+    /// or a directory/symlink replacement).
+    pub fn refresh_watches(&mut self) {
+        self.sync_watches(true);
+    }
+
+    fn sync_watches(&mut self, force_rewatch_unknown_id: bool) {
+        let expanded = expand_targets(&self.raw_targets);
         if let Ok(mut guard) = self.targets.write() {
-            *guard = new_targets.to_vec();
+            *guard = expanded.clone();
         }
-        let desired: HashSet<PathBuf> = new_targets
+        let desired: HashSet<PathBuf> = expanded
             .iter()
-            .filter_map(|p| watch_dir_for_target(p))
+            .flat_map(|p| watch_dirs_for_target(p))
             .collect();
-        for dir in &desired {
-            if !self.watched_dirs.contains(dir)
-                && self.watcher.watch(dir, RecursiveMode::NonRecursive).is_ok()
-            {
-                self.watched_dirs.insert(dir.clone());
-            }
-        }
-        let stale: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
+        let stale: Vec<PathBuf> = self
+            .watched_dirs
+            .keys()
+            .filter(|dir| !desired.contains(*dir))
+            .cloned()
+            .collect();
         for dir in stale {
             let _ = self.watcher.unwatch(&dir);
             self.watched_dirs.remove(&dir);
+        }
+        for dir in desired {
+            let id = dir_identity(&dir);
+            match self.watched_dirs.get(&dir).copied() {
+                None => {
+                    if self
+                        .watcher
+                        .watch(&dir, RecursiveMode::NonRecursive)
+                        .is_ok()
+                    {
+                        self.watched_dirs.insert(dir, id);
+                    }
+                }
+                Some(prev_id) if prev_id != id || (force_rewatch_unknown_id && id.is_none()) => {
+                    let _ = self.watcher.unwatch(&dir);
+                    if self
+                        .watcher
+                        .watch(&dir, RecursiveMode::NonRecursive)
+                        .is_ok()
+                    {
+                        self.watched_dirs.insert(dir, id);
+                    } else {
+                        self.watched_dirs.remove(&dir);
+                    }
+                }
+                Some(_) => {}
+            }
         }
     }
 
@@ -208,7 +301,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind};
+    use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind};
     use ratatui::style::Color;
 
     use super::*;
@@ -253,6 +346,13 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(!event_matches_targets(&access, &targets));
+
+        let metadata = Event {
+            kind: EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            paths: vec![target.clone()],
+            attrs: Default::default(),
+        };
+        assert!(!event_matches_targets(&metadata, &targets));
 
         let modify = Event {
             kind: EventKind::Modify(ModifyKind::Data(DataChange::Content)),
@@ -360,5 +460,113 @@ mod tests {
         assert!(custom.is_some());
         assert_eq!(reloaded.accent, Color::Rgb(0x44, 0xaa, 0x88));
         assert!(targets.iter().any(|p| p == &theme_path));
+    }
+
+    #[test]
+    fn expand_targets_absolutizes_relative_paths() {
+        let rel = PathBuf::from("config.toml");
+        let expected = std::path::absolute(&rel).unwrap();
+        let expanded = expand_targets(&[rel]);
+        assert!(expanded.contains(&expected));
+        assert!(expanded[0].is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_detects_symlink_target_edit() {
+        let dir = TempDir::new("symlink");
+        let link_dir = dir.0.join("cfg");
+        let target_dir = dir.0.join("real");
+        fs::create_dir_all(&link_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let real_theme = target_dir.join("noctalia.toml");
+        let link_theme = link_dir.join("noctalia.toml");
+        fs::write(
+            &real_theme,
+            "[colors]\nname = \"noctalia\"\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_theme, &link_theme).unwrap();
+
+        let expanded = expand_targets(std::slice::from_ref(&link_theme));
+        assert!(expanded.contains(&link_theme));
+        assert!(expanded.contains(&real_theme.canonicalize().unwrap()));
+
+        let mut watcher =
+            ThemeWatcher::new(std::slice::from_ref(&link_theme)).expect("init ThemeWatcher");
+        std::thread::sleep(Duration::from_millis(50));
+
+        let staged = target_dir.join(".noctalia.toml.tmp");
+        fs::write(
+            &staged,
+            "[colors]\nname = \"noctalia\"\naccent = \"#77cc99\"\n",
+        )
+        .unwrap();
+        fs::rename(&staged, &real_theme).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if watcher.poll_reload_ready(Instant::now()) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready, "expected watcher to fire on symlink target rename");
+    }
+
+    #[test]
+    fn watcher_recovers_after_directory_remove_and_recreate() {
+        let dir = TempDir::new("recreate");
+        let themes_dir = dir.0.join("themes");
+        fs::create_dir_all(&themes_dir).unwrap();
+        let cfg_path = dir.0.join("config.toml");
+        let theme_path = themes_dir.join("noctalia.toml");
+        fs::write(&cfg_path, "include_optional = \"themes/noctalia.toml\"\n").unwrap();
+        fs::write(
+            &theme_path,
+            "[colors]\nname = \"noctalia\"\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["tach", "--config", cfg_path.to_str().unwrap()]).unwrap();
+        let cfg = resolve_config(&cli).unwrap();
+        let mut watcher =
+            ThemeWatcher::new(&cfg.theme_reload.watch_targets).expect("init ThemeWatcher");
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Remove and immediately recreate `themes/` so the directory identity changes before
+        // draining events, exercising inode-aware re-watching.
+        fs::remove_dir_all(&themes_dir).unwrap();
+        fs::create_dir_all(&themes_dir).unwrap();
+        let drain_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < drain_deadline {
+            let _ = watcher.poll_reload_ready(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watcher.refresh_watches();
+        std::thread::sleep(Duration::from_millis(50));
+
+        fs::write(
+            &theme_path,
+            "[colors]\nname = \"noctalia\"\naccent = \"#5599ff\"\n",
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if watcher.poll_reload_ready(Instant::now()) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            ready,
+            "expected watcher to recover after directory remove and recreate"
+        );
     }
 }
