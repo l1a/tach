@@ -17,7 +17,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 # OPTIONS
 
 `--theme` *THEME*
-: Built-in color theme preset (`none` default, `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, or `ansi`), an external theme name under `$XDG_CONFIG_HOME/tach/themes/<name>.toml`, or a path to a `.toml` theme file. `none` inherits the terminal's default background and foreground colors while keeping 16-color ANSI accents.
+: Built-in color theme preset (`none` default, `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, or `ansi`), an external theme name under `$XDG_CONFIG_HOME/tach/themes/<name>.toml`, or a path to a `.toml` theme file. `none` inherits the terminal's default background and foreground colors while probing the terminal's palette via OSC 4/10/11 on truecolor Unix terminals to derive 24-bit HSL glow ramps and light/dark ramp direction (falling back to 16-color ANSI when unavailable; `ansi` stays strictly 16-color).
 
 `-i`, `--interval` *MS*
 : Sampling interval in milliseconds (clamped to `200..=10000`; default `1000`).

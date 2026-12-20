@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.11" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.12" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -19,7 +19,7 @@ All live system telemetry and PID\-reuse\-safe process signaling are provided by
 .SH "OPTIONS"
 \fB`\f[CR]\-\-theme\fP` \fITHEME\fP
 .RS
-Built\-in color theme preset (`\f[CR]none\fP` default, `\f[CR]catppuccin\-mocha\fP`, `\f[CR]tokyo\-night\fP`, `\f[CR]nord\fP`, `\f[CR]gruvbox\fP`, `\f[CR]rose\-pine\fP`, `\f[CR]everforest\fP`, or `\f[CR]ansi\fP`), an external theme name under `\f[CR]$XDG_CONFIG_HOME/tach/themes/<name>\.toml\fP`, or a path to a `\f[CR]\.toml\fP` theme file\. `\f[CR]none\fP` inherits the terminal's default background and foreground colors while keeping 16\-color ANSI accents\.
+Built\-in color theme preset (`\f[CR]none\fP` default, `\f[CR]catppuccin\-mocha\fP`, `\f[CR]tokyo\-night\fP`, `\f[CR]nord\fP`, `\f[CR]gruvbox\fP`, `\f[CR]rose\-pine\fP`, `\f[CR]everforest\fP`, or `\f[CR]ansi\fP`), an external theme name under `\f[CR]$XDG_CONFIG_HOME/tach/themes/<name>\.toml\fP`, or a path to a `\f[CR]\.toml\fP` theme file\. `\f[CR]none\fP` inherits the terminal's default background and foreground colors while probing the terminal's palette via OSC 4/10/11 on truecolor Unix terminals to derive 24\-bit HSL glow ramps and light/dark ramp direction (falling back to 16\-color ANSI when unavailable; `\f[CR]ansi\fP` stays strictly 16\-color)\.
 .RE
 \fB`\f[CR]\-i\fP`, `\f[CR]\-\-interval\fP` \fIMS\fP
 .RS
