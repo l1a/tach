@@ -5,10 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-use notify::event::ModifyKind;
+use notify::event::{ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(80);
@@ -65,6 +66,25 @@ pub fn event_matches_targets(event: &Event, targets: &[PathBuf]) -> bool {
         }
     }
     false
+}
+
+fn event_may_invalidate_watch(event: &Event, targets: &[PathBuf]) -> bool {
+    if event.paths.is_empty() {
+        return true;
+    }
+    match event.kind {
+        EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other) => true,
+        EventKind::Modify(ModifyKind::Name(_)) => event.paths.iter().any(|ev_path| {
+            targets.iter().any(|target| {
+                target
+                    .ancestors()
+                    .skip(1)
+                    .take(2)
+                    .any(|anc| !anc.as_os_str().is_empty() && paths_equivalent(ev_path, anc))
+            })
+        }),
+        _ => false,
+    }
 }
 
 fn normalize_canonical(path: PathBuf) -> PathBuf {
@@ -180,6 +200,7 @@ pub struct ThemeWatcher {
     watched_dirs: HashMap<PathBuf, Option<(u64, u64)>>,
     raw_targets: Vec<PathBuf>,
     targets: Arc<RwLock<Vec<PathBuf>>>,
+    rewatch_pending: Arc<AtomicBool>,
     rx: mpsc::Receiver<Instant>,
     reload: ReloadState,
 }
@@ -190,14 +211,23 @@ impl ThemeWatcher {
         let initial_expanded = expand_targets(initial_targets);
         let targets = Arc::new(RwLock::new(initial_expanded));
         let shared = Arc::clone(&targets);
+        let rewatch_pending = Arc::new(AtomicBool::new(false));
+        let rewatch_flag = Arc::clone(&rewatch_pending);
         let (tx, rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res {
-                let matched = shared
+                let (matched, invalidates) = shared
                     .read()
-                    .map(|list| event_matches_targets(&event, &list))
-                    .unwrap_or(false);
+                    .map(|list| {
+                        let m = event_matches_targets(&event, &list);
+                        let inv = m && event_may_invalidate_watch(&event, &list);
+                        (m, inv)
+                    })
+                    .unwrap_or((false, false));
                 if matched {
+                    if invalidates {
+                        rewatch_flag.store(true, Ordering::Release);
+                    }
                     let _ = tx.send(Instant::now());
                 }
             }
@@ -208,6 +238,7 @@ impl ThemeWatcher {
             watched_dirs: HashMap::new(),
             raw_targets: initial_targets.to_vec(),
             targets,
+            rewatch_pending,
             rx,
             reload: ReloadState::default(),
         };
@@ -223,12 +254,14 @@ impl ThemeWatcher {
     }
 
     /// Re-syncs OS directory watches against the current targets (e.g. after a failed reload
-    /// or a directory/symlink replacement).
+    /// or a directory/symlink replacement), forcing re-registration even if directory identity
+    /// was reused by the filesystem.
     pub fn refresh_watches(&mut self) {
         self.sync_watches(true);
     }
 
-    fn sync_watches(&mut self, force_rewatch_unknown_id: bool) {
+    fn sync_watches(&mut self, force_rewatch: bool) {
+        let rewatch_all = force_rewatch || self.rewatch_pending.swap(false, Ordering::AcqRel);
         let expanded = expand_targets(&self.raw_targets);
         if let Ok(mut guard) = self.targets.write() {
             *guard = expanded.clone();
@@ -259,7 +292,7 @@ impl ThemeWatcher {
                         self.watched_dirs.insert(dir, id);
                     }
                 }
-                Some(prev_id) if prev_id != id || (force_rewatch_unknown_id && id.is_none()) => {
+                Some(prev_id) if rewatch_all || prev_id != id => {
                     let _ = self.watcher.unwatch(&dir);
                     if self
                         .watcher
@@ -377,10 +410,31 @@ mod tests {
 
         let create_themes_dir = Event {
             kind: EventKind::Create(CreateKind::Folder),
-            paths: vec![themes_dir],
+            paths: vec![themes_dir.clone()],
             attrs: Default::default(),
         };
         assert!(event_matches_targets(&create_themes_dir, &targets));
+
+        let remove_themes_dir = Event {
+            kind: EventKind::Remove(RemoveKind::Folder),
+            paths: vec![themes_dir.clone()],
+            attrs: Default::default(),
+        };
+        assert!(event_may_invalidate_watch(&remove_themes_dir, &targets));
+
+        let rename_themes_dir = Event {
+            kind: EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any)),
+            paths: vec![themes_dir],
+            attrs: Default::default(),
+        };
+        assert!(event_may_invalidate_watch(&rename_themes_dir, &targets));
+
+        let rename_file = Event {
+            kind: EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::To)),
+            paths: vec![targets[0].clone()],
+            attrs: Default::default(),
+        };
+        assert!(!event_may_invalidate_watch(&rename_file, &targets));
 
         let rescan = Event {
             kind: EventKind::Other,
@@ -388,6 +442,7 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(event_matches_targets(&rescan, &targets));
+        assert!(event_may_invalidate_watch(&rescan, &targets));
     }
 
     #[test]
@@ -547,6 +602,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         watcher.refresh_watches();
+        assert!(
+            watcher.watched_dirs.contains_key(&themes_dir),
+            "expected themes dir to be re-watched after refresh_watches"
+        );
         std::thread::sleep(Duration::from_millis(50));
 
         fs::write(

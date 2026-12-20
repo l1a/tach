@@ -350,8 +350,11 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
 
     let _guard = TerminalGuard::enter_raw()?;
     // Probe the terminal palette before enabling mouse capture or crossterm event polling so
-    // OSC 4/10/11 replies never race with input handling.
-    let terminal_palette = (!cfg.no_color).then(probe_terminal_palette).flatten();
+    // OSC 4/10/11 replies never race with input handling. Only skip probing for CLI/env
+    // NO_COLOR so toggling config `no_color = false` live restores the probed `none` palette.
+    let terminal_palette = (!(cfg.theme_reload.cli_no_color || cfg.theme_reload.env_no_color))
+        .then(probe_terminal_palette)
+        .flatten();
     execute!(io::stdout(), event::EnableMouseCapture)?;
     let backend = SyncCrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
