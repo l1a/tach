@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.12" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.13" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -220,7 +220,7 @@ Scroll sensor groups down, up, by page, or back to top/bottom (mouse scroll whee
 
 .SH "CONFIGURATION"
 .PP
-By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typically `\f[CR]~/\.config/tach/config\.toml\fP`)\. A missing default config file is ignored and built\-in defaults are used\. All keys are optional:
+By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typically `\f[CR]~/\.config/tach/config\.toml\fP`)\. A missing default config file is ignored and built\-in defaults are used\. While running in interactive mode (with color enabled), \fBtach\fP watches its config, include, and external theme file parent directories via OS\-native notifications (`\f[CR]inotify\fP` on Linux, `\f[CR]FSEvents\fP` on macOS, `\f[CR]ReadDirectoryChangesW\fP` on Windows) and hot\-reloads theme changes live without polling (atomic renames and direct edits alike, debounced with bounded retry on transient writes; manual `\f[CR]T\fP` preset previews are never overridden)\. All keys are optional:
 .RS
 .IP \(bu 4
 `\f[CR]theme\fP` \-\- built\-in preset name (including `\f[CR]none\fP`), `\f[CR]custom\fP`, external theme name under `\f[CR]tach/themes/\fP`, or `\f[CR]\.toml\fP` path

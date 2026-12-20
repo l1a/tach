@@ -243,12 +243,24 @@ pub struct FileConfig {
     pub disk_device: Option<String>,
 }
 
+/// Inputs needed to hot-reload the active theme when config or theme files change on disk.
+#[derive(Debug, Clone, Default)]
+pub struct ThemeReloadSpec {
+    pub explicit_config: Option<PathBuf>,
+    pub cli_theme: Option<String>,
+    pub env_no_color: bool,
+    pub cli_no_color: bool,
+    pub themes_dirs: Vec<PathBuf>,
+    pub watch_targets: Vec<PathBuf>,
+}
+
 /// Resolved runtime settings after merging defaults, config file, env, and CLI flags.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub theme: ThemeId,
     pub resolved_theme: Theme,
     pub custom_theme: Option<Theme>,
+    pub theme_reload: ThemeReloadSpec,
     pub interval_ms: u64,
     pub initial_tab: usize,
     pub mirrored: bool,
@@ -270,6 +282,7 @@ impl Default for AppConfig {
             theme: ThemeId::None,
             resolved_theme: Theme::from_id(ThemeId::None, false),
             custom_theme: None,
+            theme_reload: ThemeReloadSpec::default(),
             interval_ms: DEFAULT_INTERVAL_MS,
             initial_tab: 0,
             mirrored: true,
@@ -772,12 +785,68 @@ fn tab_name(index: usize) -> &'static str {
     }
 }
 
+fn collect_watch_targets(
+    source_path: Option<&Path>,
+    include_chain: &[ConfigIncludeEntry],
+    theme_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut push_unique = |path: &Path| {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if !targets.iter().any(|existing: &PathBuf| existing == &abs) {
+            targets.push(abs);
+        }
+    };
+    if let Some(src) = source_path {
+        push_unique(src);
+    }
+    for entry in include_chain {
+        push_unique(&entry.path);
+    }
+    if let Some(tp) = theme_path {
+        push_unique(tp);
+    }
+    targets
+}
+
 /// Resolves runtime configuration from defaults, config file, `NO_COLOR`, and CLI flags.
 pub fn resolve_config(cli: &Cli) -> Result<AppConfig> {
-    let file = load_file_config(cli.config.as_deref())?;
+    let loaded = load_file_config_with_diagnostics(cli.config.as_deref())?;
     let env_no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let themes_dirs = collect_themes_dirs(cli.config.as_deref());
-    merge_config(file, cli, env_no_color, &themes_dirs)
+    let (mut cfg, theme_path) = merge_config_inner(loaded.file, cli, env_no_color, &themes_dirs)?;
+    let watch_targets = collect_watch_targets(
+        loaded.source_path.as_deref(),
+        &loaded.include_chain,
+        theme_path.as_deref(),
+    );
+    cfg.theme_reload = ThemeReloadSpec {
+        explicit_config: cli.config.clone(),
+        cli_theme: cli.theme.clone(),
+        env_no_color,
+        cli_no_color: cli.no_color,
+        themes_dirs,
+        watch_targets,
+    };
+    Ok(cfg)
+}
+
+/// Re-reads config and theme files from disk for OS-driven live theme reloading.
+pub fn reload_theme(spec: &ThemeReloadSpec) -> Result<(Theme, Option<Theme>, Vec<PathBuf>)> {
+    let loaded = load_file_config_with_diagnostics(spec.explicit_config.as_deref())?;
+    let no_color = loaded.file.no_color.unwrap_or(false) || spec.cli_no_color || spec.env_no_color;
+    let (resolved, custom, theme_path) = resolve_theme_with_path(
+        &loaded.file,
+        spec.cli_theme.as_deref(),
+        no_color,
+        &spec.themes_dirs,
+    )?;
+    let watch_targets = collect_watch_targets(
+        loaded.source_path.as_deref(),
+        &loaded.include_chain,
+        theme_path.as_deref(),
+    );
+    Ok((resolved, custom, watch_targets))
 }
 
 /// Builds a diagnostic [`ConfigReport`] for `--print-config` and `--check-config`.
@@ -1041,15 +1110,15 @@ fn unknown_theme_err(raw: &str) -> anyhow::Error {
     )
 }
 
-fn resolve_theme(
+fn resolve_theme_with_path(
     file: &FileConfig,
-    cli: &Cli,
+    cli_theme: Option<&str>,
     no_color: bool,
     themes_dirs: &[PathBuf],
-) -> Result<(Theme, Option<Theme>)> {
-    if let Some(cli_raw) = cli.theme.as_deref() {
+) -> Result<(Theme, Option<Theme>, Option<PathBuf>)> {
+    if let Some(cli_raw) = cli_theme {
         if let Some(id) = ThemeId::parse_name(cli_raw) {
-            return Ok((Theme::from_id(id, no_color), None));
+            return Ok((Theme::from_id(id, no_color), None, None));
         }
         let path = if looks_like_path(cli_raw) {
             resolve_path_with_tilde(Path::new(""), cli_raw)
@@ -1069,7 +1138,7 @@ fn resolve_theme(
             stem.as_deref(),
             no_color,
         )?;
-        return Ok((theme.clone(), Some(theme)));
+        return Ok((theme.clone(), Some(theme), Some(path)));
     }
 
     if let Some(ref tf) = file.theme_file {
@@ -1091,7 +1160,7 @@ fn resolve_theme(
             stem.as_deref(),
             no_color,
         )?;
-        return Ok((theme.clone(), Some(theme)));
+        return Ok((theme.clone(), Some(theme), Some(path)));
     }
 
     if let Some(file_raw) = file.theme.as_deref() {
@@ -1105,9 +1174,9 @@ fn resolve_theme(
                     Theme::with_overrides(Theme::from_id(base_id, false), colors, None, no_color)?;
                 let custom =
                     (colors.has_color_overrides() || colors.name.is_some()).then(|| theme.clone());
-                return Ok((theme, custom));
+                return Ok((theme, custom, None));
             }
-            return Ok((Theme::from_id(id, no_color), None));
+            return Ok((Theme::from_id(id, no_color), None, None));
         }
         if file_raw.trim().eq_ignore_ascii_case("custom") {
             let colors = file.colors.clone().unwrap_or_default();
@@ -1117,7 +1186,7 @@ fn resolve_theme(
             };
             let theme =
                 Theme::with_overrides(Theme::from_id(base_id, false), &colors, None, no_color)?;
-            return Ok((theme.clone(), Some(theme)));
+            return Ok((theme.clone(), Some(theme), None));
         }
         let path = if looks_like_path(file_raw) {
             resolve_path_with_tilde(Path::new(""), file_raw)
@@ -1140,7 +1209,7 @@ fn resolve_theme(
             stem.as_deref(),
             no_color,
         )?;
-        return Ok((theme.clone(), Some(theme)));
+        return Ok((theme.clone(), Some(theme), Some(path)));
     }
 
     if let Some(ref colors) = file.colors {
@@ -1150,10 +1219,10 @@ fn resolve_theme(
         };
         let theme = Theme::with_overrides(Theme::from_id(base_id, false), colors, None, no_color)?;
         let custom = (colors.has_color_overrides() || colors.name.is_some()).then(|| theme.clone());
-        return Ok((theme, custom));
+        return Ok((theme, custom, None));
     }
 
-    Ok((Theme::from_id(ThemeId::None, no_color), None))
+    Ok((Theme::from_id(ThemeId::None, no_color), None, None))
 }
 
 fn normalize_pin_setting(raw: Option<String>, reset_word: &str) -> Option<String> {
@@ -1174,6 +1243,15 @@ pub fn merge_config(
     env_no_color: bool,
     themes_dirs: &[PathBuf],
 ) -> Result<AppConfig> {
+    merge_config_inner(file, cli, env_no_color, themes_dirs).map(|(cfg, _)| cfg)
+}
+
+fn merge_config_inner(
+    file: FileConfig,
+    cli: &Cli,
+    env_no_color: bool,
+    themes_dirs: &[PathBuf],
+) -> Result<(AppConfig, Option<PathBuf>)> {
     let mut cfg = AppConfig::default();
 
     if let Some(ms) = file.interval_ms {
@@ -1233,11 +1311,12 @@ pub fn merge_config(
         cfg.include_loopback = true;
     }
 
-    let (resolved_theme, custom_theme) = resolve_theme(&file, cli, cfg.no_color, themes_dirs)?;
+    let (resolved_theme, custom_theme, theme_path) =
+        resolve_theme_with_path(&file, cli.theme.as_deref(), cfg.no_color, themes_dirs)?;
     cfg.theme = resolved_theme.id;
     cfg.resolved_theme = resolved_theme;
     cfg.custom_theme = custom_theme;
-    Ok(cfg)
+    Ok((cfg, theme_path))
 }
 
 fn load_toml_table(
@@ -1955,5 +2034,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_watch_targets_absolutizes_and_deduplicates_relative_paths() {
+        let rel = Path::new("config.toml");
+        let expected = std::path::absolute(rel).unwrap();
+        let entries = vec![ConfigIncludeEntry {
+            path: rel.to_path_buf(),
+            kind: "include",
+            depth: 1,
+            loaded: true,
+        }];
+        let targets = collect_watch_targets(Some(rel), &entries, Some(&expected));
+        assert_eq!(targets, vec![expected]);
+        assert!(targets[0].is_absolute());
     }
 }

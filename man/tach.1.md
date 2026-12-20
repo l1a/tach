@@ -171,7 +171,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 # CONFIGURATION
 
-By default **tach** reads `$XDG_CONFIG_HOME/tach/config.toml` (typically `~/.config/tach/config.toml`). A missing default config file is ignored and built-in defaults are used. All keys are optional:
+By default **tach** reads `$XDG_CONFIG_HOME/tach/config.toml` (typically `~/.config/tach/config.toml`). A missing default config file is ignored and built-in defaults are used. While running in interactive mode (with color enabled), **tach** watches its config, include, and external theme file parent directories via OS-native notifications (`inotify` on Linux, `FSEvents` on macOS, `ReadDirectoryChangesW` on Windows) and hot-reloads theme changes live without polling (atomic renames and direct edits alike, debounced with bounded retry on transient writes; manual `T` preset previews are never overridden). All keys are optional:
 
 - `theme` — built-in preset name (including `none`), `custom`, external theme name under `tach/themes/`, or `.toml` path
 - `theme_file` — path to an external TOML theme file (relative paths resolve against the declaring config file)

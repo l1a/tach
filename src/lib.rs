@@ -13,4 +13,5 @@ pub mod collector;
 pub mod config;
 pub mod format;
 pub mod history;
+pub mod theme_watch;
 pub mod ui;

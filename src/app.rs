@@ -28,6 +28,7 @@ use serde::Serialize;
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::format::format_osc52_clipboard;
+use crate::theme_watch::ThemeWatcher;
 use crate::ui::theme::{TerminalPalette, Theme, ThemeId, probe_terminal_palette};
 use crate::ui::views::dashboard::resolve_overview_gpu;
 use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
@@ -349,8 +350,11 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
 
     let _guard = TerminalGuard::enter_raw()?;
     // Probe the terminal palette before enabling mouse capture or crossterm event polling so
-    // OSC 4/10/11 replies never race with input handling.
-    let terminal_palette = (!cfg.no_color).then(probe_terminal_palette).flatten();
+    // OSC 4/10/11 replies never race with input handling. Only skip probing for CLI/env
+    // NO_COLOR so toggling config `no_color = false` live restores the probed `none` palette.
+    let terminal_palette = (!(cfg.theme_reload.cli_no_color || cfg.theme_reload.env_no_color))
+        .then(probe_terminal_palette)
+        .flatten();
     execute!(io::stdout(), event::EnableMouseCapture)?;
     let backend = SyncCrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -363,11 +367,16 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let mut interval_ms = cfg.interval_ms;
     let mut paused = false;
     let mut theme = cfg.resolved_theme;
-    let custom_theme = cfg.custom_theme;
+    let mut custom_theme = cfg.custom_theme;
     let mut active_custom = custom_theme.is_some();
+    let mut user_cycled_theme = false;
+    let mut theme_reload = cfg.theme_reload;
     if !cfg.no_color && !active_custom && theme.id == ThemeId::None {
         theme = Theme::from_id_with_palette(ThemeId::None, terminal_palette.as_ref(), false);
     }
+    let mut theme_watcher = (!(theme_reload.cli_no_color || theme_reload.env_no_color))
+        .then(|| ThemeWatcher::new(&theme_reload.watch_targets))
+        .flatten();
     let mut ui = UiState {
         active_tab: cfg.initial_tab.min(5),
         mirrored: cfg.mirrored,
@@ -403,6 +412,37 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     'main: loop {
         let now = Instant::now();
         let state = collector.latest();
+
+        if let Some(ref mut watcher) = theme_watcher
+            && watcher.poll_reload_ready(now)
+        {
+            match crate::config::reload_theme(&theme_reload) {
+                Ok((new_resolved, new_custom, new_targets)) => {
+                    watcher.clear_retry();
+                    watcher.update_targets(&new_targets);
+                    theme_reload.watch_targets = new_targets;
+                    if apply_reloaded_theme(
+                        &mut theme,
+                        &mut custom_theme,
+                        &mut active_custom,
+                        user_cycled_theme,
+                        new_resolved,
+                        new_custom,
+                        terminal_palette.as_ref(),
+                    ) {
+                        ui.toast = Some((
+                            format!("Theme reloaded: {}", theme.display_name()),
+                            now + Duration::from_secs(2),
+                        ));
+                        needs_redraw = true;
+                    }
+                }
+                Err(_) => {
+                    watcher.refresh_watches();
+                    watcher.schedule_retry(now);
+                }
+            }
+        }
 
         if last_state
             .as_ref()
@@ -474,6 +514,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                         &mut theme,
                         custom_theme.as_ref(),
                         &mut active_custom,
+                        &mut user_cycled_theme,
                         terminal_palette.as_ref(),
                         &mut interval_ms,
                         &mut paused,
@@ -514,6 +555,7 @@ fn handle_key(
     theme: &mut Theme,
     custom_theme: Option<&Theme>,
     active_custom: &mut bool,
+    user_cycled_theme: &mut bool,
     terminal_palette: Option<&TerminalPalette>,
     interval_ms: &mut u64,
     paused: &mut bool,
@@ -677,6 +719,7 @@ fn handle_key(
             ));
         }
         KeyCode::Char('T') => {
+            *user_cycled_theme = true;
             cycle_theme(theme, custom_theme, active_custom, terminal_palette);
             ui.toast = Some((
                 format!("Theme: {}", theme.display_name()),
@@ -1374,6 +1417,46 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
     }
 }
 
+fn apply_reloaded_theme(
+    theme: &mut Theme,
+    custom_theme: &mut Option<Theme>,
+    active_custom: &mut bool,
+    user_cycled_theme: bool,
+    new_resolved: Theme,
+    new_custom: Option<Theme>,
+    terminal_palette: Option<&TerminalPalette>,
+) -> bool {
+    let no_color = new_resolved.no_color;
+    *custom_theme = new_custom.map(|c| if no_color { c.into_monochrome() } else { c });
+
+    let next_theme = if *active_custom {
+        if let Some(ref c) = *custom_theme {
+            c.clone()
+        } else {
+            *active_custom = false;
+            Theme::from_id_with_palette(new_resolved.id, terminal_palette, no_color)
+        }
+    } else if !user_cycled_theme {
+        if let Some(ref c) = *custom_theme {
+            *active_custom = true;
+            c.clone()
+        } else {
+            Theme::from_id_with_palette(new_resolved.id, terminal_palette, no_color)
+        }
+    } else if no_color != theme.no_color {
+        Theme::from_id_with_palette(theme.id, terminal_palette, no_color)
+    } else {
+        return false;
+    };
+
+    if next_theme != *theme {
+        *theme = next_theme;
+        true
+    } else {
+        false
+    }
+}
+
 fn cycle_theme(
     theme: &mut Theme,
     custom_theme: Option<&Theme>,
@@ -1689,6 +1772,7 @@ mod tests {
         ui.proc_ui.inspector_area = Rect::new(0, 5, 120, 12);
         let mut theme = Theme::from_id(ThemeId::default(), false);
         let mut active_custom = false;
+        let mut user_cycled_theme = false;
         let mut interval_ms = 1000u64;
         let mut paused = false;
 
@@ -1699,6 +1783,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                &mut user_cycled_theme,
                 None,
                 &mut interval_ms,
                 &mut paused,
@@ -1787,6 +1872,7 @@ mod tests {
         ui.proc_ui.show_inspector = true;
         let mut theme = Theme::from_id(ThemeId::default(), false);
         let mut active_custom = false;
+        let mut user_cycled_theme = false;
         let mut interval_ms = 1000u64;
         let mut paused = false;
 
@@ -1797,6 +1883,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                &mut user_cycled_theme,
                 None,
                 &mut interval_ms,
                 &mut paused,
@@ -1860,6 +1947,7 @@ mod tests {
         ui.proc_ui.filter = "no-such-process".to_string();
         let mut theme = Theme::from_id(ThemeId::default(), false);
         let mut active_custom = false;
+        let mut user_cycled_theme = false;
         let mut interval_ms = 1000u64;
         let mut paused = false;
 
@@ -1870,6 +1958,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                &mut user_cycled_theme,
                 None,
                 &mut interval_ms,
                 &mut paused,
@@ -1967,6 +2056,7 @@ mod tests {
 
         let mut theme = Theme::from_id(ThemeId::default(), false);
         let mut active_custom = false;
+        let mut user_cycled_theme = false;
         let mut interval_ms = 1000u64;
         let mut paused = false;
 
@@ -1977,6 +2067,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                &mut user_cycled_theme,
                 None,
                 &mut interval_ms,
                 &mut paused,
@@ -2069,6 +2160,7 @@ mod tests {
         ui.proc_ui.tree_view = true;
         let mut theme = Theme::from_id(ThemeId::default(), false);
         let mut active_custom = false;
+        let mut user_cycled_theme = false;
         let mut interval_ms = 1000u64;
         let mut paused = false;
 
@@ -2079,6 +2171,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                &mut user_cycled_theme,
                 None,
                 &mut interval_ms,
                 &mut paused,
@@ -2130,5 +2223,158 @@ mod tests {
 
         send(&mut ui, KeyCode::Esc);
         assert!(!ui.proc_ui.show_inspector);
+    }
+
+    #[test]
+    fn apply_reloaded_theme_handles_updates_removal_creation_and_manual_cycle() {
+        let mk_custom = |hex: &str| {
+            Theme::with_overrides(
+                Theme::from_id(ThemeId::None, false),
+                &crate::ui::theme::ColorOverrides {
+                    name: Some("noctalia".to_string()),
+                    accent: Some(hex.to_string()),
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+            .unwrap()
+        };
+
+        let mut pal = TerminalPalette {
+            fg: Some((0xf2, 0xf4, 0xf8)),
+            bg: Some((0x00, 0x00, 0x00)),
+            ansi: [None; 16],
+        };
+        pal.ansi[6] = Some((0x3d, 0xdb, 0xd9));
+
+        // 1. Active custom theme updates when colors change and ignores identical reloads.
+        let c1 = mk_custom("#112233");
+        let c2 = mk_custom("#44aa88");
+        let mut theme = c1.clone();
+        let mut custom = Some(c1.clone());
+        let mut active = true;
+        assert!(!apply_reloaded_theme(
+            &mut theme,
+            &mut custom,
+            &mut active,
+            false,
+            c1.clone(),
+            Some(c1),
+            Some(&pal),
+        ));
+        assert!(apply_reloaded_theme(
+            &mut theme,
+            &mut custom,
+            &mut active,
+            false,
+            c2.clone(),
+            Some(c2.clone()),
+            Some(&pal),
+        ));
+        assert_eq!(theme.accent, ratatui::style::Color::Rgb(0x44, 0xaa, 0x88));
+
+        // 2. Removing the custom theme falls back to `none` with the probed terminal palette.
+        assert!(apply_reloaded_theme(
+            &mut theme,
+            &mut custom,
+            &mut active,
+            false,
+            Theme::from_id(ThemeId::None, false),
+            None,
+            Some(&pal),
+        ));
+        assert!(!active);
+        assert!(custom.is_none());
+        assert_eq!(theme.id, ThemeId::None);
+        assert_eq!(theme.accent, ratatui::style::Color::Rgb(0x3d, 0xdb, 0xd9));
+
+        // 3. Creating a custom theme after startup upgrades `none` automatically when not cycled.
+        assert!(apply_reloaded_theme(
+            &mut theme,
+            &mut custom,
+            &mut active,
+            false,
+            c2.clone(),
+            Some(c2.clone()),
+            Some(&pal),
+        ));
+        assert!(active);
+        assert_eq!(theme.accent, ratatui::style::Color::Rgb(0x44, 0xaa, 0x88));
+
+        // 4. Manual `T` preset preview is never hijacked, while `custom_theme` refreshes silently.
+        let c3 = mk_custom("#ff8800");
+        let mut preview = Theme::from_id(ThemeId::Nord, false);
+        let mut preview_custom = Some(c2);
+        let mut preview_active = false;
+        assert!(!apply_reloaded_theme(
+            &mut preview,
+            &mut preview_custom,
+            &mut preview_active,
+            true,
+            c3.clone(),
+            Some(c3.clone()),
+            Some(&pal),
+        ));
+        assert_eq!(preview.id, ThemeId::Nord);
+        assert!(!preview_active);
+        assert_eq!(
+            preview_custom.as_ref().unwrap().accent,
+            ratatui::style::Color::Rgb(0xff, 0x88, 0x00)
+        );
+
+        // 5. Config `no_color` toggles apply live to both active custom themes and manual previews.
+        let c3_mono = c3.clone().into_monochrome();
+        let mut nc_theme = c3.clone();
+        let mut nc_custom = Some(c3.clone());
+        let mut nc_active = true;
+        assert!(apply_reloaded_theme(
+            &mut nc_theme,
+            &mut nc_custom,
+            &mut nc_active,
+            false,
+            c3_mono.clone(),
+            Some(c3_mono),
+            Some(&pal),
+        ));
+        assert!(nc_theme.no_color);
+        assert!(nc_custom.as_ref().unwrap().no_color);
+        assert!(apply_reloaded_theme(
+            &mut nc_theme,
+            &mut nc_custom,
+            &mut nc_active,
+            false,
+            c3.clone(),
+            Some(c3.clone()),
+            Some(&pal),
+        ));
+        assert!(!nc_theme.no_color);
+        assert!(!nc_custom.as_ref().unwrap().no_color);
+
+        let mut nc_preview = Theme::from_id(ThemeId::Nord, false);
+        let mut nc_preview_custom = Some(c3.clone());
+        let mut nc_preview_active = false;
+        assert!(apply_reloaded_theme(
+            &mut nc_preview,
+            &mut nc_preview_custom,
+            &mut nc_preview_active,
+            true,
+            Theme::from_id(ThemeId::None, true),
+            None,
+            Some(&pal),
+        ));
+        assert_eq!(nc_preview.id, ThemeId::Nord);
+        assert!(nc_preview.no_color);
+        assert!(apply_reloaded_theme(
+            &mut nc_preview,
+            &mut nc_preview_custom,
+            &mut nc_preview_active,
+            true,
+            Theme::from_id(ThemeId::None, false),
+            None,
+            Some(&pal),
+        ));
+        assert_eq!(nc_preview.id, ThemeId::Nord);
+        assert!(!nc_preview.no_color);
     }
 }
