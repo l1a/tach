@@ -7,6 +7,9 @@ use anyhow::{Result, bail};
 use ratatui::style::Color;
 use serde::Deserialize;
 
+pub mod palette;
+pub use palette::{TerminalPalette, probe_terminal_palette};
+
 /// Built-in color theme identifiers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeId {
@@ -349,23 +352,46 @@ impl Theme {
     }
 
     fn recompute_ramps(&mut self) {
-        self.accent_ramp = derive_glow_ramp(self.accent, self.bg);
-        self.cpu_ramp = derive_glow_ramp(self.cpu, self.bg);
-        self.cpu_sys_ramp = derive_glow_ramp(self.cpu_sys, self.bg);
-        self.cpu_iowait_ramp = derive_glow_ramp(self.cpu_iowait, self.bg);
-        self.mem_zram_ramp = derive_glow_ramp(self.mem_zram, self.bg);
-        self.gpu_ramp = derive_glow_ramp(self.gpu, self.bg);
-        self.vram_ramp = derive_glow_ramp(self.vram, self.bg);
-        self.net_rx_ramp = derive_glow_ramp(self.net_rx, self.bg);
-        self.net_tx_ramp = derive_glow_ramp(self.net_tx, self.bg);
-        self.disk_r_ramp = derive_glow_ramp(self.disk_r, self.bg);
-        self.disk_w_ramp = derive_glow_ramp(self.disk_w, self.bg);
-        self.mem_ramp = derive_glow_ramp(self.mem_active, self.bg);
-        self.good_ramp = derive_glow_ramp(self.good, self.bg);
-        self.warn_ramp = derive_glow_ramp(self.warn, self.bg);
-        self.crit_ramp = derive_glow_ramp(self.crit, self.bg);
+        self.recompute_ramps_with_bg(self.bg);
+    }
+
+    fn recompute_ramps_with_bg(&mut self, ramp_bg: Color) {
+        self.accent_ramp = derive_glow_ramp(self.accent, ramp_bg);
+        self.cpu_ramp = derive_glow_ramp(self.cpu, ramp_bg);
+        self.cpu_sys_ramp = derive_glow_ramp(self.cpu_sys, ramp_bg);
+        self.cpu_iowait_ramp = derive_glow_ramp(self.cpu_iowait, ramp_bg);
+        self.mem_zram_ramp = derive_glow_ramp(self.mem_zram, ramp_bg);
+        self.gpu_ramp = derive_glow_ramp(self.gpu, ramp_bg);
+        self.vram_ramp = derive_glow_ramp(self.vram, ramp_bg);
+        self.net_rx_ramp = derive_glow_ramp(self.net_rx, ramp_bg);
+        self.net_tx_ramp = derive_glow_ramp(self.net_tx, ramp_bg);
+        self.disk_r_ramp = derive_glow_ramp(self.disk_r, ramp_bg);
+        self.disk_w_ramp = derive_glow_ramp(self.disk_w, ramp_bg);
+        self.mem_ramp = derive_glow_ramp(self.mem_active, ramp_bg);
+        self.good_ramp = derive_glow_ramp(self.good, ramp_bg);
+        self.warn_ramp = derive_glow_ramp(self.warn, ramp_bg);
+        self.crit_ramp = derive_glow_ramp(self.crit, ramp_bg);
         self.temp_ramp =
             GradientRamp([self.good, self.good, self.warn, self.cpu_iowait, self.crit]);
+    }
+
+    /// Builds a [`Theme`] from a preset identifier, upgrading `none` with a probed terminal
+    /// palette when available while keeping `ansi` strictly 16-color.
+    pub fn from_id_with_palette(
+        id: ThemeId,
+        palette: Option<&TerminalPalette>,
+        no_color: bool,
+    ) -> Self {
+        if no_color {
+            return Self::monochrome(id);
+        }
+        if id == ThemeId::None
+            && let Some(pal) = palette
+            && !pal.is_empty()
+        {
+            return Self::none_with_palette(pal);
+        }
+        Self::from_id(id, false)
     }
 
     /// Builds a [`Theme`] from a preset identifier, honoring `no_color`.
@@ -738,6 +764,65 @@ impl Theme {
         }
     }
 
+    fn none_with_palette(palette: &TerminalPalette) -> Self {
+        let mut t = Self::none();
+        // Keep terminal-default bg/surface/fg/selection so transparency, underlined headers,
+        // and reversed row selection stay intact while accents and ramps upgrade to truecolor.
+        if let (Some(bg), Some(fg)) = (palette.bg, palette.fg) {
+            let dist = u16::from(bg.0.abs_diff(fg.0))
+                + u16::from(bg.1.abs_diff(fg.1))
+                + u16::from(bg.2.abs_diff(fg.2));
+            if dist >= 48 {
+                t.fg_muted = blend_rgb(bg, fg, 0.65);
+                t.fg_dim = blend_rgb(bg, fg, 0.42);
+                t.rule = blend_rgb(bg, fg, 0.24);
+            } else if let Some((r, g, b)) = palette.ansi[8] {
+                let c = Color::Rgb(r, g, b);
+                t.fg_muted = c;
+                t.fg_dim = c;
+                t.rule = c;
+            }
+        } else if let Some((r, g, b)) = palette.ansi[8] {
+            let c = Color::Rgb(r, g, b);
+            t.fg_muted = c;
+            t.fg_dim = c;
+            t.rule = c;
+        }
+
+        t.accent = palette.resolve_ansi(t.accent);
+        t.cpu = palette.resolve_ansi(t.cpu);
+        t.cpu_sys = palette.resolve_ansi(t.cpu_sys);
+        t.cpu_iowait = palette.resolve_ansi(t.cpu_iowait);
+        t.mem_active = palette.resolve_ansi(t.mem_active);
+        t.mem_cached = palette.resolve_ansi(t.mem_cached);
+        t.mem_buffers = palette.resolve_ansi(t.mem_buffers);
+        t.mem_slab = palette.resolve_ansi(t.mem_slab);
+        t.mem_zram = palette.resolve_ansi(t.mem_zram);
+        t.gpu = palette.resolve_ansi(t.gpu);
+        t.vram = palette.resolve_ansi(t.vram);
+        t.net_rx = palette.resolve_ansi(t.net_rx);
+        t.net_tx = palette.resolve_ansi(t.net_tx);
+        t.disk_r = palette.resolve_ansi(t.disk_r);
+        t.disk_w = palette.resolve_ansi(t.disk_w);
+        t.good = palette.resolve_ansi(t.good);
+        t.warn = palette.resolve_ansi(t.warn);
+        t.crit = palette.resolve_ansi(t.crit);
+
+        let ramp_bg = palette
+            .bg
+            .map(|(r, g, b)| Color::Rgb(r, g, b))
+            .unwrap_or(Color::Reset);
+        t.recompute_ramps_with_bg(ramp_bg);
+        let hot_mid = match (t.warn, t.crit) {
+            (Color::Rgb(wr, wg, wb), Color::Rgb(cr, cg, cb)) => {
+                blend_rgb((wr, wg, wb), (cr, cg, cb), 0.5)
+            }
+            _ => palette.resolve_ansi(Color::LightYellow),
+        };
+        t.temp_ramp = GradientRamp([t.good, t.good, t.warn, hot_mid, t.crit]);
+        t
+    }
+
     fn monochrome(id: ThemeId) -> Self {
         let r = Color::Reset;
         let ramp = GradientRamp([r, r, r, r, r]);
@@ -803,6 +888,14 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t)
         .round()
         .clamp(0.0, 255.0) as u8
+}
+
+fn blend_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
+    Color::Rgb(
+        lerp_u8(a.0, b.0, t),
+        lerp_u8(a.1, b.1, t),
+        lerp_u8(a.2, b.2, t),
+    )
 }
 
 /// Parses a hex string (`#rrggbb`, `rrggbb`, `#rgb`), named ANSI color, `reset`/`none`/`default`,
@@ -1157,5 +1250,89 @@ mod tests {
         };
         let err = Theme::with_overrides(base, &bad, None, false).unwrap_err();
         assert!(err.to_string().contains("invalid color for 'cpu'"));
+    }
+
+    fn sample_oxocarbon_palette(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> TerminalPalette {
+        let mut pal = TerminalPalette {
+            fg: Some(fg),
+            bg: Some(bg),
+            ansi: [None; 16],
+        };
+        // Regular and bright chromatic slots intentionally identical (like Noctalia Oxocarbon).
+        pal.ansi[0] = Some((0x26, 0x26, 0x26));
+        pal.ansi[1] = Some((0xee, 0x53, 0x96));
+        pal.ansi[2] = Some((0x42, 0xbe, 0x65));
+        pal.ansi[3] = Some((0x82, 0xcf, 0xff));
+        pal.ansi[4] = Some((0x33, 0xb1, 0xff));
+        pal.ansi[5] = Some((0xff, 0x7e, 0xb6));
+        pal.ansi[6] = Some((0x3d, 0xdb, 0xd9));
+        pal.ansi[7] = Some((0xdd, 0xe1, 0xe6));
+        pal.ansi[8] = Some((0x39, 0x39, 0x39));
+        for idx in 1..=6 {
+            pal.ansi[idx + 8] = pal.ansi[idx];
+        }
+        pal.ansi[15] = Some((0xff, 0xff, 0xff));
+        pal
+    }
+
+    #[test]
+    fn none_with_dark_palette_upgrades_ramps_and_preserves_reset_surfaces() {
+        let pal = sample_oxocarbon_palette((0x00, 0x00, 0x00), (0xf2, 0xf4, 0xf8));
+        let t = Theme::from_id_with_palette(ThemeId::None, Some(&pal), false);
+        assert_eq!(t.id, ThemeId::None);
+        assert_eq!(t.bg, Color::Reset);
+        assert_eq!(t.surface, Color::Reset);
+        assert_eq!(t.fg, Color::Reset);
+        assert_eq!(t.selection_bg, Color::Reset);
+        assert_eq!(t.selection_fg, Color::Reset);
+        assert_eq!(t.cpu, Color::Rgb(0x33, 0xb1, 0xff));
+        assert_eq!(t.accent, Color::Rgb(0x3d, 0xdb, 0xd9));
+        assert!(matches!(t.fg_muted, Color::Rgb(_, _, _)));
+        assert!(matches!(t.fg_dim, Color::Rgb(_, _, _)));
+        assert!(matches!(t.rule, Color::Rgb(_, _, _)));
+        assert_ne!(t.fg_muted, t.rule);
+
+        // Glow ramp ascends smoothly instead of flattening when regular == bright.
+        let (Color::Rgb(r0, g0, b0), Color::Rgb(r4, g4, b4)) = (t.cpu_ramp.0[0], t.cpu_ramp.0[4])
+        else {
+            panic!("expected RGB cpu_ramp stops");
+        };
+        assert!(rgb_to_hsl(r4, g4, b4).2 > rgb_to_hsl(r0, g0, b0).2);
+        assert_ne!(t.cpu_ramp.0[0], t.cpu_ramp.0[2]);
+        assert_eq!(
+            t.temp_ramp.0[3],
+            blend_rgb((0x82, 0xcf, 0xff), (0xee, 0x53, 0x96), 0.5)
+        );
+    }
+
+    #[test]
+    fn none_with_light_palette_deepens_glow_ramps_while_keeping_reset_bg() {
+        let pal = sample_oxocarbon_palette((0xef, 0xf1, 0xf5), (0x4c, 0x4f, 0x69));
+        let t = Theme::from_id_with_palette(ThemeId::None, Some(&pal), false);
+        assert_eq!(t.bg, Color::Reset);
+        let (Color::Rgb(r0, g0, b0), Color::Rgb(r4, g4, b4)) = (t.cpu_ramp.0[0], t.cpu_ramp.0[4])
+        else {
+            panic!("expected RGB cpu_ramp stops");
+        };
+        assert!(rgb_to_hsl(r4, g4, b4).2 < rgb_to_hsl(r0, g0, b0).2);
+    }
+
+    #[test]
+    fn from_id_with_palette_keeps_ansi_strict_and_empty_palette_falls_back() {
+        let pal = sample_oxocarbon_palette((0x00, 0x00, 0x00), (0xf2, 0xf4, 0xf8));
+        let ansi = Theme::from_id_with_palette(ThemeId::Ansi, Some(&pal), false);
+        assert_eq!(ansi.accent, Color::Cyan);
+        assert_eq!(ansi.cpu, Color::Blue);
+        assert_eq!(ansi.rule, Color::DarkGray);
+
+        let empty = TerminalPalette::default();
+        let fallback = Theme::from_id_with_palette(ThemeId::None, Some(&empty), false);
+        assert_eq!(fallback.accent, Color::Cyan);
+        assert_eq!(fallback.rule, Color::DarkGray);
+        assert_eq!(fallback.bg, Color::Reset);
+
+        let mono = Theme::from_id_with_palette(ThemeId::None, Some(&pal), true);
+        assert!(mono.no_color);
+        assert_eq!(mono.accent, Color::Reset);
     }
 }

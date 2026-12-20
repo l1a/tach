@@ -28,7 +28,7 @@ use serde::Serialize;
 use crate::collector::{CollectorCommand, CollectorHandle, TelemetryState};
 use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::format::format_osc52_clipboard;
-use crate::ui::theme::{Theme, ThemeId};
+use crate::ui::theme::{TerminalPalette, Theme, ThemeId, probe_terminal_palette};
 use crate::ui::views::dashboard::resolve_overview_gpu;
 use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
 use crate::ui::views::io::IoPane;
@@ -168,10 +168,10 @@ impl<W: Write> Backend for SyncCrosstermBackend<W> {
 struct TerminalGuard;
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    fn enter_raw() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, event::EnableMouseCapture)?;
+        execute!(stdout, EnterAlternateScreen)?;
         Ok(Self)
     }
 }
@@ -347,7 +347,11 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         prev_hook(info);
     }));
 
-    let _guard = TerminalGuard::enter()?;
+    let _guard = TerminalGuard::enter_raw()?;
+    // Probe the terminal palette before enabling mouse capture or crossterm event polling so
+    // OSC 4/10/11 replies never race with input handling.
+    let terminal_palette = (!cfg.no_color).then(probe_terminal_palette).flatten();
+    execute!(io::stdout(), event::EnableMouseCapture)?;
     let backend = SyncCrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     // Clear via the backend directly instead of `Terminal::clear()` so ratatui 0.30
@@ -361,6 +365,9 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let mut theme = cfg.resolved_theme;
     let custom_theme = cfg.custom_theme;
     let mut active_custom = custom_theme.is_some();
+    if !cfg.no_color && !active_custom && theme.id == ThemeId::None {
+        theme = Theme::from_id_with_palette(ThemeId::None, terminal_palette.as_ref(), false);
+    }
     let mut ui = UiState {
         active_tab: cfg.initial_tab.min(5),
         mirrored: cfg.mirrored,
@@ -467,6 +474,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                         &mut theme,
                         custom_theme.as_ref(),
                         &mut active_custom,
+                        terminal_palette.as_ref(),
                         &mut interval_ms,
                         &mut paused,
                         &collector,
@@ -506,6 +514,7 @@ fn handle_key(
     theme: &mut Theme,
     custom_theme: Option<&Theme>,
     active_custom: &mut bool,
+    terminal_palette: Option<&TerminalPalette>,
     interval_ms: &mut u64,
     paused: &mut bool,
     collector: &CollectorHandle,
@@ -668,7 +677,7 @@ fn handle_key(
             ));
         }
         KeyCode::Char('T') => {
-            cycle_theme(theme, custom_theme, active_custom);
+            cycle_theme(theme, custom_theme, active_custom, terminal_palette);
             ui.toast = Some((
                 format!("Theme: {}", theme.display_name()),
                 Instant::now() + Duration::from_secs(2),
@@ -1365,12 +1374,17 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
     }
 }
 
-fn cycle_theme(theme: &mut Theme, custom_theme: Option<&Theme>, active_custom: &mut bool) {
+fn cycle_theme(
+    theme: &mut Theme,
+    custom_theme: Option<&Theme>,
+    active_custom: &mut bool,
+    terminal_palette: Option<&TerminalPalette>,
+) {
     let default_id = ThemeId::default();
     let no_color = theme.no_color;
     if *active_custom {
         *active_custom = false;
-        *theme = Theme::from_id(default_id, no_color);
+        *theme = Theme::from_id_with_palette(default_id, terminal_palette, no_color);
     } else {
         let next = theme.id.next();
         if next == default_id
@@ -1383,7 +1397,7 @@ fn cycle_theme(theme: &mut Theme, custom_theme: Option<&Theme>, active_custom: &
                 custom.clone()
             };
         } else {
-            *theme = Theme::from_id(next, no_color);
+            *theme = Theme::from_id_with_palette(next, terminal_palette, no_color);
         }
     }
 }
@@ -1495,7 +1509,7 @@ mod tests {
         let mut active_custom = false;
         let mut seen = vec![theme.display_name().to_string()];
         for _ in 0..ThemeId::ALL.len() {
-            cycle_theme(&mut theme, None, &mut active_custom);
+            cycle_theme(&mut theme, None, &mut active_custom, None);
             seen.push(theme.display_name().to_string());
         }
         assert_eq!(seen.len(), ThemeId::ALL.len() + 1);
@@ -1515,14 +1529,33 @@ mod tests {
         .unwrap();
         let mut cur = custom.clone();
         let mut in_custom = true;
-        cycle_theme(&mut cur, Some(&custom), &mut in_custom);
+        cycle_theme(&mut cur, Some(&custom), &mut in_custom, None);
         assert!(!in_custom);
         assert_eq!(cur.display_name(), "none");
         for _ in 0..ThemeId::ALL.len() {
-            cycle_theme(&mut cur, Some(&custom), &mut in_custom);
+            cycle_theme(&mut cur, Some(&custom), &mut in_custom, None);
         }
         assert!(in_custom);
         assert_eq!(cur.display_name(), "noctalia");
+
+        // Cycling with a probed terminal palette upgrades `none` to RGB while keeping `ansi` raw.
+        let mut pal = TerminalPalette {
+            fg: Some((0xf2, 0xf4, 0xf8)),
+            bg: Some((0x00, 0x00, 0x00)),
+            ansi: [None; 16],
+        };
+        pal.ansi[4] = Some((0x33, 0xb1, 0xff));
+        pal.ansi[6] = Some((0x3d, 0xdb, 0xd9));
+        let mut probed = Theme::from_id_with_palette(ThemeId::Everforest, Some(&pal), false);
+        let mut in_custom_pal = false;
+        cycle_theme(&mut probed, None, &mut in_custom_pal, Some(&pal));
+        assert_eq!(probed.id, ThemeId::Ansi);
+        assert_eq!(probed.accent, ratatui::style::Color::Cyan);
+        assert_eq!(probed.cpu, ratatui::style::Color::Blue);
+        cycle_theme(&mut probed, None, &mut in_custom_pal, Some(&pal));
+        assert_eq!(probed.id, ThemeId::None);
+        assert_eq!(probed.accent, ratatui::style::Color::Rgb(0x3d, 0xdb, 0xd9));
+        assert_eq!(probed.cpu, ratatui::style::Color::Rgb(0x33, 0xb1, 0xff));
     }
 
     #[test]
@@ -1666,6 +1699,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                None,
                 &mut interval_ms,
                 &mut paused,
                 &collector,
@@ -1763,6 +1797,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                None,
                 &mut interval_ms,
                 &mut paused,
                 &collector,
@@ -1835,6 +1870,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                None,
                 &mut interval_ms,
                 &mut paused,
                 &collector,
@@ -1941,6 +1977,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                None,
                 &mut interval_ms,
                 &mut paused,
                 &collector,
@@ -2042,6 +2079,7 @@ mod tests {
                 &mut theme,
                 None,
                 &mut active_custom,
+                None,
                 &mut interval_ms,
                 &mut paused,
                 &collector,
