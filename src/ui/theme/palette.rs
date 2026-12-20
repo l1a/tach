@@ -111,6 +111,39 @@ pub fn env_supports_truecolor(
     )
 }
 
+/// Returns `true` when running inside a terminal multiplexer (`tmux`, `screen`, or `zellij`).
+///
+/// Multiplexers may reply to DA1 locally before forwarding OSC 4/10/11 replies from the outer
+/// terminal, so probing is skipped inside them to keep startup input clean.
+pub fn env_in_multiplexer(
+    term: Option<&str>,
+    tmux: Option<&str>,
+    sty: Option<&str>,
+    zellij: Option<&str>,
+) -> bool {
+    if [tmux, sty, zellij]
+        .into_iter()
+        .any(|var| var.is_some_and(|s| !s.trim().is_empty()))
+    {
+        return true;
+    }
+    term.map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|t| t.starts_with("tmux") || t.starts_with("screen"))
+}
+
+fn ends_with_da1(buf: &[u8]) -> bool {
+    let Some(mut idx) = buf.len().checked_sub(1) else {
+        return false;
+    };
+    if buf[idx] != b'c' {
+        return false;
+    }
+    while idx > 0 && (buf[idx - 1].is_ascii_digit() || buf[idx - 1] == b';') {
+        idx -= 1;
+    }
+    buf[..idx].ends_with(b"\x1b[?")
+}
+
 fn parse_channel(hex: &str) -> Option<u8> {
     if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -278,7 +311,11 @@ pub fn parse_osc_palette_responses(bytes: &[u8]) -> (TerminalPalette, bool) {
 /// Probes the active terminal's default fg/bg and ANSI 0..15 palette via OSC 4/10/11 + DA1.
 ///
 /// Must be called after entering raw mode and before enabling mouse capture or polling events.
-/// Returns `None` on non-truecolor terminals, non-Unix targets, non-TTY stdio, or timeouts.
+/// Reads one byte at a time so probing stops on the exact terminating `c` of DA1 without
+/// consuming queued startup keypresses, waits up to the full 200 ms deadline, and flushes unread
+/// stdin (`tcflush`) only when DA1 was not seen so late/partial replies never leak into input.
+/// Returns `None` on non-truecolor terminals, inside multiplexers (`tmux`/`screen`/`zellij`), on
+/// non-Unix targets, on non-TTY stdio, or on timeouts.
 #[cfg(unix)]
 pub fn probe_terminal_palette() -> Option<TerminalPalette> {
     use std::io::Write;
@@ -288,11 +325,21 @@ pub fn probe_terminal_palette() -> Option<TerminalPalette> {
     let colorterm = std::env::var("COLORTERM").ok();
     let term_program = std::env::var("TERM_PROGRAM").ok();
     let wt_session = std::env::var("WT_SESSION").ok();
+    let tmux = std::env::var("TMUX").ok();
+    let sty = std::env::var("STY").ok();
+    let zellij = std::env::var("ZELLIJ")
+        .ok()
+        .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok());
     if !env_supports_truecolor(
         term.as_deref(),
         colorterm.as_deref(),
         term_program.as_deref(),
         wt_session.as_deref(),
+    ) || env_in_multiplexer(
+        term.as_deref(),
+        tmux.as_deref(),
+        sty.as_deref(),
+        zellij.as_deref(),
     ) {
         return None;
     }
@@ -316,18 +363,21 @@ pub fn probe_terminal_palette() -> Option<TerminalPalette> {
     }
 
     const MAX_BUF: usize = 4096;
-    let deadline = Instant::now() + Duration::from_millis(150);
+    const PROBE_TIMEOUT_MS: u64 = 200;
+    let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
     let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 512];
+    let mut saw_da1 = false;
 
     while buf.len() < MAX_BUF {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let remaining_ms = deadline.saturating_duration_since(now).as_millis() as i32;
-        let cap_ms = if buf.is_empty() { 80 } else { 40 };
-        let timeout_ms = remaining_ms.min(cap_ms).max(1);
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let timeout_ms = remaining_ms.max(1);
 
         let mut pfd = libc::pollfd {
             fd: libc::STDIN_FILENO,
@@ -343,16 +393,19 @@ pub fn probe_terminal_palette() -> Option<TerminalPalette> {
             break;
         }
         if ready == 0 {
-            break;
+            if Instant::now() >= deadline {
+                break;
+            }
+            continue;
         }
         if (pfd.revents & libc::POLLIN) == 0 {
             break;
         }
 
-        let space = MAX_BUF - buf.len();
-        let to_read = space.min(chunk.len());
-        // SAFETY: `chunk[..to_read]` is valid writable stack memory of length `to_read`.
-        let n = unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), to_read) };
+        // Read one byte at a time so we stop on DA1's final `c` without swallowing trailing keys.
+        let mut byte = 0u8;
+        // SAFETY: `byte` is valid writable 1-byte stack memory.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, (&mut byte as *mut u8).cast(), 1) };
         if n < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -362,10 +415,17 @@ pub fn probe_terminal_palette() -> Option<TerminalPalette> {
         if n == 0 {
             break;
         }
-        buf.extend_from_slice(&chunk[..n as usize]);
-        let (_, saw_da1) = parse_osc_palette_responses(&buf);
-        if saw_da1 {
+        buf.push(byte);
+        if ends_with_da1(&buf) {
+            saw_da1 = true;
             break;
+        }
+    }
+
+    if !saw_da1 {
+        // SAFETY: `tcflush` only operates on the open tty stdin file descriptor.
+        unsafe {
+            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
         }
     }
 
@@ -508,5 +568,61 @@ mod tests {
             None
         ));
         assert!(!env_supports_truecolor(None, None, None, None));
+    }
+
+    #[test]
+    fn env_in_multiplexer_detects_tmux_screen_and_zellij() {
+        assert!(env_in_multiplexer(
+            Some("xterm-256color"),
+            Some("/tmp/tmux-1000/default,123,0"),
+            None,
+            None
+        ));
+        assert!(env_in_multiplexer(
+            Some("xterm-256color"),
+            None,
+            Some("1234.pts-0"),
+            None
+        ));
+        assert!(env_in_multiplexer(
+            Some("xterm-256color"),
+            None,
+            None,
+            Some("0")
+        ));
+        assert!(env_in_multiplexer(Some("tmux-256color"), None, None, None));
+        assert!(env_in_multiplexer(
+            Some("SCREEN-256color"),
+            None,
+            None,
+            None
+        ));
+        assert!(!env_in_multiplexer(
+            Some("foot"),
+            Some("  "),
+            None,
+            Some("")
+        ));
+        assert!(!env_in_multiplexer(Some("rio"), None, None, None));
+        assert!(!env_in_multiplexer(
+            Some("xterm-256color"),
+            None,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn ends_with_da1_matches_only_complete_trailing_da1() {
+        assert!(ends_with_da1(b"\x1b[?62;22c"));
+        assert!(ends_with_da1(b"\x1b[?c"));
+        assert!(ends_with_da1(b"\x1b]10;rgb:11/22/33\x07\x1b[?1;2c"));
+
+        assert!(!ends_with_da1(b""));
+        assert!(!ends_with_da1(b"c"));
+        assert!(!ends_with_da1(b"\x1b[?62;22"));
+        assert!(!ends_with_da1(b"\x1b]10;rgb:11/22/cc"));
+        assert!(!ends_with_da1(b"\x1b]10;1c"));
+        assert!(!ends_with_da1(b"\x1b[?62;22cq"));
     }
 }
