@@ -334,40 +334,89 @@ pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<
 enum AppEvent {
     Input(Event),
     InputError(io::Error),
+    #[cfg(unix)]
+    InputClosed,
     Telemetry,
     ThemeSignal,
 }
 
 #[cfg(unix)]
 static WINCH_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(unix)]
+static WINCH_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+#[inline]
+fn errno_ptr() -> Option<*mut libc::c_int> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "emscripten",
+        target_os = "dragonfly",
+        target_os = "hurd",
+        target_os = "redox"
+    ))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::__errno_location() });
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::__error() });
+    #[cfg(any(
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx"
+    ))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::__errno() });
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::___errno() });
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "emscripten",
+        target_os = "dragonfly",
+        target_os = "hurd",
+        target_os = "redox",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    None
+}
 
 #[cfg(unix)]
 extern "C" fn handle_sigwinch(_: libc::c_int) {
-    let fd = WINCH_PIPE_WR.load(std::sync::atomic::Ordering::Acquire);
-    if fd < 0 {
-        return;
+    // Pair `SeqCst` increment/load with `Drop`'s `SeqCst` store(-1)/load so `Drop` never closes
+    // the wake pipe while any thread's `SIGWINCH` handler is still about to `write(2)` it.
+    WINCH_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let fd = WINCH_PIPE_WR.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let ep = errno_ptr();
+        // SAFETY: `errno_ptr()` returns the calling thread's valid errno slot when `Some`.
+        let saved_errno = ep.map(|p| unsafe { *p });
+        let byte = b'R';
+        // SAFETY: `write(2)` is async-signal-safe and `fd` remains open until `WINCH_IN_FLIGHT` drops to 0.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+        if let (Some(p), Some(err)) = (ep, saved_errno) {
+            // SAFETY: restores the calling thread's errno saved before `write(2)`.
+            unsafe {
+                *p = err;
+            }
+        }
     }
-    #[cfg(target_os = "linux")]
-    // SAFETY: `__errno_location()` returns the calling thread's errno slot.
-    let saved_errno = unsafe { *libc::__errno_location() };
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    // SAFETY: `__error()` returns the calling thread's errno slot.
-    let saved_errno = unsafe { *libc::__error() };
-    let byte = b'R';
-    // SAFETY: `write(2)` is async-signal-safe and `fd` is an open non-blocking pipe write end.
-    unsafe {
-        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
-    }
-    #[cfg(target_os = "linux")]
-    // SAFETY: restores the calling thread's errno saved before `write(2)`.
-    unsafe {
-        *libc::__errno_location() = saved_errno;
-    }
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    // SAFETY: restores the calling thread's errno saved before `write(2)`.
-    unsafe {
-        *libc::__error() = saved_errno;
-    }
+    WINCH_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(unix)]
@@ -471,6 +520,11 @@ fn poll_input_loop(
         },
     ];
     let mut wake_buf = [0u8; 64];
+    // Deliver any events crossterm already buffered during the `event::poll(Duration::ZERO)`
+    // init call in `InputReaderGuard::spawn`; the raw tty fd will not report POLLIN for them.
+    if !drain_ready_events(&tx) {
+        return;
+    }
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         pfds[0].revents = 0;
         pfds[1].revents = 0;
@@ -510,12 +564,11 @@ fn poll_input_loop(
                 return;
             }
         }
-        if pfds[0].revents & libc::POLLIN != 0 && !drain_ready_events(&tx) {
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            let _ = tx.send(AppEvent::InputClosed);
             return;
         }
-        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-            && pfds[0].revents & libc::POLLIN == 0
-        {
+        if pfds[0].revents & libc::POLLIN != 0 && !drain_ready_events(&tx) {
             return;
         }
     }
@@ -556,13 +609,13 @@ impl InputReaderGuard {
             unsafe {
                 libc::sigemptyset(&mut sa.sa_mask);
             }
-            WINCH_PIPE_WR.store(wake_wr, std::sync::atomic::Ordering::Release);
+            WINCH_PIPE_WR.store(wake_wr, std::sync::atomic::Ordering::SeqCst);
             // SAFETY: `sa` and `old_sa` are valid `sigaction` structs for `SIGWINCH`.
             let old_sigwinch = if unsafe { libc::sigaction(libc::SIGWINCH, &sa, &mut old_sa) } == 0
             {
                 Some(old_sa)
             } else {
-                WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::Release);
+                WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
                 None
             };
             let spawn_res = std::thread::Builder::new()
@@ -583,8 +636,11 @@ impl InputReaderGuard {
                             libc::sigaction(libc::SIGWINCH, &prev, std::ptr::null_mut());
                         }
                     }
-                    WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::Release);
-                    // SAFETY: closes both owned pipe fds on spawn failure.
+                    WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
+                    while WINCH_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                        std::hint::spin_loop();
+                    }
+                    // SAFETY: closes both owned pipe fds after any in-flight handler exits.
                     unsafe {
                         libc::close(wake_wr);
                         libc::close(wake_rd);
@@ -639,7 +695,10 @@ impl Drop for InputReaderGuard {
                     libc::sigaction(libc::SIGWINCH, &prev, std::ptr::null_mut());
                 }
             }
-            WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::Release);
+            WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
+            while WINCH_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+            }
             let byte = b'Q';
             // SAFETY: `wake_wr` stays open until after `join` finishes below.
             unsafe {
@@ -962,6 +1021,8 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                     break 'events;
                 }
                 AppEvent::Input(_) | AppEvent::Telemetry | AppEvent::ThemeSignal => {}
+                #[cfg(unix)]
+                AppEvent::InputClosed => break 'main,
                 AppEvent::InputError(err) => return Err(err.into()),
             }
             next_ev = event_rx.try_recv().ok();
