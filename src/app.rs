@@ -447,8 +447,42 @@ fn create_wake_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
 }
 
 #[cfg(unix)]
-fn drain_ready_events(tx: &std::sync::mpsc::Sender<AppEvent>) -> bool {
+fn tty_hung_up(fd: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
     loop {
+        // SAFETY: `pfd` is a valid initialized `pollfd` pointing at an open fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return rc > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+    }
+}
+
+#[cfg(unix)]
+fn open_tty_fd() -> (Option<std::fs::File>, Option<libc::c_int>) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `isatty(STDIN_FILENO)` only queries the stdin fd without transferring ownership.
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        (None, Some(libc::STDIN_FILENO))
+    } else {
+        let file = std::fs::OpenOptions::new().read(true).open("/dev/tty").ok();
+        let fd = file.as_ref().map(AsRawFd::as_raw_fd);
+        (file, fd)
+    }
+}
+
+#[cfg(unix)]
+fn drain_ready_events(tx: &std::sync::mpsc::Sender<AppEvent>, tty_fd: Option<libc::c_int>) -> bool {
+    loop {
+        if tty_fd.is_some_and(tty_hung_up) {
+            let _ = tx.send(AppEvent::InputClosed);
+            return false;
+        }
         match event::poll(Duration::ZERO) {
             Ok(true) => match event::read() {
                 Ok(ev) => {
@@ -475,25 +509,14 @@ fn poll_input_loop(
     tx: std::sync::mpsc::Sender<AppEvent>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     wake_rd: libc::c_int,
+    _tty_file: Option<std::fs::File>,
+    tty_fd: Option<libc::c_int>,
 ) {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `isatty(STDIN_FILENO)` only queries the stdin fd without transferring ownership.
-    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
-    let tty_file = if stdin_is_tty {
-        None
-    } else {
-        std::fs::OpenOptions::new().read(true).open("/dev/tty").ok()
-    };
-    let tty_fd = if stdin_is_tty {
-        Some(libc::STDIN_FILENO)
-    } else {
-        tty_file.as_ref().map(AsRawFd::as_raw_fd)
-    };
     let Some(tty_fd) = tty_fd else {
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
             match event::poll(Duration::from_millis(250)) {
                 Ok(true) => {
-                    if !drain_ready_events(&tx) {
+                    if !drain_ready_events(&tx, None) {
                         return;
                     }
                 }
@@ -522,7 +545,7 @@ fn poll_input_loop(
     let mut wake_buf = [0u8; 64];
     // Deliver any events crossterm already buffered during the `event::poll(Duration::ZERO)`
     // init call in `InputReaderGuard::spawn`; the raw tty fd will not report POLLIN for them.
-    if !drain_ready_events(&tx) {
+    if !drain_ready_events(&tx, Some(tty_fd)) {
         return;
     }
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -568,7 +591,7 @@ fn poll_input_loop(
             let _ = tx.send(AppEvent::InputClosed);
             return;
         }
-        if pfds[0].revents & libc::POLLIN != 0 && !drain_ready_events(&tx) {
+        if pfds[0].revents & libc::POLLIN != 0 && !drain_ready_events(&tx, Some(tty_fd)) {
             return;
         }
     }
@@ -594,6 +617,17 @@ impl InputReaderGuard {
 
         #[cfg(unix)]
         {
+            let (tty_file, tty_fd) = open_tty_fd();
+            if tty_fd.is_some_and(tty_hung_up) {
+                let _ = tx.send(AppEvent::InputClosed);
+                return Ok(Self {
+                    stop,
+                    join: None,
+                    wake_rd: -1,
+                    wake_wr: -1,
+                    old_sigwinch: None,
+                });
+            }
             // Force crossterm's lazy EventSource (and its SIGWINCH hook) to initialize before
             // installing our self-pipe handler so ours stays active and restores cleanly on drop.
             let _ = event::poll(Duration::ZERO);
@@ -620,7 +654,7 @@ impl InputReaderGuard {
             };
             let spawn_res = std::thread::Builder::new()
                 .name("tach-input".to_string())
-                .spawn(move || poll_input_loop(tx, stop_bg, wake_rd));
+                .spawn(move || poll_input_loop(tx, stop_bg, wake_rd, tty_file, tty_fd));
             match spawn_res {
                 Ok(join) => Ok(Self {
                     stop,
@@ -699,10 +733,12 @@ impl Drop for InputReaderGuard {
             while WINCH_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 std::hint::spin_loop();
             }
-            let byte = b'Q';
-            // SAFETY: `wake_wr` stays open until after `join` finishes below.
-            unsafe {
-                let _ = libc::write(self.wake_wr, (&byte as *const u8).cast(), 1);
+            if self.wake_wr >= 0 {
+                let byte = b'Q';
+                // SAFETY: `wake_wr` stays open until after `join` finishes below.
+                unsafe {
+                    let _ = libc::write(self.wake_wr, (&byte as *const u8).cast(), 1);
+                }
             }
         }
         if let Some(join) = self.join.take() {
@@ -711,8 +747,12 @@ impl Drop for InputReaderGuard {
         #[cfg(unix)]
         // SAFETY: `tach-input` has exited and `SIGWINCH` is restored, so both fds are unreferenced.
         unsafe {
-            libc::close(self.wake_wr);
-            libc::close(self.wake_rd);
+            if self.wake_wr >= 0 {
+                libc::close(self.wake_wr);
+            }
+            if self.wake_rd >= 0 {
+                libc::close(self.wake_rd);
+            }
         }
     }
 }
@@ -2949,5 +2989,21 @@ mod tests {
             ),
             Some(Duration::from_millis(45))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tty_hung_up_detects_closed_pipe_peer() {
+        let (rd, wr) = create_wake_pipe().expect("pipe");
+        assert!(!tty_hung_up(rd));
+        // SAFETY: closes the owned write end of the test pipe.
+        unsafe {
+            libc::close(wr);
+        }
+        assert!(tty_hung_up(rd));
+        // SAFETY: closes the owned read end of the test pipe.
+        unsafe {
+            libc::close(rd);
+        }
     }
 }
