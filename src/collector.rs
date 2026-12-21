@@ -79,7 +79,7 @@ pub enum InspectedEnv {
 /// Immutable telemetry state published atomically to the UI thread on each sample tick.
 #[derive(Debug)]
 pub struct TelemetryState {
-    pub static_hw: StaticHardware,
+    pub static_hw: Arc<StaticHardware>,
     pub snapshot: LiveSnapshot,
     pub history: TelemetryHistory,
     pub scroll: GraphScroll,
@@ -121,10 +121,37 @@ impl CollectorHandle {
         include_fuse: bool,
         include_loopback: bool,
     ) -> Self {
-        let static_hw = StaticHardware::detect();
+        Self::spawn_inner(interval, history_len, include_fuse, include_loopback, None)
+    }
+
+    /// Spawns the background collector thread, calling `wakeup` after each published state update.
+    pub fn spawn_with_wakeup(
+        interval: Duration,
+        history_len: usize,
+        include_fuse: bool,
+        include_loopback: bool,
+        wakeup: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::spawn_inner(
+            interval,
+            history_len,
+            include_fuse,
+            include_loopback,
+            Some(Arc::new(wakeup)),
+        )
+    }
+
+    fn spawn_inner(
+        interval: Duration,
+        history_len: usize,
+        include_fuse: bool,
+        include_loopback: bool,
+        wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let static_hw = Arc::new(StaticHardware::detect());
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let static_hw_bg = static_hw;
+        let static_hw_bg = Arc::clone(&static_hw);
 
         let join = thread::Builder::new()
             .name("tach-collector".to_string())
@@ -158,7 +185,7 @@ impl CollectorHandle {
                 let shared = Arc::new(Mutex::new(Arc::clone(&initial_state)));
                 let _ = ready_tx.send(Arc::clone(&shared));
 
-                collector_loop(collector, initial_state, shared, rx, interval);
+                collector_loop(collector, initial_state, shared, rx, interval, wakeup);
             })
             .expect("failed to spawn tach-collector thread");
 
@@ -199,8 +226,9 @@ fn collector_loop(
     shared: Arc<Mutex<Arc<TelemetryState>>>,
     rx: Receiver<CollectorCommand>,
     mut interval: Duration,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    let static_hw = initial.static_hw.clone();
+    let static_hw = Arc::clone(&initial.static_hw);
     let mut history = initial.history.clone();
     let mut last_snapshot = initial.snapshot.clone();
     let mut sample_count = initial.sample_count;
@@ -224,12 +252,6 @@ fn collector_loop(
         } else {
             interval
         };
-        let wait = if paused {
-            Duration::from_millis(120)
-        } else {
-            target.saturating_sub(last_sample_at.elapsed())
-        };
-
         let multi_gpu = last_snapshot
             .gpus
             .as_deref()
@@ -238,7 +260,13 @@ fn collector_loop(
 
         let mut force = false;
         let mut state_changed = false;
-        match rx.recv_timeout(wait) {
+        let recv_res = if paused {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            let wait = target.saturating_sub(last_sample_at.elapsed());
+            rx.recv_timeout(wait)
+        };
+        match recv_res {
             Ok(cmd) => {
                 if handle_cmd(
                     cmd,
@@ -301,6 +329,7 @@ fn collector_loop(
                 &inspected_history,
                 env_target,
                 inspected_env.clone(),
+                wakeup.as_deref(),
             );
         }
 
@@ -374,7 +403,7 @@ fn collector_loop(
         sample_count = sample_count.saturating_add(1);
 
         let next = Arc::new(TelemetryState {
-            static_hw: static_hw.clone(),
+            static_hw: Arc::clone(&static_hw),
             snapshot: merged,
             history: history.clone(),
             scroll,
@@ -388,8 +417,13 @@ fn collector_loop(
             inspected_env_target: env_target,
             inspected_env: inspected_env.clone(),
         });
-        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = next;
+        {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = next;
+        }
+        if let Some(ref wake) = wakeup {
+            wake();
+        }
     }
 }
 
@@ -512,7 +546,7 @@ fn handle_cmd(
 #[allow(clippy::too_many_arguments)]
 fn publish_state(
     shared: &Arc<Mutex<Arc<TelemetryState>>>,
-    static_hw: &StaticHardware,
+    static_hw: &Arc<StaticHardware>,
     snapshot: &LiveSnapshot,
     history: &TelemetryHistory,
     scroll: GraphScroll,
@@ -525,9 +559,10 @@ fn publish_state(
     inspected_history: &InspectedHistory,
     inspected_env_target: Option<(u32, u64)>,
     inspected_env: InspectedEnv,
+    wakeup: Option<&(dyn Fn() + Send + Sync)>,
 ) {
     let next = Arc::new(TelemetryState {
-        static_hw: static_hw.clone(),
+        static_hw: Arc::clone(static_hw),
         snapshot: snapshot.clone(),
         history: history.clone(),
         scroll,
@@ -541,7 +576,12 @@ fn publish_state(
         inspected_env_target,
         inspected_env,
     });
-    *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    {
+        *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+    if let Some(wake) = wakeup {
+        wake();
+    }
 }
 
 fn merge_snapshot(prev: &LiveSnapshot, mut fresh: LiveSnapshot) -> LiveSnapshot {

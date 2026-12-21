@@ -1804,7 +1804,7 @@ mod tests {
         let mut snap = retch_sysinfo::LiveSnapshot::default();
         snap.gpus = Some(vec![mk_gpu_with_procs(0, vec![])]);
         let state = TelemetryState {
-            static_hw: retch_sysinfo::StaticHardware::default(),
+            static_hw: std::sync::Arc::new(retch_sysinfo::StaticHardware::default()),
             snapshot: snap,
             history: crate::history::TelemetryHistory::new(30),
             scroll: crate::history::GraphScroll::new(std::time::Duration::from_secs(1)),
