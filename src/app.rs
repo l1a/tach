@@ -338,6 +338,326 @@ enum AppEvent {
     ThemeSignal,
 }
 
+#[cfg(unix)]
+static WINCH_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn handle_sigwinch(_: libc::c_int) {
+    let fd = WINCH_PIPE_WR.load(std::sync::atomic::Ordering::Acquire);
+    if fd < 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location()` returns the calling thread's errno slot.
+    let saved_errno = unsafe { *libc::__errno_location() };
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: `__error()` returns the calling thread's errno slot.
+    let saved_errno = unsafe { *libc::__error() };
+    let byte = b'R';
+    // SAFETY: `write(2)` is async-signal-safe and `fd` is an open non-blocking pipe write end.
+    unsafe {
+        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: restores the calling thread's errno saved before `write(2)`.
+    unsafe {
+        *libc::__errno_location() = saved_errno;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: restores the calling thread's errno saved before `write(2)`.
+    unsafe {
+        *libc::__error() = saved_errno;
+    }
+}
+
+#[cfg(unix)]
+fn set_cloexec_nonblock(fd: libc::c_int) {
+    // SAFETY: `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)` operate on a valid owned pipe fd.
+    unsafe {
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+        }
+        let fl_flags = libc::fcntl(fd, libc::F_GETFL);
+        if fl_flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_wake_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a writable 2-element `c_int` array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set_cloexec_nonblock(fds[0]);
+    set_cloexec_nonblock(fds[1]);
+    Ok((fds[0], fds[1]))
+}
+
+#[cfg(unix)]
+fn drain_ready_events(tx: &std::sync::mpsc::Sender<AppEvent>) -> bool {
+    loop {
+        match event::poll(Duration::ZERO) {
+            Ok(true) => match event::read() {
+                Ok(ev) => {
+                    if tx.send(AppEvent::Input(ev)).is_err() {
+                        return false;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::InputError(err));
+                    return false;
+                }
+            },
+            Ok(false) => return true,
+            Err(err) => {
+                let _ = tx.send(AppEvent::InputError(err));
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn poll_input_loop(
+    tx: std::sync::mpsc::Sender<AppEvent>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    wake_rd: libc::c_int,
+) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `isatty(STDIN_FILENO)` only queries the stdin fd without transferring ownership.
+    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    let tty_file = if stdin_is_tty {
+        None
+    } else {
+        std::fs::OpenOptions::new().read(true).open("/dev/tty").ok()
+    };
+    let tty_fd = if stdin_is_tty {
+        Some(libc::STDIN_FILENO)
+    } else {
+        tty_file.as_ref().map(AsRawFd::as_raw_fd)
+    };
+    let Some(tty_fd) = tty_fd else {
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            match event::poll(Duration::from_millis(250)) {
+                Ok(true) => {
+                    if !drain_ready_events(&tx) {
+                        return;
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = tx.send(AppEvent::InputError(err));
+                    return;
+                }
+            }
+        }
+        return;
+    };
+
+    let mut pfds = [
+        libc::pollfd {
+            fd: tty_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut wake_buf = [0u8; 64];
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: `pfds` points to 2 initialized `pollfd` entries with valid open fds.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = tx.send(AppEvent::InputError(io::Error::last_os_error()));
+            return;
+        }
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if pfds[1].revents & libc::POLLIN != 0 {
+            let mut saw_resize = false;
+            loop {
+                // SAFETY: `wake_rd` is an open non-blocking pipe read end and `wake_buf` is writable.
+                let n =
+                    unsafe { libc::read(wake_rd, wake_buf.as_mut_ptr().cast(), wake_buf.len()) };
+                if n > 0 {
+                    if wake_buf[..n as usize].contains(&b'R') {
+                        saw_resize = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if saw_resize
+                && let Ok((w, h)) = crossterm::terminal::size()
+                && tx.send(AppEvent::Input(Event::Resize(w, h))).is_err()
+            {
+                return;
+            }
+        }
+        if pfds[0].revents & libc::POLLIN != 0 && !drain_ready_events(&tx) {
+            return;
+        }
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+            && pfds[0].revents & libc::POLLIN == 0
+        {
+            return;
+        }
+    }
+}
+
+/// RAII guard owning the terminal input reader thread so it stops and joins before
+/// [`TerminalGuard`] restores raw mode and leaves the alternate screen.
+struct InputReaderGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    wake_rd: libc::c_int,
+    #[cfg(unix)]
+    wake_wr: libc::c_int,
+    #[cfg(unix)]
+    old_sigwinch: Option<libc::sigaction>,
+}
+
+impl InputReaderGuard {
+    fn spawn(tx: std::sync::mpsc::Sender<AppEvent>) -> Result<Self> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        #[cfg(unix)]
+        {
+            // Force crossterm's lazy EventSource (and its SIGWINCH hook) to initialize before
+            // installing our self-pipe handler so ours stays active and restores cleanly on drop.
+            let _ = event::poll(Duration::ZERO);
+            let (wake_rd, wake_wr) = create_wake_pipe()?;
+            // SAFETY: `libc::sigaction` is a plain C struct where zero-initialization is valid
+            // before populating `sa_sigaction`, `sa_flags`, and `sa_mask`.
+            let mut old_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: same as above.
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = handle_sigwinch as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            // SAFETY: `sa.sa_mask` is a valid `sigset_t` field inside `sa`.
+            unsafe {
+                libc::sigemptyset(&mut sa.sa_mask);
+            }
+            WINCH_PIPE_WR.store(wake_wr, std::sync::atomic::Ordering::Release);
+            // SAFETY: `sa` and `old_sa` are valid `sigaction` structs for `SIGWINCH`.
+            let old_sigwinch = if unsafe { libc::sigaction(libc::SIGWINCH, &sa, &mut old_sa) } == 0
+            {
+                Some(old_sa)
+            } else {
+                WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::Release);
+                None
+            };
+            let spawn_res = std::thread::Builder::new()
+                .name("tach-input".to_string())
+                .spawn(move || poll_input_loop(tx, stop_bg, wake_rd));
+            match spawn_res {
+                Ok(join) => Ok(Self {
+                    stop,
+                    join: Some(join),
+                    wake_rd,
+                    wake_wr,
+                    old_sigwinch,
+                }),
+                Err(err) => {
+                    if let Some(prev) = old_sigwinch {
+                        // SAFETY: restores the previous `SIGWINCH` handler saved above.
+                        unsafe {
+                            libc::sigaction(libc::SIGWINCH, &prev, std::ptr::null_mut());
+                        }
+                    }
+                    WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::Release);
+                    // SAFETY: closes both owned pipe fds on spawn failure.
+                    unsafe {
+                        libc::close(wake_wr);
+                        libc::close(wake_rd);
+                    }
+                    Err(err.into())
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let join = std::thread::Builder::new()
+                .name("tach-input".to_string())
+                .spawn(move || {
+                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        match event::poll(Duration::from_millis(250)) {
+                            Ok(true) => match event::read() {
+                                Ok(ev) => {
+                                    if tx.send(AppEvent::Input(ev)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(AppEvent::InputError(err));
+                                    break;
+                                }
+                            },
+                            Ok(false) => {}
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::InputError(err));
+                                break;
+                            }
+                        }
+                    }
+                })?;
+            Ok(Self {
+                stop,
+                join: Some(join),
+            })
+        }
+    }
+}
+
+impl Drop for InputReaderGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(unix)]
+        {
+            if let Some(prev) = self.old_sigwinch.take() {
+                // SAFETY: restores the previous `SIGWINCH` handler saved in `spawn`.
+                unsafe {
+                    libc::sigaction(libc::SIGWINCH, &prev, std::ptr::null_mut());
+                }
+            }
+            WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::Release);
+            let byte = b'Q';
+            // SAFETY: `wake_wr` stays open until after `join` finishes below.
+            unsafe {
+                let _ = libc::write(self.wake_wr, (&byte as *const u8).cast(), 1);
+            }
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        #[cfg(unix)]
+        // SAFETY: `tach-input` has exited and `SIGWINCH` is restored, so both fds are unreferenced.
+        unsafe {
+            libc::close(self.wake_wr);
+            libc::close(self.wake_rd);
+        }
+    }
+}
+
 /// Computes the steady-state braille wave redraw interval from actual horizontal dot velocity.
 ///
 /// Keeps scale transitions snappy at `50 ms` and clamps steady scrolling to `50..=125 ms`.
@@ -470,25 +790,10 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     );
     collector.send(CollectorCommand::SetActiveTab(ui.active_tab));
 
-    // Start blocking terminal input reading only after palette probing and mouse capture setup
-    // so OSC 4/10/11 replies never race with crossterm event reading.
-    std::thread::Builder::new()
-        .name("tach-input".to_string())
-        .spawn(move || {
-            loop {
-                match event::read() {
-                    Ok(ev) => {
-                        if event_tx.send(AppEvent::Input(ev)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = event_tx.send(AppEvent::InputError(err));
-                        break;
-                    }
-                }
-            }
-        })?;
+    // Start terminal input reading only after palette probing and mouse capture setup
+    // so OSC 4/10/11 replies never race with crossterm event reading. Declared after `_guard`
+    // so the reader stops and joins before raw mode and the alternate screen are restored.
+    let input_guard = InputReaderGuard::spawn(event_tx)?;
 
     let mut last_state: Option<Arc<TelemetryState>> = None;
     let mut term_cols = terminal.size().map(|s| s.width).unwrap_or(160);
@@ -663,6 +968,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         }
     }
 
+    drop(input_guard);
     Ok(())
 }
 
