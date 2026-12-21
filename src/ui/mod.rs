@@ -380,6 +380,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use retch_sysinfo::{LiveCollector, LiveMask, StaticHardware};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn sample_state() -> TelemetryState {
@@ -389,7 +390,7 @@ mod tests {
         let mut history = TelemetryHistory::new(60);
         record_history(&mut history, &snap);
         TelemetryState {
-            static_hw: StaticHardware::detect(),
+            static_hw: Arc::new(StaticHardware::detect()),
             snapshot: snap,
             history,
             scroll: crate::history::GraphScroll::new(Duration::from_secs(1)),
@@ -751,17 +752,17 @@ mod tests {
         };
 
         // Homogeneous / non-hybrid CPUs (`None` or zero counts) omit `topo P:`.
-        state.static_hw.cpu_topology.p_cores = None;
-        state.static_hw.cpu_topology.e_cores = None;
+        Arc::make_mut(&mut state.static_hw).cpu_topology.p_cores = None;
+        Arc::make_mut(&mut state.static_hw).cpu_topology.e_cores = None;
         assert!(!render_cpu(&mut terminal, &state).contains("topo P:"));
 
-        state.static_hw.cpu_topology.p_cores = Some(8);
-        state.static_hw.cpu_topology.e_cores = Some(0);
+        Arc::make_mut(&mut state.static_hw).cpu_topology.p_cores = Some(8);
+        Arc::make_mut(&mut state.static_hw).cpu_topology.e_cores = Some(0);
         assert!(!render_cpu(&mut terminal, &state).contains("topo P:"));
 
         // Hybrid CPUs with both P and E cores show `topo P:<p> E:<e>`.
-        state.static_hw.cpu_topology.p_cores = Some(6);
-        state.static_hw.cpu_topology.e_cores = Some(8);
+        Arc::make_mut(&mut state.static_hw).cpu_topology.p_cores = Some(6);
+        Arc::make_mut(&mut state.static_hw).cpu_topology.e_cores = Some(8);
         assert!(render_cpu(&mut terminal, &state).contains("topo P:6 E:8"));
     }
 
@@ -935,7 +936,7 @@ mod tests {
 
         // Static-only NPU fallback shows `no live counter` and device name.
         state.snapshot.npus = Some(Vec::new());
-        state.static_hw.npus = vec!["Static NPU".to_string()];
+        Arc::make_mut(&mut state.static_hw).npus = vec!["Static NPU".to_string()];
         terminal
             .draw(|frame| {
                 let area = frame.area();
@@ -1316,7 +1317,7 @@ mod tests {
     #[test]
     fn gpu_views_keep_engines_visible_and_avoid_empty_dashes() {
         let mut state = sample_state();
-        state.static_hw.gpus.clear();
+        Arc::make_mut(&mut state.static_hw).gpus.clear();
         let mut active_gpu = retch_sysinfo::GpuLiveSnapshot::default();
         active_gpu.name = "Intel Iris Xe".to_string();
         active_gpu.card_id = Some("card1".to_string());
@@ -1427,7 +1428,7 @@ mod tests {
         let mut igpu_info = retch_sysinfo::GpuInfo::default();
         igpu_info.name = "Intel Iris Xe".to_string();
         igpu_info.gpu_type = Some("Integrated".to_string());
-        state.static_hw.gpus = vec![igpu_info];
+        Arc::make_mut(&mut state.static_hw).gpus = vec![igpu_info];
         let mut igpu = retch_sysinfo::GpuLiveSnapshot::default();
         igpu.name = "Intel Iris Xe".to_string();
         igpu.card_id = Some("card1".to_string());
@@ -1543,7 +1544,7 @@ mod tests {
         gpu_info.cores = Some(18);
         gpu_info.clock_mhz = Some(1380);
         gpu_info.gpu_type = Some("Integrated".to_string());
-        state.static_hw.gpus = vec![gpu_info];
+        Arc::make_mut(&mut state.static_hw).gpus = vec![gpu_info];
 
         let mut eng_ren = retch_sysinfo::GpuEngineSnapshot::default();
         eng_ren.name = "Renderer".to_string();
@@ -2961,7 +2962,7 @@ mod tests {
     fn gpu_processes_table_and_process_inspector_gpu_card_render_cleanly() {
         let mut state = sample_state();
         state.snapshot.npus = None;
-        state.static_hw.npus.clear();
+        Arc::make_mut(&mut state.static_hw).npus.clear();
         state.snapshot.battery = None;
         let procs: Vec<retch_sysinfo::ProcessSnapshot> = vec![
             serde_json::from_value(serde_json::json!({
@@ -3398,7 +3399,7 @@ mod tests {
         let mut igpu_info = retch_sysinfo::GpuInfo::default();
         igpu_info.name = "Integrated GPU".to_string();
         igpu_info.gpu_type = Some("Integrated".to_string());
-        state.static_hw.gpus = vec![dgpu_info, igpu_info];
+        Arc::make_mut(&mut state.static_hw).gpus = vec![dgpu_info, igpu_info];
 
         // 1. Suspended Integrated GPU shows `[suspended]` (not `[D3cold]`) on Overview and GPU tab;
         //    suspended Discrete GPU shows `[D3cold]` on GPU tab.
@@ -3613,8 +3614,8 @@ mod tests {
     #[test]
     fn psi_renders_unclipped_and_high_contrast_at_80_cols_in_none_theme() {
         let mut state = sample_state();
-        state.static_hw.cpu_topology.p_cores = Some(8);
-        state.static_hw.cpu_topology.e_cores = Some(8);
+        Arc::make_mut(&mut state.static_hw).cpu_topology.p_cores = Some(8);
+        Arc::make_mut(&mut state.static_hw).cpu_topology.e_cores = Some(8);
         if let Some(ref mut cpu) = state.snapshot.cpu {
             cpu.avg_freq_mhz = Some(4250);
             cpu.context_switches_per_sec = Some(4321.0);
@@ -3770,7 +3771,7 @@ mod tests {
         let mut igpu_info = retch_sysinfo::GpuInfo::default();
         igpu_info.name = "Integrated GPU".to_string();
         igpu_info.gpu_type = Some("Integrated".to_string());
-        state.static_hw.gpus = vec![dgpu_info, igpu_info];
+        Arc::make_mut(&mut state.static_hw).gpus = vec![dgpu_info, igpu_info];
 
         // Active tick: card0 has VRAM + engine + util; card1 has 2 live processes.
         let mut eng = retch_sysinfo::GpuEngineSnapshot::default();
@@ -3872,7 +3873,7 @@ mod tests {
     fn help_modal_is_tab_and_mode_aware() {
         let mut state = sample_state();
         // Isolate host GPUs and processes so assertions are deterministic on any runner.
-        state.static_hw.gpus.clear();
+        Arc::make_mut(&mut state.static_hw).gpus.clear();
         state.snapshot.gpus = None;
         state.snapshot.processes = Some(vec![
             serde_json::from_value(serde_json::json!({

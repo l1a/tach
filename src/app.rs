@@ -331,6 +331,481 @@ pub fn run_headless(cfg: &AppConfig, jsonl: bool, count: Option<u64>) -> Result<
     Ok(())
 }
 
+enum AppEvent {
+    Input(Event),
+    InputError(io::Error),
+    #[cfg(unix)]
+    InputClosed,
+    Telemetry,
+    ThemeSignal,
+}
+
+#[cfg(unix)]
+static WINCH_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(unix)]
+static WINCH_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+#[inline]
+fn errno_ptr() -> Option<*mut libc::c_int> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "emscripten",
+        target_os = "dragonfly",
+        target_os = "hurd",
+        target_os = "redox"
+    ))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::__errno_location() });
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::__error() });
+    #[cfg(any(
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx"
+    ))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::__errno() });
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    // SAFETY: returns the calling thread's errno slot.
+    return Some(unsafe { libc::___errno() });
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "emscripten",
+        target_os = "dragonfly",
+        target_os = "hurd",
+        target_os = "redox",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    None
+}
+
+#[cfg(unix)]
+extern "C" fn handle_sigwinch(_: libc::c_int) {
+    // Pair `SeqCst` increment/load with `Drop`'s `SeqCst` store(-1)/load so `Drop` never closes
+    // the wake pipe while any thread's `SIGWINCH` handler is still about to `write(2)` it.
+    WINCH_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let fd = WINCH_PIPE_WR.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let ep = errno_ptr();
+        // SAFETY: `errno_ptr()` returns the calling thread's valid errno slot when `Some`.
+        let saved_errno = ep.map(|p| unsafe { *p });
+        let byte = b'R';
+        // SAFETY: `write(2)` is async-signal-safe and `fd` remains open until `WINCH_IN_FLIGHT` drops to 0.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+        if let (Some(p), Some(err)) = (ep, saved_errno) {
+            // SAFETY: restores the calling thread's errno saved before `write(2)`.
+            unsafe {
+                *p = err;
+            }
+        }
+    }
+    WINCH_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn set_cloexec_nonblock(fd: libc::c_int) {
+    // SAFETY: `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)` operate on a valid owned pipe fd.
+    unsafe {
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+        }
+        let fl_flags = libc::fcntl(fd, libc::F_GETFL);
+        if fl_flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_wake_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a writable 2-element `c_int` array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set_cloexec_nonblock(fds[0]);
+    set_cloexec_nonblock(fds[1]);
+    Ok((fds[0], fds[1]))
+}
+
+#[cfg(unix)]
+fn tty_hung_up(fd: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` is a valid initialized `pollfd` pointing at an open fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return rc > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+    }
+}
+
+#[cfg(unix)]
+fn open_tty_fd() -> (Option<std::fs::File>, Option<libc::c_int>) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `isatty(STDIN_FILENO)` only queries the stdin fd without transferring ownership.
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        (None, Some(libc::STDIN_FILENO))
+    } else {
+        let file = std::fs::OpenOptions::new().read(true).open("/dev/tty").ok();
+        let fd = file.as_ref().map(AsRawFd::as_raw_fd);
+        (file, fd)
+    }
+}
+
+#[cfg(unix)]
+fn drain_ready_events(tx: &std::sync::mpsc::Sender<AppEvent>, tty_fd: Option<libc::c_int>) -> bool {
+    loop {
+        if tty_fd.is_some_and(tty_hung_up) {
+            let _ = tx.send(AppEvent::InputClosed);
+            return false;
+        }
+        match event::poll(Duration::ZERO) {
+            Ok(true) => match event::read() {
+                Ok(ev) => {
+                    if tx.send(AppEvent::Input(ev)).is_err() {
+                        return false;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::InputError(err));
+                    return false;
+                }
+            },
+            Ok(false) => return true,
+            Err(err) => {
+                let _ = tx.send(AppEvent::InputError(err));
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn poll_input_loop(
+    tx: std::sync::mpsc::Sender<AppEvent>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    wake_rd: libc::c_int,
+    _tty_file: Option<std::fs::File>,
+    tty_fd: Option<libc::c_int>,
+) {
+    let Some(tty_fd) = tty_fd else {
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            match event::poll(Duration::from_millis(250)) {
+                Ok(true) => {
+                    if !drain_ready_events(&tx, None) {
+                        return;
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = tx.send(AppEvent::InputError(err));
+                    return;
+                }
+            }
+        }
+        return;
+    };
+
+    let mut pfds = [
+        libc::pollfd {
+            fd: tty_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut wake_buf = [0u8; 64];
+    // Deliver any events crossterm already buffered during the `event::poll(Duration::ZERO)`
+    // init call in `InputReaderGuard::spawn`; the raw tty fd will not report POLLIN for them.
+    if !drain_ready_events(&tx, Some(tty_fd)) {
+        return;
+    }
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: `pfds` points to 2 initialized `pollfd` entries with valid open fds.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = tx.send(AppEvent::InputError(io::Error::last_os_error()));
+            return;
+        }
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if pfds[1].revents & libc::POLLIN != 0 {
+            let mut saw_resize = false;
+            loop {
+                // SAFETY: `wake_rd` is an open non-blocking pipe read end and `wake_buf` is writable.
+                let n =
+                    unsafe { libc::read(wake_rd, wake_buf.as_mut_ptr().cast(), wake_buf.len()) };
+                if n > 0 {
+                    if wake_buf[..n as usize].contains(&b'R') {
+                        saw_resize = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if saw_resize
+                && let Ok((w, h)) = crossterm::terminal::size()
+                && tx.send(AppEvent::Input(Event::Resize(w, h))).is_err()
+            {
+                return;
+            }
+        }
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            let _ = tx.send(AppEvent::InputClosed);
+            return;
+        }
+        if pfds[0].revents & libc::POLLIN != 0 && !drain_ready_events(&tx, Some(tty_fd)) {
+            return;
+        }
+    }
+}
+
+/// RAII guard owning the terminal input reader thread so it stops and joins before
+/// [`TerminalGuard`] restores raw mode and leaves the alternate screen.
+struct InputReaderGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    wake_rd: libc::c_int,
+    #[cfg(unix)]
+    wake_wr: libc::c_int,
+    #[cfg(unix)]
+    old_sigwinch: Option<libc::sigaction>,
+}
+
+impl InputReaderGuard {
+    fn spawn(tx: std::sync::mpsc::Sender<AppEvent>) -> Result<Self> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        #[cfg(unix)]
+        {
+            let (tty_file, tty_fd) = open_tty_fd();
+            if tty_fd.is_some_and(tty_hung_up) {
+                let _ = tx.send(AppEvent::InputClosed);
+                return Ok(Self {
+                    stop,
+                    join: None,
+                    wake_rd: -1,
+                    wake_wr: -1,
+                    old_sigwinch: None,
+                });
+            }
+            // Force crossterm's lazy EventSource (and its SIGWINCH hook) to initialize before
+            // installing our self-pipe handler so ours stays active and restores cleanly on drop.
+            let _ = event::poll(Duration::ZERO);
+            let (wake_rd, wake_wr) = create_wake_pipe()?;
+            // SAFETY: `libc::sigaction` is a plain C struct where zero-initialization is valid
+            // before populating `sa_sigaction`, `sa_flags`, and `sa_mask`.
+            let mut old_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: same as above.
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = handle_sigwinch as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            // SAFETY: `sa.sa_mask` is a valid `sigset_t` field inside `sa`.
+            unsafe {
+                libc::sigemptyset(&mut sa.sa_mask);
+            }
+            WINCH_PIPE_WR.store(wake_wr, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: `sa` and `old_sa` are valid `sigaction` structs for `SIGWINCH`.
+            let old_sigwinch = if unsafe { libc::sigaction(libc::SIGWINCH, &sa, &mut old_sa) } == 0
+            {
+                Some(old_sa)
+            } else {
+                WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
+                None
+            };
+            let spawn_res = std::thread::Builder::new()
+                .name("tach-input".to_string())
+                .spawn(move || poll_input_loop(tx, stop_bg, wake_rd, tty_file, tty_fd));
+            match spawn_res {
+                Ok(join) => Ok(Self {
+                    stop,
+                    join: Some(join),
+                    wake_rd,
+                    wake_wr,
+                    old_sigwinch,
+                }),
+                Err(err) => {
+                    if let Some(prev) = old_sigwinch {
+                        // SAFETY: restores the previous `SIGWINCH` handler saved above.
+                        unsafe {
+                            libc::sigaction(libc::SIGWINCH, &prev, std::ptr::null_mut());
+                        }
+                    }
+                    WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
+                    while WINCH_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                        std::hint::spin_loop();
+                    }
+                    // SAFETY: closes both owned pipe fds after any in-flight handler exits.
+                    unsafe {
+                        libc::close(wake_wr);
+                        libc::close(wake_rd);
+                    }
+                    Err(err.into())
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let join = std::thread::Builder::new()
+                .name("tach-input".to_string())
+                .spawn(move || {
+                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        match event::poll(Duration::from_millis(250)) {
+                            Ok(true) => match event::read() {
+                                Ok(ev) => {
+                                    if tx.send(AppEvent::Input(ev)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(AppEvent::InputError(err));
+                                    break;
+                                }
+                            },
+                            Ok(false) => {}
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::InputError(err));
+                                break;
+                            }
+                        }
+                    }
+                })?;
+            Ok(Self {
+                stop,
+                join: Some(join),
+            })
+        }
+    }
+}
+
+impl Drop for InputReaderGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(unix)]
+        {
+            if let Some(prev) = self.old_sigwinch.take() {
+                // SAFETY: restores the previous `SIGWINCH` handler saved in `spawn`.
+                unsafe {
+                    libc::sigaction(libc::SIGWINCH, &prev, std::ptr::null_mut());
+                }
+            }
+            WINCH_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
+            while WINCH_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+            }
+            if self.wake_wr >= 0 {
+                let byte = b'Q';
+                // SAFETY: `wake_wr` stays open until after `join` finishes below.
+                unsafe {
+                    let _ = libc::write(self.wake_wr, (&byte as *const u8).cast(), 1);
+                }
+            }
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        #[cfg(unix)]
+        // SAFETY: `tach-input` has exited and `SIGWINCH` is restored, so both fds are unreferenced.
+        unsafe {
+            if self.wake_wr >= 0 {
+                libc::close(self.wake_wr);
+            }
+            if self.wake_rd >= 0 {
+                libc::close(self.wake_rd);
+            }
+        }
+    }
+}
+
+/// Computes the steady-state braille wave redraw interval from actual horizontal dot velocity.
+///
+/// Keeps scale transitions snappy at `50 ms` and clamps steady scrolling to `50..=125 ms`.
+pub(crate) fn wave_redraw_interval(
+    active_tab: usize,
+    term_cols: u16,
+    history_cap: usize,
+    interval_ms: u64,
+    scale_transitioning: bool,
+) -> Duration {
+    if scale_transitioning {
+        return Duration::from_millis(50);
+    }
+    let wave_cols = if matches!(active_tab, 0 | 3) {
+        (term_cols / 2).max(10)
+    } else {
+        term_cols.max(10)
+    };
+    let dot_cols = f64::from(wave_cols) * 2.0;
+    let span = history_cap.saturating_sub(3).max(1) as f64;
+    let dots_per_sample = (dot_cols / span).max(0.01);
+    let ms_per_dot = (interval_ms.max(1) as f64) / dots_per_sample;
+    let target_ms = (ms_per_dot / 4.0).round() as u64;
+    Duration::from_millis(target_ms.clamp(50, 125))
+}
+
+/// Returns the next event-loop sleep timeout, or `None` when the thread can block indefinitely.
+pub(crate) fn compute_wait_timeout(
+    now: Instant,
+    last_draw: Instant,
+    bar_animating: bool,
+    wave_interval: Option<Duration>,
+    toast_until: Option<Instant>,
+    theme_deadline: Option<Instant>,
+) -> Option<Duration> {
+    let elapsed_since_draw = now.saturating_duration_since(last_draw);
+    let anim_wait = if bar_animating {
+        Some(Duration::from_millis(33).saturating_sub(elapsed_since_draw))
+    } else {
+        wave_interval.map(|d| d.saturating_sub(elapsed_since_draw))
+    };
+    let toast_wait = toast_until.map(|until| until.saturating_duration_since(now));
+    let theme_wait = theme_deadline.map(|dl| dl.saturating_duration_since(now));
+    [anim_wait, toast_wait, theme_wait]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
 /// Launches the interactive TUI with dirty-driven animation-aware rendering and atomic DEC 2026 sync.
 pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let prev_hook = std::panic::take_hook();
@@ -374,8 +849,14 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     if !cfg.no_color && !active_custom && theme.id == ThemeId::None {
         theme = Theme::from_id_with_palette(ThemeId::None, terminal_palette.as_ref(), false);
     }
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<AppEvent>();
+    let theme_tx = event_tx.clone();
     let mut theme_watcher = (!(theme_reload.cli_no_color || theme_reload.env_no_color))
-        .then(|| ThemeWatcher::new(&theme_reload.watch_targets))
+        .then(|| {
+            ThemeWatcher::new_with_wakeup(&theme_reload.watch_targets, move || {
+                let _ = theme_tx.send(AppEvent::ThemeSignal);
+            })
+        })
         .flatten();
     let mut ui = UiState {
         active_tab: cfg.initial_tab.min(5),
@@ -396,15 +877,25 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         ..UiState::default()
     };
 
-    let collector = CollectorHandle::spawn(
+    let collector_tx = event_tx.clone();
+    let collector = CollectorHandle::spawn_with_wakeup(
         Duration::from_millis(interval_ms),
         cfg.history_len,
         cfg.include_fuse,
         cfg.include_loopback,
+        move || {
+            let _ = collector_tx.send(AppEvent::Telemetry);
+        },
     );
     collector.send(CollectorCommand::SetActiveTab(ui.active_tab));
 
+    // Start terminal input reading only after palette probing and mouse capture setup
+    // so OSC 4/10/11 replies never race with crossterm event reading. Declared after `_guard`
+    // so the reader stops and joins before raw mode and the alternate screen are restored.
+    let input_guard = InputReaderGuard::spawn(event_tx)?;
+
     let mut last_state: Option<Arc<TelemetryState>> = None;
+    let mut term_cols = terminal.size().map(|s| s.width).unwrap_or(160);
     let mut needs_redraw = true;
     let mut last_draw = Instant::now();
     let mut had_active_toast = false;
@@ -457,18 +948,24 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
             needs_redraw = true;
         }
 
-        let wave_animating = !ui.show_help
-            && ((matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now))
-                || (!state.paused
-                    && matches!(ui.active_tab, 0 | 3)
-                    && state.history.is_scale_transitioning(now)));
+        let scale_transitioning = !state.paused
+            && matches!(ui.active_tab, 0 | 3)
+            && state.history.is_scale_transitioning(now);
+        let wave_scrolling = matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now);
+        let wave_interval = (!ui.show_help && (wave_scrolling || scale_transitioning)).then(|| {
+            wave_redraw_interval(
+                ui.active_tab,
+                term_cols,
+                state.history.capacity(),
+                interval_ms,
+                scale_transitioning,
+            )
+        });
         let bar_animating = !ui.show_help && ui.bar_anims.has_active(now);
         let anim_interval = if bar_animating {
             Some(Duration::from_millis(33))
-        } else if wave_animating {
-            Some(Duration::from_millis(50))
         } else {
-            None
+            wave_interval
         };
         if anim_interval.is_some_and(|d| last_draw.elapsed() >= d) {
             needs_redraw = true;
@@ -477,6 +974,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         if needs_redraw {
             terminal.draw(|frame| {
                 let area = frame.area();
+                term_cols = area.width;
                 render_frame(frame.buffer_mut(), area, &state, &mut ui, &theme, now);
             })?;
             last_state = Some(Arc::clone(&state));
@@ -486,65 +984,92 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         }
 
         let now_after = Instant::now();
-        let next_wave = !ui.show_help
-            && ((matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now_after))
-                || (!state.paused
-                    && matches!(ui.active_tab, 0 | 3)
-                    && state.history.is_scale_transitioning(now_after)));
+        let next_scale = !state.paused
+            && matches!(ui.active_tab, 0 | 3)
+            && state.history.is_scale_transitioning(now_after);
+        let next_scroll = matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now_after);
+        let next_wave_interval = (!ui.show_help && (next_scroll || next_scale)).then(|| {
+            wave_redraw_interval(
+                ui.active_tab,
+                term_cols,
+                state.history.capacity(),
+                interval_ms,
+                next_scale,
+            )
+        });
         let next_bar = !ui.show_help && ui.bar_anims.has_active(now_after);
-        let poll_timeout = if next_bar {
-            Duration::from_millis(33).saturating_sub(last_draw.elapsed())
-        } else if next_wave {
-            Duration::from_millis(50).saturating_sub(last_draw.elapsed())
-        } else {
-            Duration::from_millis(50)
+        let toast_until = ui.toast.as_ref().map(|(_, until)| *until);
+        let theme_deadline = theme_watcher.as_ref().and_then(ThemeWatcher::next_deadline);
+        let wait = compute_wait_timeout(
+            now_after,
+            last_draw,
+            next_bar,
+            next_wave_interval,
+            toast_until,
+            theme_deadline,
+        );
+
+        let first = match wait {
+            Some(d) => match event_rx.recv_timeout(d) {
+                Ok(ev) => Some(ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'main,
+            },
+            None => match event_rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => break 'main,
+            },
         };
 
-        let mut wait = poll_timeout;
-        'events: while event::poll(wait)? {
-            wait = Duration::ZERO;
-            match event::read()? {
-                Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
-                        continue 'events;
+        let mut next_ev = first;
+        'events: while let Some(ev) = next_ev {
+            match ev {
+                AppEvent::Input(Event::Key(key)) => {
+                    if key.kind == KeyEventKind::Press {
+                        if handle_key(
+                            key,
+                            &mut ui,
+                            &mut theme,
+                            custom_theme.as_ref(),
+                            &mut active_custom,
+                            &mut user_cycled_theme,
+                            terminal_palette.as_ref(),
+                            &mut interval_ms,
+                            &mut paused,
+                            &collector,
+                            &state,
+                        ) {
+                            break 'main;
+                        }
+                        if let Some(seq) = ui.pending_osc52.take() {
+                            let mut out = io::stdout();
+                            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                        }
+                        sync_inspect_target(&mut ui, &collector, &state);
+                        needs_redraw = true;
                     }
-                    if handle_key(
-                        key,
-                        &mut ui,
-                        &mut theme,
-                        custom_theme.as_ref(),
-                        &mut active_custom,
-                        &mut user_cycled_theme,
-                        terminal_palette.as_ref(),
-                        &mut interval_ms,
-                        &mut paused,
-                        &collector,
-                        &state,
-                    ) {
-                        break 'main;
-                    }
-                    if let Some(seq) = ui.pending_osc52.take() {
-                        let mut out = io::stdout();
-                        let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
-                    }
-                    sync_inspect_target(&mut ui, &collector, &state);
-                    needs_redraw = true;
                 }
-                Event::Mouse(mouse) => {
+                AppEvent::Input(Event::Mouse(mouse)) => {
                     if handle_mouse(mouse, &mut ui, &collector) {
                         sync_inspect_target(&mut ui, &collector, &state);
                         needs_redraw = true;
                     }
                 }
-                Event::Resize(_, _) => {
+                AppEvent::Input(Event::Resize(w, _)) => {
+                    term_cols = w;
                     needs_redraw = true;
                     break 'events;
                 }
-                _ => {}
+                AppEvent::Input(_) | AppEvent::Telemetry | AppEvent::ThemeSignal => {}
+                #[cfg(unix)]
+                AppEvent::InputClosed => break 'main,
+                AppEvent::InputError(err) => return Err(err.into()),
             }
+            next_ev = event_rx.try_recv().ok();
         }
     }
 
+    drop(input_guard);
     Ok(())
 }
 
@@ -1729,7 +2254,7 @@ mod tests {
         let mut snap = retch_sysinfo::LiveSnapshot::default();
         snap.processes = Some(procs);
         TelemetryState {
-            static_hw: StaticHardware::detect(),
+            static_hw: Arc::new(StaticHardware::detect()),
             snapshot: snap,
             history: crate::history::TelemetryHistory::new(30),
             scroll: crate::history::GraphScroll::new(Duration::from_secs(1)),
@@ -2376,5 +2901,109 @@ mod tests {
         ));
         assert_eq!(nc_preview.id, ThemeId::Nord);
         assert!(!nc_preview.no_color);
+    }
+
+    #[test]
+    fn wave_redraw_interval_paces_to_braille_velocity_and_clamps() {
+        // Overview 160-col (80-col half-wave = 160 dots) over span=117 at 1000ms -> clamps at 125ms.
+        assert_eq!(
+            wave_redraw_interval(0, 160, 120, 1000, false),
+            Duration::from_millis(125)
+        );
+        // Full-width CPU 160-col (320 dots) over span=117 at 1000ms -> ~91ms.
+        assert_eq!(
+            wave_redraw_interval(1, 160, 120, 1000, false),
+            Duration::from_millis(91)
+        );
+        // Fast 200ms sampling clamps at 50ms.
+        assert_eq!(
+            wave_redraw_interval(0, 160, 120, 200, false),
+            Duration::from_millis(50)
+        );
+        // Active scale transition always uses 50ms.
+        assert_eq!(
+            wave_redraw_interval(0, 160, 120, 1000, true),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn compute_wait_timeout_blocks_when_idle_and_picks_earliest_deadline() {
+        let now = Instant::now();
+        let last_draw = now - Duration::from_millis(10);
+
+        // Fully idle: block indefinitely.
+        assert_eq!(
+            compute_wait_timeout(now, last_draw, false, None, None, None),
+            None
+        );
+
+        // Bar animation overrides slower wave interval.
+        assert_eq!(
+            compute_wait_timeout(
+                now,
+                last_draw,
+                true,
+                Some(Duration::from_millis(125)),
+                None,
+                None
+            ),
+            Some(Duration::from_millis(23))
+        );
+
+        // Wave interval alone.
+        assert_eq!(
+            compute_wait_timeout(
+                now,
+                last_draw,
+                false,
+                Some(Duration::from_millis(125)),
+                None,
+                None
+            ),
+            Some(Duration::from_millis(115))
+        );
+
+        // Toast deadline wins when earlier than wave interval.
+        assert_eq!(
+            compute_wait_timeout(
+                now,
+                last_draw,
+                false,
+                Some(Duration::from_millis(125)),
+                Some(now + Duration::from_millis(60)),
+                Some(now + Duration::from_millis(80)),
+            ),
+            Some(Duration::from_millis(60))
+        );
+
+        // Theme debounce deadline wins when earliest.
+        assert_eq!(
+            compute_wait_timeout(
+                now,
+                last_draw,
+                false,
+                None,
+                Some(now + Duration::from_secs(2)),
+                Some(now + Duration::from_millis(45)),
+            ),
+            Some(Duration::from_millis(45))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tty_hung_up_detects_closed_pipe_peer() {
+        let (rd, wr) = create_wake_pipe().expect("pipe");
+        assert!(!tty_hung_up(rd));
+        // SAFETY: closes the owned write end of the test pipe.
+        unsafe {
+            libc::close(wr);
+        }
+        assert!(tty_hung_up(rd));
+        // SAFETY: closes the owned read end of the test pipe.
+        unsafe {
+            libc::close(rd);
+        }
     }
 }

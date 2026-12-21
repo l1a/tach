@@ -191,6 +191,14 @@ impl ReloadState {
         self.retry_at = None;
         self.retry_count = 0;
     }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let debounce = self.pending_since.map(|t| t + DEBOUNCE_WINDOW);
+        match (debounce, self.retry_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 /// Watches config and theme file parent directories via OS notifications (`RecursiveMode::NonRecursive`)
@@ -208,6 +216,14 @@ pub struct ThemeWatcher {
 impl ThemeWatcher {
     /// Creates a new OS-native watcher for `initial_targets`, returning `None` if initialization fails.
     pub fn new(initial_targets: &[PathBuf]) -> Option<Self> {
+        Self::new_with_wakeup(initial_targets, || {})
+    }
+
+    /// Creates a new OS-native watcher that invokes `wakeup` after queuing each matching event.
+    pub fn new_with_wakeup(
+        initial_targets: &[PathBuf],
+        wakeup: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Self> {
         let initial_expanded = expand_targets(initial_targets);
         let targets = Arc::new(RwLock::new(initial_expanded));
         let shared = Arc::clone(&targets);
@@ -229,6 +245,7 @@ impl ThemeWatcher {
                         rewatch_flag.store(true, Ordering::Release);
                     }
                     let _ = tx.send(Instant::now());
+                    wakeup();
                 }
             }
         })
@@ -325,6 +342,11 @@ impl ThemeWatcher {
     /// Clears retry state after a successful reload.
     pub fn clear_retry(&mut self) {
         self.reload.clear_retry();
+    }
+
+    /// Returns the earliest pending debounce or retry deadline, if any.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.reload.next_deadline()
     }
 }
 
@@ -644,5 +666,23 @@ mod tests {
             ready,
             "expected watcher to recover after directory remove and recreate"
         );
+    }
+
+    #[test]
+    fn reload_state_next_deadline_tracks_debounce_and_retry() {
+        let t0 = Instant::now();
+        let mut state = ReloadState::default();
+        assert_eq!(state.next_deadline(), None);
+
+        state.note_event(t0);
+        assert_eq!(state.next_deadline(), Some(t0 + DEBOUNCE_WINDOW));
+        assert!(!state.poll_ready(t0 + DEBOUNCE_WINDOW - Duration::from_millis(1)));
+        assert!(state.poll_ready(t0 + DEBOUNCE_WINDOW));
+        assert_eq!(state.next_deadline(), None);
+
+        state.schedule_retry(t0);
+        assert_eq!(state.next_deadline(), Some(t0 + RETRY_DELAY));
+        state.clear_retry();
+        assert_eq!(state.next_deadline(), None);
     }
 }
