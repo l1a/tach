@@ -2768,13 +2768,23 @@ pub(crate) fn is_sensitive_env_var(key: &str, value: &str) -> bool {
     normalized.ends_with("_KEY") || normalized.ends_with("_KEYS")
 }
 
-fn display_width(s: &str) -> usize {
-    Span::raw(s).width()
+/// Display width of a single extended grapheme cluster matching `ratatui`'s cell rendering:
+/// uses `Span::width()` plus `+1` for each halfwidth katakana voiced/semi-voiced sound mark
+/// (`U+FF9E`/`U+FF9F`), which `unicode-width` reports as zero-width while `ratatui` and
+/// terminals advance one cell each.
+fn grapheme_display_width(g: &str) -> usize {
+    let extra = g
+        .chars()
+        .filter(|&c| matches!(c, '\u{FF9E}' | '\u{FF9F}'))
+        .count();
+    Span::raw(g).width().saturating_add(extra)
 }
 
-fn char_display_width(ch: char) -> usize {
-    let mut buf = [0u8; 4];
-    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+fn display_width(s: &str) -> usize {
+    Span::raw(s)
+        .styled_graphemes(Style::default())
+        .map(|g| grapheme_display_width(g.symbol))
+        .sum()
 }
 
 fn truncate_display_width(s: &str, max_cols: usize) -> String {
@@ -2790,12 +2800,12 @@ fn truncate_display_width(s: &str, max_cols: usize) -> String {
     let limit = max_cols - 1;
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in s.chars() {
-        let w = char_display_width(ch);
+    for g in Span::raw(s).styled_graphemes(Style::default()) {
+        let w = grapheme_display_width(g.symbol);
         if used + w > limit {
             break;
         }
-        out.push(ch);
+        out.push_str(g.symbol);
         used += w;
     }
     out.push('…');
@@ -2803,15 +2813,18 @@ fn truncate_display_width(s: &str, max_cols: usize) -> String {
 }
 
 fn take_display_chunk(
-    chars: &[char],
+    graphemes: &[&str],
     pos: &mut usize,
     max_cols: usize,
     reserve_ellipsis: bool,
 ) -> String {
-    let total_w: usize = chars[*pos..].iter().map(|&c| char_display_width(c)).sum();
+    let total_w: usize = graphemes[*pos..]
+        .iter()
+        .map(|g| grapheme_display_width(g))
+        .sum();
     if total_w <= max_cols {
-        let chunk: String = chars[*pos..].iter().collect();
-        *pos = chars.len();
+        let chunk = graphemes[*pos..].concat();
+        *pos = graphemes.len();
         return chunk;
     }
     let limit = if reserve_ellipsis {
@@ -2821,20 +2834,20 @@ fn take_display_chunk(
     };
     let mut chunk = String::new();
     let mut used = 0usize;
-    while *pos < chars.len() {
-        let ch = chars[*pos];
-        let w = char_display_width(ch);
+    while *pos < graphemes.len() {
+        let g = graphemes[*pos];
+        let w = grapheme_display_width(g);
         if used > 0 && used + w > limit {
             break;
         }
-        chunk.push(ch);
+        chunk.push_str(g);
         used += w;
         *pos += 1;
         if used >= limit {
             break;
         }
     }
-    if reserve_ellipsis && *pos < chars.len() {
+    if reserve_ellipsis && *pos < graphemes.len() {
         chunk.push('…');
     }
     chunk
@@ -2976,16 +2989,20 @@ fn build_env_card(
                 }
                 let val_style = if sensitive { warn } else { fg };
                 let clean_val = sanitize_env_text(&var.value);
-                let chars: Vec<char> = clean_val.chars().collect();
+                let val_span = Span::raw(clean_val.as_str());
+                let graphemes: Vec<&str> = val_span
+                    .styled_graphemes(Style::default())
+                    .map(|g| g.symbol)
+                    .collect();
                 let mut pos = 0usize;
                 if prefix_w + 4 <= max_line {
                     let first_w = max_line - prefix_w;
                     for line_idx in 0..4usize {
-                        if pos >= chars.len() {
+                        if pos >= graphemes.len() {
                             break;
                         }
                         let cap = if line_idx == 0 { first_w } else { cont_w };
-                        let chunk = take_display_chunk(&chars, &mut pos, cap, line_idx == 3);
+                        let chunk = take_display_chunk(&graphemes, &mut pos, cap, line_idx == 3);
                         let lead = if line_idx == 0 {
                             (prefix.clone(), key_style)
                         } else {
@@ -2999,10 +3016,10 @@ fn build_env_card(
                         key_style,
                     )]));
                     for line_idx in 0..4usize {
-                        if pos >= chars.len() {
+                        if pos >= graphemes.len() {
                             break;
                         }
-                        let chunk = take_display_chunk(&chars, &mut pos, cont_w, line_idx == 3);
+                        let chunk = take_display_chunk(&graphemes, &mut pos, cont_w, line_idx == 3);
                         rows.push(InspRow::Spans(vec![
                             (cont_indent.to_string(), dim),
                             (chunk, val_style),
@@ -3926,6 +3943,27 @@ mod tests {
         // Wide CJK key and value wrap strictly within display-column budget.
         assert_eq!(display_width("日本語"), 6);
         assert!(display_width(&truncate_display_width("日本語テスト", 7)) <= 7);
+        // Emoji presentation sequences and halfwidth katakana sound marks match ratatui's
+        // rendered cell advance and never split clusters when truncating.
+        let ratatui_advance = |sample: &str| -> usize {
+            let mut probe = Buffer::empty(Rect::new(0, 0, 16, 1));
+            let line = Line::from(vec![Span::raw(sample), Span::raw("X")]);
+            probe.set_line(0, 0, &line, 16);
+            (0..16u16)
+                .find(|&x| probe[(x, 0)].symbol() == "X")
+                .expect("sentinel X missing") as usize
+        };
+        assert_eq!(display_width("❤\u{fe0f}"), ratatui_advance("❤\u{fe0f}"));
+        assert_eq!(display_width("ｶﾞ"), ratatui_advance("ｶﾞ"));
+        assert_eq!(display_width("ﾊﾟ"), ratatui_advance("ﾊﾟ"));
+        assert_eq!(display_width("❤\u{fe0f}"), 2);
+        assert_eq!(truncate_display_width("❤\u{fe0f}x", 2), "…");
+        assert_eq!(truncate_display_width("a❤\u{fe0f}b", 4), "a❤\u{fe0f}b");
+        assert_eq!(truncate_display_width("a❤\u{fe0f}bc", 4), "a❤\u{fe0f}…");
+        // Assert against ratatui's actual rendered advance (unicode-width 0.2.3 + ratatui-core's
+        // U+FF9E/U+FF9F +1 compensation currently advances 3 cells for "ｶﾞ").
+        let kata_w = display_width("ｶﾞ");
+        assert_eq!(truncate_display_width("aｶﾞbc", 1 + kata_w + 1), "aｶﾞ…");
         let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
         let p = mk_proc(77, 1, "cjk", 1.0, 100, 0.0);
         let env_vars: Vec<ProcessEnvVar> = serde_json::from_value(serde_json::json!([
@@ -4639,6 +4677,58 @@ mod tests {
             cap_texts.iter().filter(|t| t.starts_with("  UNIX")).count(),
             24
         );
+
+        // Emoji presentation (U+FE0F) and halfwidth katakana dakuten/handakuten (U+FF9E/U+FF9F)
+        // never push `(×4)` past `full_w` when rendered by ratatui.
+        for path in [
+            "/tmp/❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}/s.sock",
+            "/tmp/ｶﾞｷﾞｸﾞｹﾞｺﾞﾊﾟﾋﾟ/s.sock",
+        ] {
+            let mut uni_detail = ProcessDetail::default();
+            uni_detail.unix_sockets = Some(4);
+            uni_detail.unix_socket_entries = serde_json::from_value(serde_json::json!([
+                {
+                    "path": path,
+                    "peer_path": null,
+                    "state": "Established",
+                    "count": 4
+                }
+            ]))
+            .expect("ProcessUnixSocket fixture");
+            let full_w = 38usize;
+            let u_rows = build_network_card(Some(&uni_detail), "", full_w, &theme);
+            let row = u_rows
+                .iter()
+                .find(|r| matches!(r, InspRow::Spans(_)) && row_text(r).contains("UNIX"))
+                .expect("expected UNIX row");
+            let txt = row_text(row);
+            assert!(
+                txt.ends_with(" (×4)"),
+                "expected multiplicity preserved for {path:?}: {txt:?}"
+            );
+            assert!(
+                display_width(&txt) <= full_w,
+                "row exceeded full_w={full_w} ({} cols) for {path:?}: {txt:?}",
+                display_width(&txt)
+            );
+            let mut buf = Buffer::empty(Rect::new(0, 0, full_w as u16, 1));
+            let mut anims = BarAnimations::new();
+            draw_insp_row(
+                &mut buf,
+                0,
+                0,
+                full_w,
+                row,
+                &mut anims,
+                Instant::now(),
+                &theme,
+            );
+            let rendered: String = (0..full_w as u16).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(
+                rendered.trim_end().ends_with("(×4)"),
+                "ratatui clipped (×4) for {path:?} at width {full_w}: {rendered:?}"
+            );
+        }
     }
 
     #[test]

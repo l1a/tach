@@ -390,6 +390,11 @@ pub fn render_status_bar(
                 }
             }
         }
+        if selected.is_empty()
+            && let Some(&fallback) = hints.tail.last().or_else(|| hints.primary.first())
+        {
+            selected.push(fallback);
+        }
         (selected, " ", "")
     };
 
@@ -678,6 +683,21 @@ mod tests {
         assert!(
             narrow_line.contains("Help") && narrow_line.contains("Quit"),
             "expected pinned tail preserved at 48 cols: {narrow_line:?}"
+        );
+
+        // Very narrow modal (empty tail) clips its first primary hint rather than going blank.
+        let modal_hints = StatusHints {
+            primary: &[("Esc/?/h/q", "Close")],
+            extra: &[],
+            tail: &[],
+        };
+        let tiny_area = Rect::new(0, 0, 12, 1);
+        let mut tiny_buf = Buffer::empty(tiny_area);
+        render_status_bar(&mut tiny_buf, tiny_area, &modal_hints, &[], None, &theme);
+        let tiny_line: String = (0..12).map(|x| tiny_buf[(x, 0)].symbol()).collect();
+        assert!(
+            tiny_line.contains("[Esc/?/h/q]"),
+            "expected clipped modal hint instead of blank bar at 12 cols: {tiny_line:?}"
         );
     }
 }
