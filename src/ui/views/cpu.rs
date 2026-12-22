@@ -46,6 +46,147 @@ pub(crate) fn cpu_cores_and_procs_heights(
     (cores_h, procs_h)
 }
 
+type BreakdownItem = (
+    &'static str,
+    &'static str,
+    f32,
+    ratatui::style::Color,
+    crate::ui::theme::GradientRamp,
+);
+
+/// Builds OS-accurate CPU breakdown columns without dead zero rows for unsupported counters.
+fn cpu_breakdown_columns(
+    usage: &retch_sysinfo::CpuUsage,
+    theme: &Theme,
+) -> (Vec<BreakdownItem>, Vec<BreakdownItem>) {
+    if usage.iowait_pct.is_some()
+        || usage.irq_pct.is_some()
+        || usage.softirq_pct.is_some()
+        || usage.steal_pct.is_some()
+    {
+        let user_total =
+            (usage.user_pct.unwrap_or(0.0) + usage.nice_pct.unwrap_or(0.0)).clamp(0.0, 100.0);
+        let irq_total =
+            (usage.irq_pct.unwrap_or(0.0) + usage.softirq_pct.unwrap_or(0.0)).clamp(0.0, 100.0);
+        (
+            vec![
+                (
+                    "User  ",
+                    "cpu.bd.user",
+                    user_total,
+                    theme.cpu,
+                    theme.cpu_ramp,
+                ),
+                (
+                    "System",
+                    "cpu.bd.sys",
+                    usage.system_pct.unwrap_or(0.0),
+                    theme.cpu_sys,
+                    theme.cpu_sys_ramp,
+                ),
+                (
+                    "IOWait",
+                    "cpu.bd.io",
+                    usage.iowait_pct.unwrap_or(0.0),
+                    theme.cpu_iowait,
+                    theme.cpu_iowait_ramp,
+                ),
+            ],
+            vec![
+                ("IRQ   ", "cpu.bd.irq", irq_total, theme.gpu, theme.gpu_ramp),
+                (
+                    "Steal ",
+                    "cpu.bd.steal",
+                    usage.steal_pct.unwrap_or(0.0),
+                    theme.crit,
+                    theme.crit_ramp,
+                ),
+                (
+                    "Idle  ",
+                    "cpu.bd.idle",
+                    usage.idle_pct,
+                    theme.good,
+                    theme.good_ramp,
+                ),
+            ],
+        )
+    } else if usage.user_pct.is_some() || usage.system_pct.is_some() || usage.nice_pct.is_some() {
+        if let Some(nice) = usage.nice_pct {
+            (
+                vec![
+                    (
+                        "User  ",
+                        "cpu.bd.user",
+                        usage.user_pct.unwrap_or(0.0),
+                        theme.cpu,
+                        theme.cpu_ramp,
+                    ),
+                    ("Nice  ", "cpu.bd.nice", nice, theme.warn, theme.warn_ramp),
+                ],
+                vec![
+                    (
+                        "System",
+                        "cpu.bd.sys",
+                        usage.system_pct.unwrap_or(0.0),
+                        theme.cpu_sys,
+                        theme.cpu_sys_ramp,
+                    ),
+                    (
+                        "Idle  ",
+                        "cpu.bd.idle",
+                        usage.idle_pct,
+                        theme.good,
+                        theme.good_ramp,
+                    ),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    (
+                        "User  ",
+                        "cpu.bd.user",
+                        usage.user_pct.unwrap_or(0.0),
+                        theme.cpu,
+                        theme.cpu_ramp,
+                    ),
+                    (
+                        "System",
+                        "cpu.bd.sys",
+                        usage.system_pct.unwrap_or(0.0),
+                        theme.cpu_sys,
+                        theme.cpu_sys_ramp,
+                    ),
+                ],
+                vec![(
+                    "Idle  ",
+                    "cpu.bd.idle",
+                    usage.idle_pct,
+                    theme.good,
+                    theme.good_ramp,
+                )],
+            )
+        }
+    } else {
+        (
+            vec![(
+                "Busy  ",
+                "cpu.bd.busy",
+                usage.total_pct,
+                theme.cpu,
+                theme.cpu_ramp,
+            )],
+            vec![(
+                "Idle  ",
+                "cpu.bd.idle",
+                usage.idle_pct,
+                theme.good,
+                theme.good_ramp,
+            )],
+        )
+    }
+}
+
 /// Renders the `2 CPU` deep-dive view.
 pub fn render(
     buf: &mut Buffer,
@@ -59,13 +200,22 @@ pub fn render(
     if area.width < 10 || area.height < 6 {
         return;
     }
+    let bd_cols = state
+        .snapshot
+        .cpu
+        .as_ref()
+        .map(|cpu| cpu_breakdown_columns(&cpu.total, theme));
+    let bd_rows = bd_cols
+        .as_ref()
+        .map(|(left, right)| left.len().max(right.len()) as u16)
+        .unwrap_or(3);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Length((area.height / 3).clamp(5, 12)),
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(bd_rows.saturating_add(1)),
             Constraint::Length(1),
             Constraint::Min(4),
         ])
@@ -191,52 +341,8 @@ pub fn render(
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[3]);
-    let left_items = [
-        (
-            "User  ",
-            "cpu.bd.user",
-            cpu.total.user_pct,
-            theme.cpu,
-            theme.cpu_ramp,
-        ),
-        (
-            "System",
-            "cpu.bd.sys",
-            cpu.total.system_pct,
-            theme.cpu_sys,
-            theme.cpu_sys_ramp,
-        ),
-        (
-            "IOWait",
-            "cpu.bd.io",
-            cpu.total.iowait_pct,
-            theme.cpu_iowait,
-            theme.cpu_iowait_ramp,
-        ),
-    ];
-    let right_items = [
-        (
-            "IRQ   ",
-            "cpu.bd.irq",
-            cpu.total.irq_pct,
-            theme.gpu,
-            theme.gpu_ramp,
-        ),
-        (
-            "Steal ",
-            "cpu.bd.steal",
-            cpu.total.steal_pct,
-            theme.crit,
-            theme.crit_ramp,
-        ),
-        (
-            "Idle  ",
-            "cpu.bd.idle",
-            cpu.total.idle_pct,
-            theme.good,
-            theme.good_ramp,
-        ),
-    ];
+    let (left_items, right_items) =
+        bd_cols.unwrap_or_else(|| cpu_breakdown_columns(&cpu.total, theme));
     draw_breakdown_col(buf, cols[0], &left_items, anims, now, theme);
     draw_breakdown_col(buf, cols[1], &right_items, anims, now, theme);
 
@@ -266,13 +372,7 @@ pub fn render(
 fn draw_breakdown_col(
     buf: &mut Buffer,
     area: Rect,
-    items: &[(
-        &str,
-        &str,
-        f32,
-        ratatui::style::Color,
-        crate::ui::theme::GradientRamp,
-    )],
+    items: &[BreakdownItem],
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,

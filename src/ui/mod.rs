@@ -494,9 +494,12 @@ mod tests {
         if let Some(ref mut mem) = state.snapshot.memory {
             mem.total_bytes = 16 * 1024 * 1024 * 1024;
             mem.used_bytes = 4 * 1024 * 1024 * 1024;
-            mem.buffers_bytes = 1024 * 1024 * 1024;
-            mem.cached_bytes = 2 * 1024 * 1024 * 1024;
-            mem.slab_reclaimable_bytes = 512 * 1024 * 1024;
+            mem.buffers_bytes = Some(1024 * 1024 * 1024);
+            mem.cached_bytes = Some(2 * 1024 * 1024 * 1024);
+            mem.slab_reclaimable_bytes = Some(512 * 1024 * 1024);
+            mem.app_bytes = None;
+            mem.wired_bytes = None;
+            mem.compressed_bytes = None;
             mem.swap_total_bytes = 4 * 1024 * 1024 * 1024;
             mem.swap_used_bytes = 2 * 1024 * 1024 * 1024;
         }
@@ -596,6 +599,360 @@ mod tests {
             buf[(bar_cols[0], swap_y)].fg,
             theme.net_rx_ramp.sample_smooth(t0)
         );
+    }
+
+    #[test]
+    fn overview_memory_macos_vm_breakdown_and_windows_minimal_render_cleanly() {
+        let mut state = sample_state();
+        let gib = 1024u64 * 1024 * 1024;
+        if let Some(ref mut mem) = state.snapshot.memory {
+            mem.total_bytes = 18 * gib;
+            mem.used_bytes = 9 * gib;
+            mem.buffers_bytes = None;
+            mem.slab_reclaimable_bytes = None;
+            mem.shared_bytes = None;
+            mem.app_bytes = Some(6 * gib);
+            mem.wired_bytes = Some(1536 * 1024 * 1024);
+            mem.compressed_bytes = Some(1536 * 1024 * 1024);
+            mem.cached_bytes = Some(8 * gib);
+        }
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut wide = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        wide.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let buf = wide.backend().buffer();
+        let row_text = |y: u16| -> String { (0..120).map(|x| buf[(x, y)].symbol()).collect() };
+        let bar_y = (0..40)
+            .find(|&y| row_text(y).contains("▎ Memory "))
+            .expect("memory header not found")
+            + 1;
+        assert!((0..60).any(|x| buf[(x, bar_y)].fg == theme.mem_active));
+        assert!((0..60).any(|x| buf[(x, bar_y)].fg == theme.mem_buffers));
+        assert!((0..60).any(|x| buf[(x, bar_y)].fg == theme.mem_slab));
+        assert!((0..60).any(|x| buf[(x, bar_y)].fg == theme.mem_cached));
+
+        let legend_y = (0..40)
+            .find(|&y| {
+                let t = row_text(y);
+                t.contains("app ")
+                    && t.contains("wired ")
+                    && t.contains("comp ")
+                    && t.contains("cache ")
+            })
+            .expect("macOS memory legend row not found");
+        let legend = row_text(legend_y);
+        assert!(!legend.contains("buf "));
+        assert!(!legend.contains("slab "));
+        for (marker, expected) in [
+            (" app ", theme.mem_active),
+            (" wired ", theme.mem_buffers),
+            (" comp ", theme.mem_slab),
+            (" cache ", theme.mem_cached),
+        ] {
+            let byte_idx = legend.find(marker).expect("macOS legend marker missing");
+            let char_idx = legend[..byte_idx].chars().count() as u16;
+            assert_eq!(buf[(char_idx - 1, legend_y)].symbol(), "■");
+            assert_eq!(buf[(char_idx - 1, legend_y)].fg, expected);
+        }
+
+        // Narrow 80x24 fits all 4 compact macOS labels unclipped without buf/slab.
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut narrow_ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        narrow
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut narrow_ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let narrow_buf = narrow.backend().buffer();
+        let narrow_text: String = (0..24)
+            .map(|y| {
+                (0..40)
+                    .map(|x| narrow_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for lbl in ["app ", "wir ", "cmp ", "cch "] {
+            assert!(
+                narrow_text.contains(lbl),
+                "missing compact macOS label {lbl:?} in:\n{narrow_text}"
+            );
+        }
+        assert!(!narrow_text.contains("buf "));
+        assert!(!narrow_text.contains("slab "));
+
+        // Windows/minimal memory fixture shows only `act`.
+        if let Some(ref mut mem) = state.snapshot.memory {
+            mem.app_bytes = None;
+            mem.wired_bytes = None;
+            mem.compressed_bytes = None;
+            mem.cached_bytes = None;
+            mem.buffers_bytes = None;
+            mem.slab_reclaimable_bytes = None;
+            mem.active_bytes = None;
+            mem.inactive_bytes = None;
+            mem.shared_bytes = None;
+        }
+        let mut win_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut win_ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        win_term
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut win_ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let win_buf = win_term.backend().buffer();
+        let win_mem: String = (0..40)
+            .map(|y| {
+                (0..60)
+                    .map(|x| win_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(win_mem.contains("■ act "));
+        for absent in ["buf ", "cache ", "slab ", "wired ", "comp "] {
+            assert!(
+                !win_mem.contains(absent),
+                "unexpected {absent:?} in minimal memory view:\n{win_mem}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_breakdown_adapts_for_linux_macos_and_windows() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let render_tab = |state: &TelemetryState, tab: usize| -> String {
+            let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+            (0..36)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| term.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let cpu_header_of = |rendered: &str| -> String {
+            rendered
+                .lines()
+                .find(|l| l.contains("▎ CPU "))
+                .expect("CPU header missing")
+                .to_string()
+        };
+        let breakdown_of = |rendered: &str| -> String {
+            rendered
+                .lines()
+                .skip_while(|l| !l.contains("▎ Breakdown"))
+                .take_while(|l| !l.contains("▎ Cores"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. Linux: user+nice folded into User/usr, irq+softirq folded into IRQ, 2x3 grid.
+        let mut linux_state = sample_state();
+        if let Some(ref mut cpu) = linux_state.snapshot.cpu {
+            cpu.total = retch_sysinfo::CpuUsage::default();
+            cpu.total.total_pct = 45.0;
+            cpu.total.user_pct = Some(20.0);
+            cpu.total.nice_pct = Some(5.0);
+            cpu.total.system_pct = Some(10.0);
+            cpu.total.iowait_pct = Some(4.0);
+            cpu.total.irq_pct = Some(2.0);
+            cpu.total.softirq_pct = Some(3.0);
+            cpu.total.steal_pct = Some(1.0);
+            cpu.total.idle_pct = 55.0;
+        }
+        let lx_ov = cpu_header_of(&render_tab(&linux_state, 0));
+        assert!(lx_ov.contains("usr 25%"), "got:\n{lx_ov}");
+        assert!(lx_ov.contains("sys 10%"), "got:\n{lx_ov}");
+        assert!(lx_ov.contains("io 4%"), "got:\n{lx_ov}");
+        let lx_cpu = breakdown_of(&render_tab(&linux_state, 1));
+        for needle in [
+            "User  ", "25.0%", "System", "10.0%", "IOWait", "4.0%", "IRQ   ", "5.0%", "Steal ",
+            "1.0%", "Idle  ", "55.0%",
+        ] {
+            assert!(
+                lx_cpu.contains(needle),
+                "missing {needle:?} in Linux CPU Breakdown:\n{lx_cpu}"
+            );
+        }
+        assert!(!lx_cpu.contains("Nice  "));
+
+        // 2. macOS: omit `io`, 2x2 User/Nice/System/Idle grid.
+        let mut mac_state = sample_state();
+        if let Some(ref mut cpu) = mac_state.snapshot.cpu {
+            cpu.total = retch_sysinfo::CpuUsage::default();
+            cpu.total.total_pct = 46.0;
+            cpu.total.user_pct = Some(30.0);
+            cpu.total.nice_pct = Some(4.0);
+            cpu.total.system_pct = Some(12.0);
+            cpu.total.idle_pct = 54.0;
+        }
+        let mac_ov = cpu_header_of(&render_tab(&mac_state, 0));
+        assert!(mac_ov.contains("usr 34%"), "got:\n{mac_ov}");
+        assert!(mac_ov.contains("sys 12%"), "got:\n{mac_ov}");
+        assert!(
+            !mac_ov.contains("io "),
+            "unexpected io on macOS Overview CPU header:\n{mac_ov}"
+        );
+        let mac_cpu = breakdown_of(&render_tab(&mac_state, 1));
+        for needle in [
+            "User  ", "30.0%", "Nice  ", "4.0%", "System", "12.0%", "Idle  ", "54.0%",
+        ] {
+            assert!(
+                mac_cpu.contains(needle),
+                "missing {needle:?} in macOS CPU Breakdown:\n{mac_cpu}"
+            );
+        }
+        for absent in ["IOWait", "IRQ   ", "Steal "] {
+            assert!(
+                !mac_cpu.contains(absent),
+                "unexpected {absent:?} in macOS CPU Breakdown:\n{mac_cpu}"
+            );
+        }
+
+        // 3. Windows/minimal: omit usr/sys/io on Overview, 2x1 Busy/Idle grid.
+        let mut win_state = sample_state();
+        if let Some(ref mut cpu) = win_state.snapshot.cpu {
+            cpu.total = retch_sysinfo::CpuUsage::default();
+            cpu.total.total_pct = 42.0;
+            cpu.total.idle_pct = 58.0;
+        }
+        let cpu_header = cpu_header_of(&render_tab(&win_state, 0));
+        for absent in ["usr ", "sys ", "io "] {
+            assert!(
+                !cpu_header.contains(absent),
+                "unexpected {absent:?} in Windows CPU header: {cpu_header:?}"
+            );
+        }
+        let win_cpu = breakdown_of(&render_tab(&win_state, 1));
+        for needle in ["Busy  ", "42.0%", "Idle  ", "58.0%"] {
+            assert!(
+                win_cpu.contains(needle),
+                "missing {needle:?} in Windows CPU Breakdown:\n{win_cpu}"
+            );
+        }
+        for absent in ["User  ", "System", "IOWait", "IRQ   ", "Steal ", "Nice  "] {
+            assert!(
+                !win_cpu.contains(absent),
+                "unexpected {absent:?} in Windows CPU Breakdown:\n{win_cpu}"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_json_omits_unsupported_os_memory_and_cpu_fields() {
+        let mut mac_mem = retch_sysinfo::MemorySnapshot::default();
+        mac_mem.total_bytes = 18;
+        mac_mem.used_bytes = 9;
+        mac_mem.app_bytes = Some(5);
+        mac_mem.wired_bytes = Some(2);
+        mac_mem.compressed_bytes = Some(2);
+        mac_mem.cached_bytes = Some(4);
+        let mac_mem_json = serde_json::to_value(&mac_mem).expect("serialize mac mem");
+        let mac_mem_obj = mac_mem_json.as_object().expect("mem object");
+        for key in [
+            "app_bytes",
+            "wired_bytes",
+            "compressed_bytes",
+            "cached_bytes",
+        ] {
+            assert!(mac_mem_obj.contains_key(key), "missing {key}");
+        }
+        for key in ["buffers_bytes", "slab_reclaimable_bytes", "shared_bytes"] {
+            assert!(!mac_mem_obj.contains_key(key), "unexpected {key}");
+        }
+
+        let mut linux_mem = retch_sysinfo::MemorySnapshot::default();
+        linux_mem.total_bytes = 16;
+        linux_mem.used_bytes = 8;
+        linux_mem.buffers_bytes = Some(1);
+        linux_mem.cached_bytes = Some(3);
+        linux_mem.slab_reclaimable_bytes = Some(1);
+        let linux_mem_json = serde_json::to_value(&linux_mem).expect("serialize linux mem");
+        let linux_mem_obj = linux_mem_json.as_object().expect("mem object");
+        for key in ["buffers_bytes", "cached_bytes", "slab_reclaimable_bytes"] {
+            assert!(linux_mem_obj.contains_key(key), "missing {key}");
+        }
+        for key in ["app_bytes", "wired_bytes", "compressed_bytes"] {
+            assert!(!linux_mem_obj.contains_key(key), "unexpected {key}");
+        }
+
+        let mut win_cpu = retch_sysinfo::CpuUsage::default();
+        win_cpu.total_pct = 33.0;
+        win_cpu.idle_pct = 67.0;
+        let win_cpu_json = serde_json::to_value(win_cpu).expect("serialize win cpu");
+        let win_cpu_obj = win_cpu_json.as_object().expect("cpu object");
+        assert!(win_cpu_obj.contains_key("total_pct"));
+        assert!(win_cpu_obj.contains_key("idle_pct"));
+        for key in [
+            "user_pct",
+            "nice_pct",
+            "system_pct",
+            "iowait_pct",
+            "irq_pct",
+            "softirq_pct",
+            "steal_pct",
+        ] {
+            assert!(!win_cpu_obj.contains_key(key), "unexpected {key}");
+        }
     }
 
     #[test]

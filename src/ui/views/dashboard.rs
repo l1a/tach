@@ -27,7 +27,7 @@ use crate::ui::widgets::chrome::{
 };
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
-use crate::ui::widgets::mem_bar::SegmentedMemBar;
+use crate::ui::widgets::mem_bar::{SegmentedMemBar, memory_segments};
 
 /// Renders the `1 Overview` unified dashboard.
 #[allow(clippy::too_many_arguments)]
@@ -111,15 +111,24 @@ fn render_cpu_band(
 
     let cpu_lead = match cpu.avg_freq_mhz {
         Some(mhz) => format!(
-            "{}  {}  ",
+            "{}  {}",
             format_pct(cpu.total.total_pct),
             format_freq_mhz(mhz)
         ),
-        None => format!("{}  ", format_pct(cpu.total.total_pct)),
+        None => format_pct(cpu.total.total_pct),
     };
-    let cpu_usr = format!("usr {:.0}%", cpu.total.user_pct);
-    let cpu_sys = format!("sys {:.0}%", cpu.total.system_pct);
-    let cpu_io = format!("io {:.0}%", cpu.total.iowait_pct);
+    let mut bd_parts: Vec<(String, ratatui::style::Color)> = Vec::with_capacity(3);
+    if cpu.total.user_pct.is_some() || cpu.total.nice_pct.is_some() {
+        let usr = (cpu.total.user_pct.unwrap_or(0.0) + cpu.total.nice_pct.unwrap_or(0.0))
+            .clamp(0.0, 100.0);
+        bd_parts.push((format!("usr {usr:.0}%"), theme.cpu));
+    }
+    if let Some(sys) = cpu.total.system_pct {
+        bd_parts.push((format!("sys {sys:.0}%"), theme.cpu_sys));
+    }
+    if let Some(io) = cpu.total.iowait_pct {
+        bd_parts.push((format!("io {io:.0}%"), theme.cpu_iowait));
+    }
     let cpu_load = state
         .snapshot
         .load_avg
@@ -131,15 +140,19 @@ fn render_cpu_band(
         .as_ref()
         .and_then(|p| p.cpu.as_ref())
         .map(|p| (format_psi_short(&p.some), p.some.avg10));
-    let cpu_spans = vec![
-        (cpu_lead.as_str(), theme.cpu),
-        (cpu_usr.as_str(), theme.cpu),
-        (" ", theme.fg_muted),
-        (cpu_sys.as_str(), theme.cpu_sys),
-        (" ", theme.fg_muted),
-        (cpu_io.as_str(), theme.cpu_iowait),
-        (cpu_load.as_str(), theme.fg_muted),
-    ];
+    let mut cpu_spans: Vec<(&str, ratatui::style::Color)> = vec![(cpu_lead.as_str(), theme.cpu)];
+    if !bd_parts.is_empty() {
+        cpu_spans.push(("  ", theme.fg_muted));
+        for (i, (text, color)) in bd_parts.iter().enumerate() {
+            if i > 0 {
+                cpu_spans.push((" ", theme.fg_muted));
+            }
+            cpu_spans.push((text.as_str(), *color));
+        }
+    }
+    if !cpu_load.is_empty() {
+        cpu_spans.push((cpu_load.as_str(), theme.fg_muted));
+    }
     let cpu_right: Vec<(&str, ratatui::style::Color)> = match cpu_psi {
         Some((ref psi_text, avg10)) => {
             vec![
@@ -287,37 +300,7 @@ fn render_mem_gpu_band(
             );
         }
         if legend_y < m_area.bottom() {
-            let muted = Style::default().fg(theme.fg_muted);
-            let swatch = |color| {
-                if theme.no_color {
-                    Style::default()
-                } else {
-                    Style::default().fg(color)
-                }
-            };
-            let line = Line::from(vec![
-                Span::styled(" ", muted),
-                Span::styled("■", swatch(theme.mem_active)),
-                Span::styled(
-                    format!(" act {}  ", format_bytes_compact(mem.used_bytes)),
-                    muted,
-                ),
-                Span::styled("■", swatch(theme.mem_buffers)),
-                Span::styled(
-                    format!(" buf {}  ", format_bytes_compact(mem.buffers_bytes)),
-                    muted,
-                ),
-                Span::styled("■", swatch(theme.mem_cached)),
-                Span::styled(
-                    format!(" cache {}  ", format_bytes_compact(mem.cached_bytes)),
-                    muted,
-                ),
-                Span::styled("■", swatch(theme.mem_slab)),
-                Span::styled(
-                    format!(" slab {}", format_bytes_compact(mem.slab_reclaimable_bytes)),
-                    muted,
-                ),
-            ]);
+            let line = build_memory_legend(mem, m_area.width, theme);
             buf.set_line(m_area.x, legend_y, &line, m_area.width);
         }
         if swap_y < m_area.bottom() {
@@ -519,6 +502,74 @@ fn render_mem_gpu_band(
             theme,
         );
     }
+}
+
+fn build_memory_legend(
+    mem: &retch_sysinfo::MemorySnapshot,
+    width: u16,
+    theme: &Theme,
+) -> Line<'static> {
+    let muted = Style::default().fg(theme.fg_muted);
+    let swatch = |color| {
+        if theme.no_color {
+            Style::default()
+        } else {
+            Style::default().fg(color)
+        }
+    };
+    let segs = memory_segments(mem, theme);
+    let max_w = usize::from(width);
+    let formatted: Vec<_> = segs
+        .iter()
+        .map(|s| {
+            (
+                s.label,
+                s.short_label,
+                format_bytes_compact(s.bytes),
+                s.color,
+            )
+        })
+        .collect();
+
+    let tier_len = |lead: usize, space_after_swatch: usize, sep: usize, short: bool| -> usize {
+        if formatted.is_empty() {
+            return 0;
+        }
+        let body: usize = formatted
+            .iter()
+            .map(|(lbl, slbl, sz, _)| {
+                1 + space_after_swatch
+                    + if short { slbl.len() } else { lbl.len() }
+                    + 1
+                    + sz.chars().count()
+            })
+            .sum();
+        lead + body + sep * formatted.len().saturating_sub(1)
+    };
+
+    let (lead, after_swatch, sep, use_short) = if tier_len(1, 1, 2, false) <= max_w {
+        (" ", " ", "  ", false)
+    } else if tier_len(1, 1, 1, false) <= max_w {
+        (" ", " ", " ", false)
+    } else if tier_len(1, 0, 1, true) <= max_w {
+        (" ", "", " ", true)
+    } else {
+        ("", "", " ", true)
+    };
+
+    let mut spans = Vec::with_capacity(formatted.len() * 3 + 1);
+    if !lead.is_empty() {
+        spans.push(Span::styled(lead, muted));
+    }
+    for (i, (lbl, slbl, sz, color)) in formatted.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(sep, muted));
+        }
+        spans.push(Span::styled("■", swatch(color)));
+        let name = if use_short { slbl } else { lbl };
+        spans.push(Span::styled(format!("{after_swatch}{name} {sz}"), muted));
+    }
+    Line::from(spans)
 }
 
 /// Selects the most informative GPU to feature on `1 Overview` on multi-GPU hosts.
