@@ -4082,4 +4082,102 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn process_inspector_renders_named_unix_sockets_and_filters_cleanly() {
+        let theme = Theme::from_id(ThemeId::TokyoNight, false);
+        let mut state = sample_state();
+        let proc_item: retch_sysinfo::ProcessSnapshot = serde_json::from_value(serde_json::json!({
+            "pid": 612, "ppid": 1, "uid": 1000, "user": "alice", "name": "compositor",
+            "cmdline": "/usr/bin/compositor", "state": "Sleeping",
+            "cpu_pct": 4.2, "mem_rss_bytes": 134_217_728u64, "mem_virt_bytes": 268_435_456u64,
+            "mem_pct": 1.0, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+            "threads": 4, "nice": 0, "uptime_secs": 300, "start_id": 6120
+        }))
+        .unwrap();
+        state.snapshot.processes = Some(vec![proc_item]);
+
+        let mut detail = retch_sysinfo::ProcessDetail::default();
+        detail.pid = 612;
+        detail.ppid = 1;
+        detail.start_id = 6120;
+        detail.unix_sockets = Some(9);
+        detail.unix_socket_entries = serde_json::from_value(serde_json::json!([
+            {
+                "path": "/run/user/1000/wayland-0",
+                "peer_path": null,
+                "state": "Established",
+                "count": 3
+            },
+            {
+                "path": null,
+                "peer_path": "/run/user/1000/pipewire-0",
+                "state": "Established",
+                "count": 1
+            }
+        ]))
+        .expect("ProcessUnixSocket fixture");
+        state.inspected_target = Some((612, 6120));
+        state.inspected_detail = Some(detail);
+
+        let draw = |w: u16, h: u16, ui: &mut UiState| -> String {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                render_frame(f.buffer_mut(), area, &state, ui, &theme, Instant::now());
+            })
+            .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        for (w, h) in [(120u16, 40u16), (80u16, 36u16)] {
+            let mut ui = UiState {
+                active_tab: 4,
+                ..Default::default()
+            };
+            ui.proc_ui.show_inspector = true;
+            let full = draw(w, h, &mut ui);
+            assert!(
+                full.contains("UNIX"),
+                "missing UNIX badge at {w}x{h}: {full}"
+            );
+            assert!(
+                full.contains("9 Unix (4 named)"),
+                "missing named/total summary at {w}x{h}: {full}"
+            );
+            assert!(
+                full.contains("→ /run/user/1000/pipewire-0"),
+                "missing peer path at {w}x{h}: {full}"
+            );
+            assert!(
+                full.contains("(×3)"),
+                "missing multiplicity badge at {w}x{h}: {full}"
+            );
+        }
+
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.inspector_filter = "pipewire".to_string();
+        let filtered = draw(120, 40, &mut ui);
+        assert!(
+            filtered.contains("(1/2 shown)"),
+            "expected filtered heading count: {filtered}"
+        );
+        assert!(
+            filtered.contains("→ /run/user/1000/pipewire-0"),
+            "missing matched socket: {filtered}"
+        );
+        assert!(
+            !filtered.contains("/run/user/1000/wayland-0"),
+            "non-matching socket should be hidden: {filtered}"
+        );
+    }
 }
