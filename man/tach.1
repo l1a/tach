@@ -113,6 +113,10 @@ Pause or resume telemetry sampling\.
 .RS
 Decrease or increase sampling interval by 200 ms (clamped to `\f[CR]200\.\.=10000\fP` ms)\.
 .RE
+\fB`\f[CR]I\fP`\fP
+.RS
+Toggle process `\f[CR]CPU%\fP` scaling between total\-CPU mode (`\f[CR]0\-100%\fP` of all logical cores, default Solaris mode) and per\-core Irix mode (`\f[CR]0\.\.=Nx100%\fP`, showing an `\f[CR]IRIX\fP` status\-bar chip on views displaying process CPU%)\.
+.RE
 \fB`\f[CR]T\fP`\fP
 .RS
 Cycle through built\-in color theme presets (and back to any active custom or external theme)\.
@@ -252,6 +256,8 @@ By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typic
 `\f[CR]process_sort_desc\fP` \-\- boolean overriding the default sort direction for `\f[CR]process_sort\fP`
 .IP \(bu 4
 `\f[CR]process_tree\fP` \-\- boolean starting the `\f[CR]Processes\fP` tab in tree view
+.IP \(bu 4
+`\f[CR]irix_mode\fP` \-\- boolean showing per\-core process `\f[CR]CPU%\fP` (`\f[CR]0\.\.=Nx100%\fP`) instead of total CPU (`\f[CR]0\-100%\fP`, default `\f[CR]false\fP`)
 .IP \(bu 4
 `\f[CR]overview_gpu\fP` \-\- featured GPU on `\f[CR]Overview\fP` (`\f[CR]auto\fP`, adapter index, card ID, or name substring)
 .IP \(bu 4

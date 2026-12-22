@@ -119,6 +119,11 @@ const TOP_LEVEL_KEY_BLOCKS: &[(&str, &str)] = &[
 # process_tree = false"#,
     ),
     (
+        "irix_mode",
+        r#"# Show process CPU% per-core (Irix mode, 0..N*100%) instead of total CPU (0..100%).
+# irix_mode = false"#,
+    ),
+    (
         "overview_gpu",
         r#"# Featured GPU on Overview ("auto", adapter index, card ID, or name substring).
 # overview_gpu = "auto""#,
@@ -183,6 +188,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "process_sort",
     "process_sort_desc",
     "process_tree",
+    "irix_mode",
     "overview_gpu",
     "net_interface",
     "disk_device",
@@ -238,6 +244,7 @@ pub struct FileConfig {
     pub process_sort: Option<String>,
     pub process_sort_desc: Option<bool>,
     pub process_tree: Option<bool>,
+    pub irix_mode: Option<bool>,
     pub overview_gpu: Option<String>,
     pub net_interface: Option<String>,
     pub disk_device: Option<String>,
@@ -271,6 +278,7 @@ pub struct AppConfig {
     pub process_sort: SortColumn,
     pub process_sort_desc: bool,
     pub process_tree: bool,
+    pub irix_mode: bool,
     pub overview_gpu: Option<String>,
     pub net_interface: Option<String>,
     pub disk_device: Option<String>,
@@ -293,6 +301,7 @@ impl Default for AppConfig {
             process_sort: SortColumn::Cpu,
             process_sort_desc: true,
             process_tree: false,
+            irix_mode: false,
             overview_gpu: None,
             net_interface: None,
             disk_device: None,
@@ -337,6 +346,7 @@ pub struct EffectiveConfig {
     pub process_sort: String,
     pub process_sort_desc: bool,
     pub process_tree: bool,
+    pub irix_mode: bool,
     pub overview_gpu: Option<String>,
     pub net_interface: Option<String>,
     pub disk_device: Option<String>,
@@ -909,6 +919,7 @@ pub fn build_config_report(cli: &Cli, env_no_color: bool) -> Result<ConfigReport
         process_sort: merged.process_sort.config_name().to_string(),
         process_sort_desc: merged.process_sort_desc,
         process_tree: merged.process_tree,
+        irix_mode: merged.irix_mode,
         overview_gpu: merged.overview_gpu,
         net_interface: merged.net_interface,
         disk_device: merged.disk_device,
@@ -988,6 +999,7 @@ pub fn format_config_report_text(report: &ConfigReport) -> String {
     let _ = writeln!(out, "  process_sort:      {}", eff.process_sort);
     let _ = writeln!(out, "  process_sort_desc: {}", eff.process_sort_desc);
     let _ = writeln!(out, "  process_tree:      {}", eff.process_tree);
+    let _ = writeln!(out, "  irix_mode:         {}", eff.irix_mode);
     let _ = writeln!(
         out,
         "  overview_gpu:      {}",
@@ -1285,6 +1297,9 @@ fn merge_config_inner(
         .unwrap_or_else(|| cfg.process_sort.default_descending());
     if let Some(tree) = file.process_tree {
         cfg.process_tree = tree;
+    }
+    if let Some(irix) = file.irix_mode {
+        cfg.irix_mode = irix;
     }
     cfg.overview_gpu = normalize_pin_setting(file.overview_gpu.clone(), "auto");
     cfg.net_interface = normalize_pin_setting(file.net_interface.clone(), "all");
@@ -1959,6 +1974,7 @@ mod tests {
         let pid_file = FileConfig {
             process_sort: Some("pid".to_string()),
             process_tree: Some(true),
+            irix_mode: Some(true),
             overview_gpu: Some("auto".to_string()),
             net_interface: Some("all".to_string()),
             disk_device: Some("all".to_string()),
@@ -1968,6 +1984,7 @@ mod tests {
         assert_eq!(pid_cfg.process_sort, SortColumn::Pid);
         assert!(!pid_cfg.process_sort_desc);
         assert!(pid_cfg.process_tree);
+        assert!(pid_cfg.irix_mode);
         assert_eq!(pid_cfg.overview_gpu, None);
         assert_eq!(pid_cfg.net_interface, None);
         assert_eq!(pid_cfg.disk_device, None);
@@ -1993,13 +2010,16 @@ mod tests {
         let cfg_path = dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "process_sort = \"bogus\"\noverview_gpu = \"card1\"\nnet_interface = \"wlan0\"\ndisk_device = \"sda\"\n",
+            "process_sort = \"bogus\"\nirix_mode = true\noverview_gpu = \"card1\"\nnet_interface = \"wlan0\"\ndisk_device = \"sda\"\n",
         )
         .unwrap();
         let report_cli = Cli::parse_from(["tach", "--config", cfg_path.to_str().unwrap()]);
         let report = build_config_report(&report_cli, false).unwrap();
         assert_eq!(report.effective.process_sort, "cpu");
         assert!(report.effective.process_sort_desc);
+        assert!(report.effective.irix_mode);
+        let report_text = format_config_report_text(&report);
+        assert!(report_text.contains("irix_mode:         true"));
         assert_eq!(report.effective.overview_gpu.as_deref(), Some("card1"));
         assert_eq!(report.effective.net_interface.as_deref(), Some("wlan0"));
         assert_eq!(report.effective.disk_device.as_deref(), Some("sda"));
@@ -2018,6 +2038,7 @@ mod tests {
             "process_sort",
             "process_sort_desc",
             "process_tree",
+            "irix_mode",
             "overview_gpu",
             "net_interface",
             "disk_device",

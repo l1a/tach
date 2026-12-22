@@ -189,6 +189,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
         global_entries.push(("r", "Force immediate telemetry refresh"));
     }
     global_entries.extend([
+        ("I", "Toggle process CPU% scale (total vs per-core Irix)"),
         ("T", "Cycle color theme preset"),
         ("? / h / Esc", "Toggle or close this help overlay"),
         ("q / Ctrl-C", "Quit tach cleanly"),
@@ -383,6 +384,7 @@ mod tests {
             " tach — Overview Controls (? / Esc to close) "
         );
         assert!(all_keys(&ov_single).contains(&"m"));
+        assert!(all_keys(&ov_single).contains(&"I"));
         assert!(all_keys(&ov_single).contains(&"Enter"));
         assert!(all_keys(&ov_single).contains(&"r"));
         assert!(!all_keys(&ov_single).contains(&"G / Esc"));

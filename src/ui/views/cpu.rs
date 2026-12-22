@@ -188,11 +188,13 @@ fn cpu_breakdown_columns(
 }
 
 /// Renders the `2 CPU` deep-dive view.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     buf: &mut Buffer,
     area: Rect,
     state: &TelemetryState,
     scroll_frac: f64,
+    irix_mode: bool,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -365,7 +367,15 @@ pub fn render(
             procs_h,
         );
         let metric = format!("{} active  Enter: Processes", procs.len());
-        render_top_procs_table(buf, procs_area, procs, &metric, theme);
+        render_top_procs_table(
+            buf,
+            procs_area,
+            procs,
+            state.logical_cores(),
+            irix_mode,
+            &metric,
+            theme,
+        );
     }
 }
 

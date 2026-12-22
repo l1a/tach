@@ -94,6 +94,25 @@ pub struct TelemetryState {
     pub inspected_env: InspectedEnv,
 }
 
+impl TelemetryState {
+    /// Returns the effective logical CPU core count (`>= 1`) for process CPU% scaling,
+    /// preferring live per-core telemetry over startup topology so CPU hot-plug/offline
+    /// changes stay reflected.
+    pub fn logical_cores(&self) -> usize {
+        if let Some(live) = self
+            .snapshot
+            .cpu
+            .as_ref()
+            .map(|c| c.cores.len())
+            .filter(|&n| n > 0)
+        {
+            live
+        } else {
+            self.static_hw.cpu_topology.logical_cores.max(1)
+        }
+    }
+}
+
 /// Control messages sent from the UI thread to the background collector.
 #[derive(Debug, Clone, Copy)]
 pub enum CollectorCommand {
