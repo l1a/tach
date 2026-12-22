@@ -282,11 +282,34 @@ pub fn render_tab_bar(
     hitboxes
 }
 
-/// Renders the keycap-grammar bottom status bar with optional status message / mode chips.
+/// Width-adaptive shortcut groups rendered in the bottom status bar.
+///
+/// `primary` hints appear first, `extra` hints are progressively added when wide spacing fits
+/// within the available width (after reserving active mode chips), and `tail` hints (such as
+/// `? Help` and `q Quit`) are always pinned last so they are never crowded out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatusHints<'a> {
+    pub primary: &'a [(&'a str, &'a str)],
+    pub extra: &'a [(&'a str, &'a str)],
+    pub tail: &'a [(&'a str, &'a str)],
+}
+
+fn measure_hints(items: &[(&str, &str)], item_sep_w: usize, key_sep_w: usize) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let body: usize = items
+        .iter()
+        .map(|(k, l)| k.chars().count() + 2 + key_sep_w + l.chars().count())
+        .sum();
+    1 + body + items.len().saturating_sub(1) * item_sep_w
+}
+
+/// Renders the keycap-grammar bottom status bar with width-adaptive hints and mode chips.
 pub fn render_status_bar(
     buf: &mut Buffer,
     area: Rect,
-    hints: &[(&str, &str)],
+    hints: &StatusHints<'_>,
     mode_chips: &[(&str, bool)],
     toast: Option<&str>,
     theme: &Theme,
@@ -320,25 +343,59 @@ pub fn render_status_bar(
     };
     let hints_budget = (area.width as usize).saturating_sub(right_reserve);
 
-    let base_chars: usize = hints
-        .iter()
-        .map(|(key, label)| key.chars().count() + 2 + label.chars().count())
-        .sum();
-    let count = hints.len();
-    let gaps = count.saturating_sub(1);
-    let wide_w = 1 + base_chars + count + gaps * 2;
-    let med_w = 1 + base_chars + count + gaps;
-    let (item_sep, key_sep) = if wide_w <= hints_budget {
-        ("  ", " ")
-    } else if med_w <= hints_budget {
-        (" ", " ")
+    let mut base: Vec<(&str, &str)> =
+        Vec::with_capacity(hints.primary.len() + hints.extra.len() + hints.tail.len());
+    base.extend_from_slice(hints.primary);
+    base.extend_from_slice(hints.tail);
+
+    let (chosen, item_sep, key_sep) = if measure_hints(&base, 2, 1) <= hints_budget {
+        let mut selected: Vec<(&str, &str)> =
+            Vec::with_capacity(hints.primary.len() + hints.extra.len() + hints.tail.len());
+        selected.extend_from_slice(hints.primary);
+        for &item in hints.extra {
+            let mut cand = selected.clone();
+            cand.push(item);
+            cand.extend_from_slice(hints.tail);
+            if measure_hints(&cand, 2, 1) <= hints_budget {
+                selected.push(item);
+            }
+        }
+        selected.extend_from_slice(hints.tail);
+        (selected, "  ", " ")
+    } else if measure_hints(&base, 1, 1) <= hints_budget {
+        (base, " ", " ")
+    } else if measure_hints(&base, 1, 0) <= hints_budget {
+        (base, " ", "")
     } else {
-        (" ", "")
+        let mut selected: Vec<(&str, &str)> =
+            Vec::with_capacity(hints.primary.len() + hints.tail.len());
+        if measure_hints(hints.tail, 1, 0) <= hints_budget {
+            for &item in hints.primary {
+                let mut cand = selected.clone();
+                cand.push(item);
+                cand.extend_from_slice(hints.tail);
+                if measure_hints(&cand, 1, 0) <= hints_budget {
+                    selected.push(item);
+                } else {
+                    break;
+                }
+            }
+            selected.extend_from_slice(hints.tail);
+        } else {
+            for &item in hints.tail.iter().rev() {
+                let mut cand = vec![item];
+                cand.extend_from_slice(&selected);
+                if measure_hints(&cand, 1, 0) <= hints_budget {
+                    selected = cand;
+                }
+            }
+        }
+        (selected, " ", "")
     };
 
     let mut spans: Vec<Span<'_>> = Vec::new();
     spans.push(Span::styled(" ", bg_style));
-    for (i, (key, label)) in hints.iter().enumerate() {
+    for (i, (key, label)) in chosen.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(item_sep, bg_style));
         }
@@ -567,20 +624,60 @@ mod tests {
         let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
         let area = Rect::new(0, 0, 80, 1);
         let mut buf = Buffer::empty(area);
-        let hints = [
-            ("1-6", "Tabs"),
-            ("Space", "Pause"),
-            ("+/-", "Rate"),
-            ("T", "Theme"),
-            ("m", "Mirror"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ];
+        let hints = StatusHints {
+            primary: &[
+                ("m", "Mirror"),
+                ("I", "CPU%"),
+                ("Space", "Pause"),
+                ("+/-", "Rate"),
+            ],
+            extra: &[("r", "Refresh"), ("T", "Theme"), ("Enter", "Procs")],
+            tail: &[("?", "Help"), ("q", "Quit")],
+        };
         render_status_bar(&mut buf, area, &hints, &[("STACKED", true)], None, &theme);
         let line: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(
             line.contains("Quit [STACKED]") || line.contains("Quit  [STACKED]"),
             "expected Quit separated from [STACKED] at 80 cols: {line:?}"
+        );
+        assert!(
+            line.contains("Help"),
+            "expected pinned Help at 80 cols: {line:?}"
+        );
+        assert!(
+            !line.contains("Refresh"),
+            "extra Refresh should be omitted cleanly at 80 cols with [STACKED]: {line:?}"
+        );
+
+        // Wide 120-col terminal progressively reveals extra hints while keeping tail last.
+        let wide_area = Rect::new(0, 0, 120, 1);
+        let mut wide_buf = Buffer::empty(wide_area);
+        render_status_bar(
+            &mut wide_buf,
+            wide_area,
+            &hints,
+            &[("STACKED", true)],
+            None,
+            &theme,
+        );
+        let wide_line: String = (0..120).map(|x| wide_buf[(x, 0)].symbol()).collect();
+        assert!(
+            wide_line.contains("Refresh")
+                && wide_line.contains("Theme")
+                && wide_line.contains("Procs")
+                && wide_line.contains("Help")
+                && wide_line.contains("Quit"),
+            "expected extra hints and pinned tail at 120 cols: {wide_line:?}"
+        );
+
+        // Narrow 48-col terminal drops whole hints instead of mid-word clipping and preserves tail.
+        let narrow_area = Rect::new(0, 0, 48, 1);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        render_status_bar(&mut narrow_buf, narrow_area, &hints, &[], None, &theme);
+        let narrow_line: String = (0..48).map(|x| narrow_buf[(x, 0)].symbol()).collect();
+        assert!(
+            narrow_line.contains("Help") && narrow_line.contains("Quit"),
+            "expected pinned tail preserved at 48 cols: {narrow_line:?}"
         );
     }
 }

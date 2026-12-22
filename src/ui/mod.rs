@@ -18,7 +18,7 @@ use crate::collector::TelemetryState;
 use crate::format::{format_temp, format_watts};
 use crate::ui::theme::Theme;
 use crate::ui::views::processes::ProcessUiState;
-use crate::ui::widgets::chrome::{TabHitbox, render_status_bar, render_tab_bar};
+use crate::ui::widgets::chrome::{StatusHints, TabHitbox, render_status_bar, render_tab_bar};
 use crate::ui::widgets::glow_bar::BarAnimations;
 
 /// Returns a theme-aware severity color for a 10-second PSI stall percentage.
@@ -182,159 +182,222 @@ pub fn render_frame(
         views::help::render_help_modal(buf, area, &help_ctx, theme);
     }
 
-    let hints: &[(&str, &str)] = if ui.show_help {
-        &[("Esc/?/h/q", "Close")]
-    } else if ui.proc_ui.signal_modal.is_some() {
+    const COMMON_TAIL: &[(&str, &str)] = &[("?", "Help"), ("q", "Quit")];
+    let env_reveal_hints: &[(&str, &str)] = if ui.proc_ui.reveal_env_secrets {
         &[
-            ("↑/↓ j/k", "Signal"),
-            ("Enter", "Send"),
-            ("Esc/q", "Cancel"),
+            ("Esc/i", "Close"),
+            ("e", "Hide Env"),
+            ("v", "Mask"),
+            ("↑/↓", "Scroll"),
+            ("/", "Filter"),
         ]
+    } else {
+        &[
+            ("Esc/i", "Close"),
+            ("e", "Hide Env"),
+            ("v", "Reveal"),
+            ("↑/↓", "Scroll"),
+            ("/", "Filter"),
+        ]
+    };
+    let hints = if ui.show_help {
+        StatusHints {
+            primary: &[("Esc/?/h/q", "Close")],
+            extra: &[],
+            tail: &[],
+        }
+    } else if ui.proc_ui.signal_modal.is_some() {
+        StatusHints {
+            primary: &[
+                ("↑/↓ j/k", "Signal"),
+                ("Enter", "Send"),
+                ("Esc/q", "Cancel"),
+            ],
+            extra: &[],
+            tail: &[],
+        }
     } else if ui.active_tab == 4
         && (ui.proc_ui.filter_active
             || (ui.proc_ui.show_inspector && ui.proc_ui.inspector_filter_active))
     {
-        &[("Enter", "Keep"), ("Backspace", "Del"), ("Esc", "Clear")]
+        StatusHints {
+            primary: &[("Enter", "Keep"), ("Backspace", "Del"), ("Esc", "Clear")],
+            extra: &[],
+            tail: &[],
+        }
     } else {
         match ui.active_tab {
-            0 if state.snapshot.gpus.as_deref().is_some_and(|g| g.len() > 1) => &[
-                ("1-6", "Tabs"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("G", "GPU"),
-                ("m", "Mirror"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            0 => &[
-                ("1-6", "Tabs"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("T", "Theme"),
-                ("m", "Mirror"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            1 => &[
-                ("1-6", "Tabs"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("r", "Refresh"),
-                ("T", "Theme"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            2 if ui.gpu_ui.has_processes() => &[
-                ("1-6", "Tabs"),
-                ("↑/↓", "Proc"),
-                ("s", "Sort"),
-                ("Enter", "Inspect"),
-                ("Space", "Pause"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            2 => &[
-                ("1-6", "Tabs"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("r", "Refresh"),
-                ("T", "Theme"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            3 if ui.io_ui.overflow_count() >= 2 => &[
-                ("1-6", "Tabs"),
-                ("↑/↓", "Scroll"),
-                ("←/→", "Pane"),
-                ("Space", "Pause"),
-                ("m", "Mirror"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            3 if ui.io_ui.overflow_count() == 1 => &[
-                ("1-6", "Tabs"),
-                ("↑/↓", "Scroll"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("m", "Mirror"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            3 => &[
-                ("1-6", "Tabs"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("n/d", "Pin"),
-                ("m", "Mirror"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            4 if ui.proc_ui.show_inspector && ui.proc_ui.show_env => &[
-                ("Esc/i", "Close"),
-                ("e", "Hide Env"),
-                (
-                    "v",
-                    if ui.proc_ui.reveal_env_secrets {
-                        "Mask"
-                    } else {
-                        "Reveal"
-                    },
-                ),
-                ("↑/↓", "Scroll"),
-                ("←/→", "Proc"),
-                ("s/r", "Sort"),
-                ("/", "Filter"),
-            ],
-            4 if ui.proc_ui.show_inspector => &[
-                ("Esc/i", "Close"),
-                ("↑/↓", "Scroll"),
-                ("←/→", "Proc"),
-                ("s/r", "Sort"),
-                ("e", "Env"),
-                ("/", "Filter"),
-                ("y", "Copy"),
-                ("q", "Quit"),
-            ],
-            4 if ui.proc_ui.tree_view && ui.proc_ui.filter.trim().is_empty() => &[
-                ("1-6", "Tabs"),
-                ("/", "Filter"),
-                ("t", "Flat"),
-                ("z/Z", "Fold"),
-                ("s", "Sort"),
-                ("r", "Order"),
-                ("i", "Info"),
-                ("K", "Sig"),
-                ("q", "Quit"),
-            ],
-            4 => &[
-                ("1-6", "Tabs"),
-                ("/", "Filter"),
-                ("t", "Tree"),
-                ("s", "Sort"),
-                ("r", "Order"),
-                ("i", "Info"),
-                ("K", "Signal"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            5 => &[
-                ("1-6", "Tabs"),
-                ("↑/↓ j/k", "Scroll"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("T", "Theme"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
-            _ => &[
-                ("1-6", "Tabs"),
-                ("Space", "Pause"),
-                ("+/-", "Rate"),
-                ("r", "Refresh"),
-                ("T", "Theme"),
-                ("?", "Help"),
-                ("q", "Quit"),
-            ],
+            0 if state.snapshot.gpus.as_deref().is_some_and(|g| g.len() > 1) => StatusHints {
+                primary: &[
+                    ("m", "Mirror"),
+                    ("G", "GPU"),
+                    ("I", "CPU%"),
+                    ("Space", "Pause"),
+                ],
+                extra: &[
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                    ("Enter", "Procs"),
+                ],
+                tail: COMMON_TAIL,
+            },
+            0 => StatusHints {
+                primary: &[
+                    ("m", "Mirror"),
+                    ("I", "CPU%"),
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                ],
+                extra: &[("r", "Refresh"), ("T", "Theme"), ("Enter", "Procs")],
+                tail: COMMON_TAIL,
+            },
+            1 => StatusHints {
+                primary: &[
+                    ("I", "CPU%"),
+                    ("Enter", "Procs"),
+                    ("Space", "Pause"),
+                    ("r", "Refresh"),
+                ],
+                extra: &[("+/-", "Rate"), ("T", "Theme")],
+                tail: COMMON_TAIL,
+            },
+            2 if ui.gpu_ui.has_processes() => StatusHints {
+                primary: &[
+                    ("↑/↓", "Proc"),
+                    ("s/R", "Sort"),
+                    ("Enter", "Inspect"),
+                    ("I", "CPU%"),
+                ],
+                extra: &[
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                ],
+                tail: COMMON_TAIL,
+            },
+            2 => StatusHints {
+                primary: &[
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                ],
+                extra: &[("I", "CPU%")],
+                tail: COMMON_TAIL,
+            },
+            3 if ui.io_ui.overflow_count() >= 2 => StatusHints {
+                primary: &[
+                    ("↑/↓", "Scroll"),
+                    ("←/→", "Pane"),
+                    ("n/d", "Pin"),
+                    ("m", "Mirror"),
+                ],
+                extra: &[
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                ],
+                tail: COMMON_TAIL,
+            },
+            3 if ui.io_ui.overflow_count() == 1 => StatusHints {
+                primary: &[
+                    ("↑/↓", "Scroll"),
+                    ("n/d", "Pin"),
+                    ("m", "Mirror"),
+                    ("Space", "Pause"),
+                ],
+                extra: &[("+/-", "Rate"), ("r", "Refresh"), ("T", "Theme")],
+                tail: COMMON_TAIL,
+            },
+            3 => StatusHints {
+                primary: &[
+                    ("n/d", "Pin"),
+                    ("m", "Mirror"),
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                ],
+                extra: &[("r", "Refresh"), ("T", "Theme")],
+                tail: COMMON_TAIL,
+            },
+            4 if ui.proc_ui.show_inspector && ui.proc_ui.show_env => StatusHints {
+                primary: env_reveal_hints,
+                extra: &[
+                    ("←/→", "Proc"),
+                    ("s/r", "Sort"),
+                    ("I", "CPU%"),
+                    ("y", "Copy"),
+                    ("K", "Sig"),
+                ],
+                tail: COMMON_TAIL,
+            },
+            4 if ui.proc_ui.show_inspector => StatusHints {
+                primary: &[
+                    ("Esc/i", "Close"),
+                    ("↑/↓", "Scroll"),
+                    ("←/→", "Proc"),
+                    ("I", "CPU%"),
+                    ("e", "Env"),
+                ],
+                extra: &[
+                    ("/", "Filter"),
+                    ("s/r", "Sort"),
+                    ("y", "Copy"),
+                    ("K", "Sig"),
+                ],
+                tail: COMMON_TAIL,
+            },
+            4 if ui.proc_ui.tree_view && ui.proc_ui.filter.trim().is_empty() => StatusHints {
+                primary: &[
+                    ("/", "Filter"),
+                    ("t", "Flat"),
+                    ("z/Z", "Fold"),
+                    ("s/r", "Sort"),
+                    ("I", "CPU%"),
+                    ("i", "Info"),
+                ],
+                extra: &[
+                    ("K", "Signal"),
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("T", "Theme"),
+                ],
+                tail: COMMON_TAIL,
+            },
+            4 => StatusHints {
+                primary: &[
+                    ("/", "Filter"),
+                    ("t", "Tree"),
+                    ("s/r", "Sort"),
+                    ("I", "CPU%"),
+                    ("i", "Info"),
+                    ("K", "Sig"),
+                ],
+                extra: &[("Space", "Pause"), ("+/-", "Rate"), ("T", "Theme")],
+                tail: COMMON_TAIL,
+            },
+            5 => StatusHints {
+                primary: &[
+                    ("↑/↓ j/k", "Scroll"),
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                ],
+                extra: &[("T", "Theme")],
+                tail: COMMON_TAIL,
+            },
+            _ => StatusHints {
+                primary: &[
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                ],
+                extra: &[],
+                tail: COMMON_TAIL,
+            },
         }
     };
     let active_toast = ui.toast.as_ref().and_then(|(msg, until)| {
@@ -353,7 +416,7 @@ pub fn render_frame(
         ("STACKED", !ui.mirrored && matches!(ui.active_tab, 0 | 3)),
         ("NO-COLOR", theme.no_color),
     ];
-    render_status_bar(buf, chunks[2], hints, &chips, active_toast, theme);
+    render_status_bar(buf, chunks[2], &hints, &chips, active_toast, theme);
 }
 
 fn build_right_pill(state: &TelemetryState, theme: &Theme, width: u16) -> String {
@@ -1647,16 +1710,16 @@ mod tests {
             let row_text = |y: u16| -> String { (0..w).map(|x| buf[(x, y)].symbol()).collect() };
             let status = row_text(h - 1);
             assert!(
-                status.contains("[s]") && status.contains("Sort"),
+                status.contains("[s/r]") && status.contains("Sort"),
                 "missing Sort hint at {w}x{h}: {status:?}"
             );
             assert!(
-                status.contains("[r]") && status.contains("Order"),
-                "missing Order hint at {w}x{h}: {status:?}"
+                status.contains("[I]") && status.contains("CPU%"),
+                "missing CPU% scale hint at {w}x{h}: {status:?}"
             );
             assert!(
-                status.contains("Quit"),
-                "Quit hint clipped on Processes tab at {w}x{h}: {status:?}"
+                status.contains("Help") && status.contains("Quit"),
+                "Help/Quit hint clipped on Processes tab at {w}x{h}: {status:?}"
             );
             let hdr_row = row_text(ui.proc_ui.header_row);
             assert!(
@@ -2805,8 +2868,12 @@ mod tests {
                     "expected scrollbar track at {w}x{h}"
                 );
                 let status = row_text(h - 1);
+                let has_expected = status.contains("Scroll")
+                    && status.contains("Proc")
+                    && status.contains("CPU%")
+                    && (w < 120 || status.contains("Sort"));
                 assert!(
-                    status.contains("Scroll") && status.contains("Proc") && status.contains("Sort"),
+                    has_expected,
                     "unexpected inspector status hints at {w}x{h}: {status:?}"
                 );
             }
@@ -3073,14 +3140,27 @@ mod tests {
             state.snapshot.filesystems = Some(Vec::new());
             let mut ui = UiState::default();
 
-            // 1 Overview: Mirror and Quit (active_tab defaults to 0).
+            // 1 Overview: Mirror, CPU%, Help, and Quit (active_tab defaults to 0).
             let s0 = status_for(w, h, &state, &mut ui);
             assert!(
-                s0.contains("Mirror") && s0.contains("Quit"),
+                s0.contains("Mirror")
+                    && s0.contains("CPU%")
+                    && s0.contains("Help")
+                    && s0.contains("Quit"),
                 "{w}x{h}: {s0:?}"
             );
+            assert!(
+                !s0.contains("Tabs"),
+                "redundant Tabs hint at {w}x{h}: {s0:?}"
+            );
+            if w >= 120 {
+                assert!(
+                    s0.contains("Refresh") && s0.contains("Theme") && s0.contains("Procs"),
+                    "expected extra Overview hints at {w}x{h}: {s0:?}"
+                );
+            }
 
-            // 2 CPU & 3 GPU/NPU: Refresh and Quit, never Mirror (when GPU procs empty).
+            // 2 CPU & 3 GPU/NPU: Refresh, Help, and Quit, never Mirror (when GPU procs empty).
             if let Some(ref mut gpus) = state.snapshot.gpus {
                 for g in gpus {
                     g.processes.clear();
@@ -3091,12 +3171,18 @@ mod tests {
                 let s = status_for(w, h, &state, &mut ui);
                 assert!(!s.contains("Mirror"), "tab {tab} {w}x{h}: {s:?}");
                 assert!(
-                    s.contains("Refresh") && s.contains("Quit"),
+                    s.contains("Refresh") && s.contains("Help") && s.contains("Quit"),
                     "tab {tab} {w}x{h}: {s:?}"
                 );
+                if tab == 1 {
+                    assert!(
+                        s.contains("CPU%") && s.contains("Procs"),
+                        "tab 1 {w}x{h}: {s:?}"
+                    );
+                }
             }
 
-            // 3 GPU/NPU with active GPU processes: Proc, Sort, Inspect, never Mirror.
+            // 3 GPU/NPU with active GPU processes: Proc, Sort, Inspect, CPU%, Help, Quit, never Mirror.
             {
                 let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
                 gp.pid = 4242;
@@ -3112,17 +3198,23 @@ mod tests {
                 assert!(
                     s2_procs.contains("Proc")
                         && s2_procs.contains("Sort")
-                        && s2_procs.contains("Inspect"),
+                        && s2_procs.contains("Inspect")
+                        && s2_procs.contains("CPU%")
+                        && s2_procs.contains("Help")
+                        && s2_procs.contains("Quit"),
                     "{w}x{h}: {s2_procs:?}"
                 );
                 state.snapshot.gpus = saved_gpus;
             }
 
-            // 4 Net/Disk: Mirror always; Scroll/Pane reflect overflow count.
+            // 4 Net/Disk: Mirror, Pin, Help, Quit always; Scroll/Pane reflect overflow count.
             ui.active_tab = 3;
             let s3_none = status_for(w, h, &state, &mut ui);
             assert!(
-                s3_none.contains("Mirror") && s3_none.contains("Quit"),
+                s3_none.contains("Mirror")
+                    && s3_none.contains("Pin")
+                    && s3_none.contains("Help")
+                    && s3_none.contains("Quit"),
                 "{w}x{h}: {s3_none:?}"
             );
             assert!(
@@ -3133,7 +3225,11 @@ mod tests {
             state.snapshot.net_io = Some(mk_nets(18));
             let s3_one = status_for(w, h, &state, &mut ui);
             assert!(
-                s3_one.contains("Mirror") && s3_one.contains("Scroll"),
+                s3_one.contains("Mirror")
+                    && s3_one.contains("Pin")
+                    && s3_one.contains("Scroll")
+                    && s3_one.contains("Help")
+                    && s3_one.contains("Quit"),
                 "{w}x{h}: {s3_one:?}"
             );
             assert!(!s3_one.contains("Pane"), "{w}x{h}: {s3_one:?}");
@@ -3142,17 +3238,24 @@ mod tests {
             let s3_multi = status_for(w, h, &state, &mut ui);
             assert!(
                 s3_multi.contains("Mirror")
+                    && s3_multi.contains("Pin")
                     && s3_multi.contains("Scroll")
-                    && s3_multi.contains("Pane"),
+                    && s3_multi.contains("Pane")
+                    && s3_multi.contains("Help")
+                    && s3_multi.contains("Quit"),
                 "{w}x{h}: {s3_multi:?}"
             );
 
-            // 5 Processes: table, filter, inspector, and signal modal.
+            // 5 Processes: table, filter, inspector, env, tree, and signal modal.
             ui.active_tab = 4;
             let s4_tbl = status_for(w, h, &state, &mut ui);
             assert!(!s4_tbl.contains("Mirror"), "{w}x{h}: {s4_tbl:?}");
             assert!(
-                s4_tbl.contains("Sort") && s4_tbl.contains("Order") && s4_tbl.contains("Quit"),
+                s4_tbl.contains("[s/r]")
+                    && s4_tbl.contains("Sort")
+                    && s4_tbl.contains("CPU%")
+                    && s4_tbl.contains("Help")
+                    && s4_tbl.contains("Quit"),
                 "{w}x{h}: {s4_tbl:?}"
             );
 
@@ -3175,12 +3278,25 @@ mod tests {
                 s4_insp.contains("Close")
                     && s4_insp.contains("Scroll")
                     && s4_insp.contains("Proc")
-                    && s4_insp.contains("Sort")
+                    && s4_insp.contains("CPU%")
                     && s4_insp.contains("Env")
-                    && s4_insp.contains("Filter")
-                    && s4_insp.contains("Copy"),
+                    && s4_insp.contains("Help")
+                    && s4_insp.contains("Quit"),
                 "{w}x{h}: {s4_insp:?}"
             );
+            if w >= 120 {
+                assert!(
+                    s4_insp.contains("Filter")
+                        && s4_insp.contains("Sort")
+                        && s4_insp.contains("Copy"),
+                    "expected extra Inspector hints at {w}x{h}: {s4_insp:?}"
+                );
+                let s4_insp_wide = status_for(132, h, &state, &mut ui);
+                assert!(
+                    s4_insp_wide.contains("Sig"),
+                    "expected Sig hint in Inspector at 132x{h}: {s4_insp_wide:?}"
+                );
+            }
 
             ui.proc_ui.show_env = true;
             let s4_env = status_for(w, h, &state, &mut ui);
@@ -3189,11 +3305,17 @@ mod tests {
                     && s4_env.contains("Hide Env")
                     && s4_env.contains("Reveal")
                     && s4_env.contains("Scroll")
-                    && s4_env.contains("Proc")
-                    && s4_env.contains("Sort")
-                    && s4_env.contains("Filter"),
+                    && s4_env.contains("Filter")
+                    && s4_env.contains("Help")
+                    && s4_env.contains("Quit"),
                 "{w}x{h}: {s4_env:?}"
             );
+            if w >= 120 {
+                assert!(
+                    s4_env.contains("Proc") && s4_env.contains("Sort") && s4_env.contains("CPU%"),
+                    "expected extra Env Inspector hints at {w}x{h}: {s4_env:?}"
+                );
+            }
             ui.proc_ui.show_env = false;
 
             ui.proc_ui.inspector_filter_active = true;
@@ -3209,11 +3331,36 @@ mod tests {
             let s4_tree = status_for(w, h, &state, &mut ui);
             assert!(
                 s4_tree.contains("Fold")
+                    && s4_tree.contains("[s/r]")
                     && s4_tree.contains("Sort")
-                    && s4_tree.contains("Order")
+                    && s4_tree.contains("CPU%")
+                    && s4_tree.contains("Help")
                     && s4_tree.contains("Quit"),
                 "{w}x{h}: {s4_tree:?}"
             );
+
+            // With [IRIX] chip active at 80x24, Quit and Help remain unclipped and separated.
+            if w == 80 {
+                ui.irix_mode = true;
+                for (tree, insp) in [(false, false), (true, false), (false, true)] {
+                    ui.proc_ui.tree_view = tree;
+                    ui.proc_ui.show_inspector = insp;
+                    let s_irix = status_for(w, h, &state, &mut ui);
+                    assert!(
+                        s_irix.contains("Help")
+                            && s_irix.contains("Quit")
+                            && s_irix.contains("[IRIX]"),
+                        "tree={tree} insp={insp} at {w}x{h}: {s_irix:?}"
+                    );
+                    let quit_pos = s_irix.find("Quit").unwrap();
+                    let chip_pos = s_irix.find("[IRIX]").unwrap();
+                    assert!(
+                        chip_pos > quit_pos + "Quit".len(),
+                        "Quit collided with [IRIX] (tree={tree} insp={insp}) at {w}x{h}: {s_irix:?}"
+                    );
+                }
+                ui.irix_mode = false;
+            }
             ui.proc_ui.tree_view = false;
             ui.proc_ui.show_inspector = true;
 
@@ -3226,12 +3373,15 @@ mod tests {
             ui.proc_ui.signal_modal = None;
             ui.proc_ui.show_inspector = false;
 
-            // 6 Sensors: Scroll and Quit, never Mirror.
+            // 6 Sensors: Scroll, Refresh, Help, and Quit, never Mirror.
             ui.active_tab = 5;
             let s5 = status_for(w, h, &state, &mut ui);
             assert!(!s5.contains("Mirror"), "{w}x{h}: {s5:?}");
             assert!(
-                s5.contains("Scroll") && s5.contains("Quit"),
+                s5.contains("Scroll")
+                    && s5.contains("Refresh")
+                    && s5.contains("Help")
+                    && s5.contains("Quit"),
                 "{w}x{h}: {s5:?}"
             );
 
