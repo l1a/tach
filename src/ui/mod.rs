@@ -40,6 +40,7 @@ pub(crate) fn psi_severity_color(avg10: f32, theme: &Theme) -> Color {
 pub struct UiState {
     pub active_tab: usize,
     pub mirrored: bool,
+    pub irix_mode: bool,
     pub overview_gpu_pin: Option<String>,
     pub show_help: bool,
     pub sensors_scroll: usize,
@@ -95,6 +96,7 @@ pub fn render_frame(
             state,
             frac,
             ui.mirrored,
+            ui.irix_mode,
             ui.overview_gpu_pin.as_deref(),
             ui.io_ui.pinned_net.as_deref(),
             ui.io_ui.pinned_disk.as_deref(),
@@ -102,12 +104,22 @@ pub fn render_frame(
             now,
             theme,
         ),
-        1 => views::cpu::render(buf, content, state, frac, &mut ui.bar_anims, now, theme),
+        1 => views::cpu::render(
+            buf,
+            content,
+            state,
+            frac,
+            ui.irix_mode,
+            &mut ui.bar_anims,
+            now,
+            theme,
+        ),
         2 => views::gpu::render(
             buf,
             content,
             state,
             frac,
+            ui.irix_mode,
             &mut ui.gpu_ui,
             &mut ui.bar_anims,
             now,
@@ -132,6 +144,8 @@ pub fn render_frame(
                 content,
                 procs,
                 gpus,
+                state.logical_cores(),
+                ui.irix_mode,
                 state.inspected_detail.as_ref(),
                 state.inspected_target,
                 Some(&state.inspected_history),
@@ -332,6 +346,10 @@ pub fn render_frame(
     });
     let chips = [
         ("PAUSED", state.paused),
+        (
+            "IRIX",
+            ui.irix_mode && matches!(ui.active_tab, 0 | 1 | 2 | 4),
+        ),
         ("STACKED", !ui.mirrored && matches!(ui.active_tab, 0 | 3)),
         ("NO-COLOR", theme.no_color),
     ];
@@ -4536,5 +4554,148 @@ mod tests {
             !filtered.contains("/run/user/1000/wayland-0"),
             "non-matching socket should be hidden: {filtered}"
         );
+    }
+
+    #[test]
+    fn process_cpu_scaling_applies_across_all_views_and_irix_toggle() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut state = sample_state();
+        Arc::make_mut(&mut state.static_hw)
+            .cpu_topology
+            .logical_cores = 12;
+        Arc::make_mut(&mut state.static_hw).npus.clear();
+        state.snapshot.npus = None;
+        state.snapshot.battery = None;
+        if let Some(ref mut cpu) = state.snapshot.cpu {
+            let template = cpu.cores[0].clone();
+            cpu.cores = (0..12)
+                .map(|i| {
+                    let mut c = template.clone();
+                    c.id = i;
+                    c
+                })
+                .collect();
+        }
+        let proc_item: retch_sysinfo::ProcessSnapshot = serde_json::from_value(serde_json::json!({
+            "pid": 777, "ppid": 1, "uid": 1000, "user": "alice", "name": "compiler",
+            "cmdline": "/usr/bin/compiler --jobs 4", "state": "Running",
+            "cpu_pct": 287.0, "mem_rss_bytes": 268_435_456u64, "mem_virt_bytes": 536_870_912u64,
+            "mem_pct": 2.0, "disk_read_bytes_per_sec": null, "disk_write_bytes_per_sec": null,
+            "threads": 4, "nice": 0, "uptime_secs": 42, "start_id": 7770
+        }))
+        .unwrap();
+        state.snapshot.processes = Some(vec![proc_item.clone()]);
+        state.inspected_target = Some((777, 7770));
+        state.inspected_history.reset(Some((777, 7770)));
+        let mut earlier = proc_item.clone();
+        earlier.cpu_pct = 96.0;
+        state.inspected_history.push_proc(&earlier);
+        state.inspected_history.push_proc(&proc_item);
+
+        let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
+        gp.pid = 777;
+        gp.kind = retch_sysinfo::GpuProcessKind::Compute;
+        gp.util_pct = Some(40.0);
+        gp.mem_bytes = Some(512 * 1024 * 1024);
+        let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu.name = "Test GPU".to_string();
+        gpu.card_id = Some("card0".to_string());
+        gpu.vendor = Some("AMD".to_string());
+        gpu.util_pct = Some(40);
+        gpu.processes = vec![gp];
+        state.snapshot.gpus = Some(vec![gpu]);
+
+        let draw = |ui: &mut UiState| -> (String, String) {
+            let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                render_frame(f.buffer_mut(), area, &state, ui, &theme, Instant::now());
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let full: String = buf.content().iter().map(|c| c.symbol()).collect();
+            let status: String = (0..120).map(|x| buf[(x, 35)].symbol()).collect();
+            (full, status)
+        };
+
+        // Default Solaris mode across Overview (0), CPU (1), GPU/NPU (2), and Processes (4).
+        for tab in [0usize, 1, 2, 4] {
+            let mut ui = UiState {
+                active_tab: tab,
+                ..Default::default()
+            };
+            let (full, status) = draw(&mut ui);
+            assert!(
+                full.contains("23.9%"),
+                "expected Solaris 23.9% on tab {tab}: {full}"
+            );
+            assert!(
+                !full.contains("287.0%"),
+                "unexpected raw Irix 287.0% on tab {tab}: {full}"
+            );
+            assert!(
+                !status.contains("IRIX"),
+                "unexpected IRIX chip on tab {tab} in default mode: {status}"
+            );
+        }
+
+        // Inspector default Solaris mode shows total % + core equivalent.
+        let mut insp_ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        insp_ui.proc_ui.show_inspector = true;
+        let (insp_sol, _) = draw(&mut insp_ui);
+        assert!(
+            insp_sol.contains("23.9% (2.87/12c)"),
+            "missing Solaris inspector CPU readout: {insp_sol}"
+        );
+        assert!(
+            insp_sol.contains("pk 23.9% (2.87c)"),
+            "missing Solaris inspector trend peak: {insp_sol}"
+        );
+
+        // Irix mode across Overview (0), CPU (1), GPU/NPU (2), Processes (4), and Inspector.
+        for tab in [0usize, 1, 2, 4] {
+            let mut ui = UiState {
+                active_tab: tab,
+                irix_mode: true,
+                ..Default::default()
+            };
+            let (full, status) = draw(&mut ui);
+            assert!(
+                full.contains("287.0%"),
+                "expected Irix 287.0% on tab {tab}: {full}"
+            );
+            assert!(
+                status.contains("IRIX"),
+                "expected IRIX chip on tab {tab}: {status}"
+            );
+        }
+        insp_ui.irix_mode = true;
+        let (insp_irix, insp_status) = draw(&mut insp_ui);
+        assert!(
+            insp_irix.contains("287.0% / 1200% (23.9%)"),
+            "missing Irix inspector CPU readout: {insp_irix}"
+        );
+        assert!(
+            insp_irix.contains("pk 287.0% / 1200%"),
+            "missing Irix inspector trend peak: {insp_irix}"
+        );
+        assert!(insp_status.contains("IRIX"));
+
+        // Tabs without process CPU% (3 Net/Disk, 5 Sensors) omit the IRIX status chip.
+        for tab in [3usize, 5] {
+            let mut ui = UiState {
+                active_tab: tab,
+                irix_mode: true,
+                ..Default::default()
+            };
+            let (_, status) = draw(&mut ui);
+            assert!(
+                !status.contains("IRIX"),
+                "IRIX chip should be omitted on tab {tab}: {status}"
+            );
+        }
     }
 }

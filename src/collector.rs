@@ -94,6 +94,23 @@ pub struct TelemetryState {
     pub inspected_env: InspectedEnv,
 }
 
+impl TelemetryState {
+    /// Returns the effective logical CPU core count (`>= 1`) for process CPU% scaling.
+    pub fn logical_cores(&self) -> usize {
+        let topo = self.static_hw.cpu_topology.logical_cores;
+        if topo > 0 {
+            topo
+        } else {
+            self.snapshot
+                .cpu
+                .as_ref()
+                .map(|c| c.cores.len())
+                .unwrap_or(0)
+                .max(1)
+        }
+    }
+}
+
 /// Control messages sent from the UI thread to the background collector.
 #[derive(Debug, Clone, Copy)]
 pub enum CollectorCommand {

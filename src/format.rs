@@ -256,6 +256,66 @@ pub fn format_pct(pct: f32) -> String {
     format!("{pct:.1}%")
 }
 
+/// Formats a percentage compactly for 6-character table columns (`38.4%`, `1200%`).
+pub fn format_pct_col(pct: f32) -> String {
+    let val = if pct.is_finite() && pct >= 0.0 {
+        pct
+    } else {
+        0.0
+    };
+    if val >= 999.95 {
+        truncate_ellipsis(&format!("{val:.0}%"), 6)
+    } else {
+        format!("{val:.1}%")
+    }
+}
+
+/// Normalizes a raw per-core (Irix) process CPU percentage to `0.0..=100.0` of total CPU capacity.
+pub fn proc_cpu_total_pct(raw_pct: f32, logical_cores: usize) -> f32 {
+    if !raw_pct.is_finite() || raw_pct <= 0.0 {
+        return 0.0;
+    }
+    let cores = logical_cores.max(1) as f32;
+    (raw_pct / cores).clamp(0.0, 100.0)
+}
+
+/// Scales a raw per-core (Irix) process CPU percentage according to the active display mode.
+///
+/// When `irix_mode` is `false` (default Solaris mode), returns `0.0..=100.0` of total CPU capacity.
+/// When `irix_mode` is `true`, preserves the raw per-core percentage (`0.0..=N*100%`).
+pub fn scale_proc_cpu_pct(raw_pct: f32, logical_cores: usize, irix_mode: bool) -> f32 {
+    if !raw_pct.is_finite() || raw_pct <= 0.0 {
+        return 0.0;
+    }
+    if irix_mode {
+        raw_pct
+    } else {
+        proc_cpu_total_pct(raw_pct, logical_cores)
+    }
+}
+
+/// Converts a raw per-core (Irix) process CPU percentage to logical core equivalents (`287.0% -> 2.87`).
+pub fn proc_cpu_cores_used(raw_pct: f32) -> f32 {
+    if !raw_pct.is_finite() || raw_pct <= 0.0 {
+        return 0.0;
+    }
+    raw_pct / 100.0
+}
+
+/// Formats a logical-core-equivalent count compactly (`2.87`, `0.96`, `12.5`).
+pub fn format_cores_eq(cores_used: f32) -> String {
+    let val = if cores_used.is_finite() && cores_used >= 0.0 {
+        cores_used
+    } else {
+        0.0
+    };
+    if val >= 9.995 {
+        format!("{val:.1}")
+    } else {
+        format!("{val:.2}")
+    }
+}
+
 /// Formats PSI 10s/60s/300s moving averages as a compact triplet (`0.0/0.2/0.3%`).
 pub fn format_psi_triplet(avg: &retch_sysinfo::PsiAverages) -> String {
     let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
@@ -568,5 +628,28 @@ mod tests {
             "▁▃█"
         );
         assert_eq!(render_inline_sparkline(&[5.0, 5.0], 5.0, 5.0, 4), "▁▁");
+    }
+
+    #[test]
+    fn process_cpu_scaling_and_formatting_helpers_normalize_cleanly() {
+        // 287% raw on 12 logical cores -> 23.916...% total CPU, 2.87 cores.
+        assert!((proc_cpu_total_pct(287.0, 12) - (287.0 / 12.0)).abs() < 1e-4);
+        assert!((scale_proc_cpu_pct(287.0, 12, false) - (287.0 / 12.0)).abs() < 1e-4);
+        assert!((scale_proc_cpu_pct(287.0, 12, true) - 287.0).abs() < 1e-4);
+        assert!((proc_cpu_cores_used(287.0) - 2.87).abs() < 1e-4);
+        assert_eq!(format_cores_eq(2.87), "2.87");
+        assert_eq!(format_cores_eq(0.96), "0.96");
+        assert_eq!(format_cores_eq(12.54), "12.5");
+        assert_eq!(format_cores_eq(f32::NAN), "0.00");
+
+        // Clamping, zero-core guard, and non-finite inputs.
+        assert_eq!(proc_cpu_total_pct(1500.0, 12), 100.0);
+        assert_eq!(proc_cpu_total_pct(50.0, 0), 50.0);
+        assert_eq!(proc_cpu_total_pct(f32::NAN, 12), 0.0);
+        assert_eq!(proc_cpu_total_pct(-5.0, 12), 0.0);
+        assert_eq!(scale_proc_cpu_pct(f32::INFINITY, 12, true), 0.0);
+        assert_eq!(format_pct_col(23.916), "23.9%");
+        assert_eq!(format_pct_col(1200.0), "1200%");
+        assert_eq!(format_pct_col(-1.0), "0.0%");
     }
 }

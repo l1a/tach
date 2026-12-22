@@ -861,6 +861,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let mut ui = UiState {
         active_tab: cfg.initial_tab.min(5),
         mirrored: cfg.mirrored,
+        irix_mode: cfg.irix_mode,
         overview_gpu_pin: cfg.overview_gpu,
         io_ui: crate::ui::views::io::IoUiState {
             pinned_net: cfg.net_interface,
@@ -1250,6 +1251,16 @@ fn handle_key(
                 format!("Theme: {}", theme.display_name()),
                 Instant::now() + Duration::from_secs(2),
             ));
+        }
+        KeyCode::Char('I') => {
+            ui.irix_mode = !ui.irix_mode;
+            let cores = state.logical_cores();
+            let msg = if ui.irix_mode {
+                format!("CPU% scale: per-core Irix (max {}%)", cores * 100)
+            } else {
+                "CPU% scale: total CPU (0–100%)".to_string()
+            };
+            ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
         }
         KeyCode::Char('m') if matches!(ui.active_tab, 0 | 3) => {
             ui.mirrored = !ui.mirrored;
@@ -2988,6 +2999,62 @@ mod tests {
                 Some(now + Duration::from_millis(45)),
             ),
             Some(Duration::from_millis(45))
+        );
+    }
+
+    #[test]
+    fn irix_key_toggles_cpu_scale_with_toast_and_respects_filter_input() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut state = test_state_with_procs(vec![mk_proc_fixture(10, "worker", 287.0)]);
+        Arc::make_mut(&mut state.static_hw)
+            .cpu_topology
+            .logical_cores = 12;
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode, mods: KeyModifiers| {
+            handle_key(
+                key_event(code, mods),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        assert!(!ui.irix_mode);
+        send(&mut ui, KeyCode::Char('I'), KeyModifiers::SHIFT);
+        assert!(ui.irix_mode);
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("CPU% scale: per-core Irix (max 1200%)")
+        );
+
+        // Typing 'I' while filter input is active appends to filter rather than toggling Irix.
+        ui.proc_ui.filter_active = true;
+        send(&mut ui, KeyCode::Char('I'), KeyModifiers::SHIFT);
+        assert!(ui.irix_mode);
+        assert_eq!(ui.proc_ui.filter, "I");
+
+        ui.proc_ui.filter_active = false;
+        send(&mut ui, KeyCode::Char('I'), KeyModifiers::SHIFT);
+        assert!(!ui.irix_mode);
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("CPU% scale: total CPU (0–100%)")
         );
     }
 

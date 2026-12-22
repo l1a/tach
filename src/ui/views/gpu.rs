@@ -21,7 +21,8 @@ use retch_sysinfo::{
 use crate::collector::TelemetryState;
 use crate::format::{
     format_battery_state, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
-    format_pct, format_temp, format_watts, graph_horizon_secs, truncate_ellipsis,
+    format_pct, format_temp, format_watts, graph_horizon_secs, scale_proc_cpu_pct,
+    truncate_ellipsis,
 };
 use crate::history::{effective_gpu_util_pct, gpu_identity_key};
 use crate::ui::theme::{GradientRamp, Theme};
@@ -442,6 +443,7 @@ pub fn render(
     area: Rect,
     state: &TelemetryState,
     scroll_frac: f64,
+    irix_mode: bool,
     gpu_ui: &mut GpuUiState,
     anims: &mut BarAnimations,
     now: Instant,
@@ -526,6 +528,8 @@ pub fn render(
             gpu_procs_area,
             &gpu_proc_rows,
             gpus.len() > 1,
+            state.logical_cores(),
+            irix_mode,
             gpu_ui,
             theme,
         );
@@ -1372,11 +1376,14 @@ fn format_gpu_pct_col(pct: Option<f32>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_gpu_processes_table(
     buf: &mut Buffer,
     area: Rect,
     rows: &[GpuProcRow<'_>],
     multi_gpu: bool,
+    logical_cores: usize,
+    irix_mode: bool,
     ui: &mut GpuUiState,
     theme: &Theme,
 ) {
@@ -1586,7 +1593,13 @@ fn render_gpu_processes_table(
         if show_cpu_col {
             let cpu_s = row
                 .proc_info
-                .map(|p| format_gpu_pct_col(Some(p.cpu_pct)))
+                .map(|p| {
+                    format_gpu_pct_col(Some(scale_proc_cpu_pct(
+                        p.cpu_pct,
+                        logical_cores,
+                        irix_mode,
+                    )))
+                })
                 .unwrap_or_else(|| "--".to_string());
             line.push_str(&format!("{:>6} ", cpu_s));
         }
@@ -1741,6 +1754,8 @@ mod tests {
                 Rect::new(0, 0, w, 6),
                 &rows,
                 multi,
+                12,
+                false,
                 &mut ui,
                 &theme,
             );
@@ -1823,6 +1838,7 @@ mod tests {
             area,
             &state,
             0.0,
+            false,
             &mut ui,
             &mut anims,
             Instant::now(),

@@ -14,8 +14,8 @@ use ratatui::widgets::Widget;
 use crate::collector::TelemetryState;
 use crate::format::{
     format_bit_rate, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
-    format_pct, format_psi_short, format_rate, format_rate_compact, format_temp, format_watts,
-    truncate_ellipsis,
+    format_pct, format_pct_col, format_psi_short, format_rate, format_rate_compact, format_temp,
+    format_watts, proc_cpu_total_pct, scale_proc_cpu_pct, truncate_ellipsis,
 };
 use crate::history::{effective_gpu_util_pct, gpu_identity_key};
 use crate::ui::psi_severity_color;
@@ -37,6 +37,7 @@ pub fn render(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    irix_mode: bool,
     overview_gpu_pin: Option<&str>,
     pinned_net: Option<&str>,
     pinned_disk: Option<&str>,
@@ -86,7 +87,7 @@ pub fn render(
         now,
         theme,
     );
-    render_top_procs_band(buf, rows[3], state, theme);
+    render_top_procs_band(buf, rows[3], state, irix_mode, theme);
 }
 
 fn render_cpu_band(
@@ -869,14 +870,28 @@ fn render_io_band(
     }
 }
 
-fn render_top_procs_band(buf: &mut Buffer, area: Rect, state: &TelemetryState, theme: &Theme) {
+fn render_top_procs_band(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &TelemetryState,
+    irix_mode: bool,
+    theme: &Theme,
+) {
     let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
     let metric = format!(
         "{} active  up {}",
         procs.len(),
         format_duration(state.snapshot.uptime_secs)
     );
-    render_top_procs_table(buf, area, procs, &metric, theme);
+    render_top_procs_table(
+        buf,
+        area,
+        procs,
+        state.logical_cores(),
+        irix_mode,
+        &metric,
+        theme,
+    );
 }
 
 /// Renders the shared compact `Top Processes` table used by `1 Overview` and `2 CPU`.
@@ -884,6 +899,8 @@ pub(crate) fn render_top_procs_table(
     buf: &mut Buffer,
     area: Rect,
     procs: &[retch_sysinfo::ProcessSnapshot],
+    logical_cores: usize,
+    irix_mode: bool,
     metric: &str,
     theme: &Theme,
 ) {
@@ -921,16 +938,17 @@ pub(crate) fn render_top_procs_table(
         } else {
             &p.cmdline
         };
+        let cpu_display = scale_proc_cpu_pct(p.cpu_pct, logical_cores, irix_mode);
         let line = format!(
-            " {:>7} {:<10} {:>5.1}% {:>5.1}% {:>6}  {}",
+            " {:>7} {:<10} {:>6} {:>6} {:>6}  {}",
             p.pid,
             truncate_ellipsis(&p.user, 10),
-            p.cpu_pct,
-            p.mem_pct,
+            format_pct_col(cpu_display),
+            format_pct_col(p.mem_pct),
             format_bytes_compact(p.mem_rss_bytes),
             cmd
         );
-        let style = if p.cpu_pct >= 50.0 && !theme.no_color {
+        let style = if proc_cpu_total_pct(p.cpu_pct, logical_cores) >= 50.0 && !theme.no_color {
             Style::default().fg(theme.warn)
         } else {
             Style::default().fg(theme.fg)

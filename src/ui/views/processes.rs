@@ -20,8 +20,10 @@ use retch_sysinfo::{
 use crate::collector::{InspectedEnv, InspectedHistory};
 
 use crate::format::{
-    format_bytes, format_bytes_compact, format_count, format_cpu_time_ms, format_duration,
-    format_duration_compact, format_rate_compact, render_inline_sparkline, truncate_ellipsis,
+    format_bytes, format_bytes_compact, format_cores_eq, format_count, format_cpu_time_ms,
+    format_duration, format_duration_compact, format_pct_col, format_rate_compact,
+    proc_cpu_cores_used, proc_cpu_total_pct, render_inline_sparkline, scale_proc_cpu_pct,
+    truncate_ellipsis,
 };
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::views::gpu::{
@@ -847,6 +849,8 @@ pub fn render(
     area: Rect,
     procs: &[ProcessSnapshot],
     gpus: &[GpuLiveSnapshot],
+    logical_cores: usize,
+    irix_mode: bool,
     detail: Option<&ProcessDetail>,
     detail_target: Option<(u32, u64)>,
     inspected_history: Option<&InspectedHistory>,
@@ -959,6 +963,8 @@ pub fn render(
                     row,
                     gpu_map.get(&row.proc.pid).copied(),
                     show_gpu_col,
+                    logical_cores,
+                    irix_mode,
                     idx == ui.selected,
                     theme,
                 );
@@ -980,6 +986,8 @@ pub fn render(
             p,
             procs,
             gpus,
+            logical_cores,
+            irix_mode,
             active_detail,
             active_hist,
             env,
@@ -1185,6 +1193,8 @@ pub fn render(
             row,
             gpu_map.get(&row.proc.pid).copied(),
             show_gpu_col,
+            logical_cores,
+            irix_mode,
             idx == ui.selected,
             theme,
         );
@@ -1237,19 +1247,6 @@ fn process_state_label(state: ProcessState) -> &'static str {
     }
 }
 
-fn format_pct_col(pct: f32) -> String {
-    let val = if pct.is_finite() && pct >= 0.0 {
-        pct
-    } else {
-        0.0
-    };
-    if val >= 999.95 {
-        truncate_ellipsis(&format!("{val:.0}%"), 6)
-    } else {
-        format!("{val:.1}%")
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_process_row(
     buf: &mut Buffer,
@@ -1258,6 +1255,8 @@ fn render_process_row(
     row: &DisplayRow<'_>,
     gpu_summary: Option<PidGpuSummary>,
     show_gpu_col: bool,
+    logical_cores: usize,
+    irix_mode: bool,
     is_sel: bool,
     theme: &Theme,
 ) {
@@ -1307,12 +1306,13 @@ fn render_process_row(
     } else {
         String::new()
     };
+    let cpu_display = scale_proc_cpu_pct(p.cpu_pct, logical_cores, irix_mode);
     let fixed_cols = format!(
         " {:>7} {:<10}  {} {:>6}{} {:>6} {:>6} {:>9} {:>8}  ",
         p.pid,
         truncate_ellipsis(&p.user, 10),
         st,
-        format_pct_col(p.cpu_pct),
+        format_pct_col(cpu_display),
         gpu_str,
         format_pct_col(p.mem_pct),
         format_bytes_compact(p.mem_rss_bytes),
@@ -1340,13 +1340,14 @@ fn render_process_row(
         format!("{}{cmd_text}", row.prefix)
     };
     let line = format!("{fixed_cols}{display_cmd}");
-    let style = if !is_sel && p.cpu_pct >= 50.0 && !theme.no_color {
-        Style::default().fg(theme.warn)
-    } else if !is_sel && p.state == ProcessState::Zombie && !theme.no_color {
-        Style::default().fg(theme.crit)
-    } else {
-        row_style
-    };
+    let style =
+        if !is_sel && proc_cpu_total_pct(p.cpu_pct, logical_cores) >= 50.0 && !theme.no_color {
+            Style::default().fg(theme.warn)
+        } else if !is_sel && p.state == ProcessState::Zombie && !theme.no_color {
+            Style::default().fg(theme.crit)
+        } else {
+            row_style
+        };
     buf.set_string(body.x, y, truncate_display_width(&line, max_w), style);
 }
 
@@ -1406,6 +1407,8 @@ fn render_full_inspector(
     p: &ProcessSnapshot,
     procs: &[ProcessSnapshot],
     gpus: &[GpuLiveSnapshot],
+    logical_cores: usize,
+    irix_mode: bool,
     detail: Option<&ProcessDetail>,
     hist: Option<&InspectedHistory>,
     env: &InspectedEnv,
@@ -1452,12 +1455,12 @@ fn render_full_inspector(
 
     // Build card sections.
     let identity = build_identity_card(p, procs, detail, theme);
-    let cpu_card = build_cpu_card(p, detail, hist, theme);
+    let cpu_card = build_cpu_card(p, detail, hist, logical_cores, irix_mode, theme);
     let memory = build_memory_card(p, detail, hist, theme);
     let io_card = build_io_card(p, detail, hist, theme);
     let gpu_card = build_gpu_card(p, gpus, theme);
     let network_card = build_network_card(detail, &insp_query, full_w, theme);
-    let lineage_card = build_lineage_card(p, procs, full_w, theme);
+    let lineage_card = build_lineage_card(p, procs, full_w, logical_cores, irix_mode, theme);
     let paths_card = build_paths_card(p, detail, full_w, theme);
     let env_card = build_env_card(p, detail, env, env_target, &insp_query, ui, full_w, theme);
 
@@ -1848,31 +1851,57 @@ fn build_cpu_card(
     p: &ProcessSnapshot,
     detail: Option<&ProcessDetail>,
     hist: Option<&InspectedHistory>,
+    logical_cores: usize,
+    irix_mode: bool,
     theme: &Theme,
 ) -> Vec<InspRow> {
+    let cores = logical_cores.max(1);
+    let raw_pct = if p.cpu_pct.is_finite() && p.cpu_pct >= 0.0 {
+        p.cpu_pct
+    } else {
+        0.0
+    };
+    let total_pct = proc_cpu_total_pct(raw_pct, cores);
+    let cores_used = proc_cpu_cores_used(raw_pct);
+    let cpu_text = if irix_mode {
+        format!("{raw_pct:.1}% / {}% ({total_pct:.1}%)", cores * 100)
+    } else {
+        format!("{total_pct:.1}% ({}/{cores}c)", format_cores_eq(cores_used))
+    };
     let mut rows = vec![
         InspRow::Heading("Scheduling & CPU"),
         InspRow::BarKv {
             label: "CPU",
             key: format!("insp.{}.cpu", p.pid),
-            pct: p.cpu_pct,
-            text: format!("{:.1}%", p.cpu_pct),
+            pct: total_pct,
+            text: cpu_text,
             ramp: theme.cpu_ramp,
         },
     ];
     if let Some(h) = hist
         && h.cpu_pct.len() >= 2
     {
-        let samples = h.cpu_pct.to_vec();
-        let peak = h.cpu_pct.max();
+        let samples: Vec<f64> = h
+            .cpu_pct
+            .to_vec()
+            .into_iter()
+            .map(|v| f64::from(scale_proc_cpu_pct(v as f32, cores, irix_mode)))
+            .collect();
+        let peak_raw = h.cpu_pct.max().max(0.0);
+        let peak_total = f64::from(proc_cpu_total_pct(peak_raw as f32, cores));
+        let peak_cores = proc_cpu_cores_used(peak_raw as f32);
+        let spark_max = if irix_mode {
+            peak_raw.max(10.0)
+        } else {
+            peak_total.max(10.0 / cores as f64)
+        };
+        let peak_text = if irix_mode {
+            format!("pk {peak_raw:.1}% / {}%", cores * 100)
+        } else {
+            format!("pk {peak_total:.1}% ({}c)", format_cores_eq(peak_cores))
+        };
         rows.push(build_trend_row(
-            "Trend",
-            &samples,
-            0.0,
-            peak.max(10.0),
-            theme.cpu,
-            format!("pk {peak:.1}%"),
-            theme,
+            "Trend", &samples, 0.0, spark_max, theme.cpu, peak_text, theme,
         ));
     }
     let state_val = match detail.and_then(|d| d.wchan.as_deref()) {
@@ -2941,6 +2970,8 @@ fn build_lineage_card(
     p: &ProcessSnapshot,
     procs: &[ProcessSnapshot],
     full_w: usize,
+    logical_cores: usize,
+    irix_mode: bool,
     theme: &Theme,
 ) -> Vec<InspRow> {
     let mut rows = vec![InspRow::Heading("Process Lineage & Children")];
@@ -2977,13 +3008,14 @@ fn build_lineage_card(
 
     let stats = compute_subtree_stats(p, procs);
     if stats.total_descendants > 0 {
+        let subtree_cpu = scale_proc_cpu_pct(stats.total_cpu_pct, logical_cores, irix_mode);
         rows.push(kv_row(
             "Subtree",
             format!(
                 "{} direct · {} desc · {:.1}% CPU · {} RSS · {} thr",
                 stats.direct_children.len(),
                 stats.total_descendants,
-                stats.total_cpu_pct,
+                subtree_cpu,
                 format_bytes_compact(stats.total_rss_bytes),
                 stats.total_threads,
             ),
@@ -2991,12 +3023,13 @@ fn build_lineage_card(
     }
     for child in stats.direct_children.iter().take(8) {
         let st = process_state_char(child.state);
+        let child_cpu = scale_proc_cpu_pct(child.cpu_pct, logical_cores, irix_mode);
         rows.push(InspRow::Text {
             text: format!(
-                "  {:>7}  {:<16}  {:>5.1}%  {:>6}  {}",
+                "  {:>7}  {:<16}  {:>6}  {:>6}  {}",
                 child.pid,
                 truncate_ellipsis(&child.name, 16),
-                child.cpu_pct,
+                format_pct_col(child_cpu),
                 format_bytes_compact(child.mem_rss_bytes),
                 st
             ),
@@ -3476,6 +3509,8 @@ mod tests {
             area,
             &procs,
             &[],
+            12,
+            false,
             None,
             None,
             None,
@@ -3536,6 +3571,8 @@ mod tests {
             area,
             &procs,
             &[gpu],
+            12,
+            false,
             None,
             None,
             None,
@@ -3595,7 +3632,7 @@ mod tests {
             mk_proc(400, 300, "interactive-worker", 0.1, 10, 0.0),
         ];
         let full_w = 48usize;
-        let rows = build_lineage_card(&procs[4], &procs, full_w, &theme);
+        let rows = build_lineage_card(&procs[4], &procs, full_w, 12, false, &theme);
         let mut saw_wrap = false;
         for row in rows {
             if let InspRow::Spans(items) = row {
@@ -3682,6 +3719,8 @@ mod tests {
             area,
             &procs,
             &[],
+            16,
+            true,
             None,
             None,
             None,
@@ -3944,6 +3983,8 @@ mod tests {
             area,
             &procs,
             &[],
+            12,
+            false,
             None,
             None,
             None,
@@ -4034,6 +4075,8 @@ mod tests {
             Rect::new(0, 0, 80, 10),
             &cyc3,
             &[],
+            12,
+            false,
             None,
             None,
             None,
@@ -4060,6 +4103,8 @@ mod tests {
             Rect::new(0, 0, 80, 10),
             &procs,
             &[],
+            12,
+            false,
             None,
             None,
             None,
@@ -4086,6 +4131,8 @@ mod tests {
             Rect::new(0, 0, 80, 10),
             &procs,
             &[],
+            12,
+            false,
             None,
             None,
             None,
@@ -4140,6 +4187,8 @@ mod tests {
                 narrow_area,
                 &narrow_procs,
                 &[],
+                12,
+                false,
                 None,
                 None,
                 None,
@@ -4220,13 +4269,13 @@ mod tests {
         hist.reset(Some((p.pid, p.start_id)));
         hist.push_proc(&p);
         assert!(
-            !build_cpu_card(&p, Some(&detail), Some(&hist), &theme)
+            !build_cpu_card(&p, Some(&detail), Some(&hist), 12, false, &theme)
                 .iter()
                 .any(|r| matches!(r, InspRow::Spans(_)))
         );
         hist.push_proc(&mk_proc(42, 1, "webapp", 55.0, 4096, 8192.0));
         assert!(
-            build_cpu_card(&p, Some(&detail), Some(&hist), &theme)
+            build_cpu_card(&p, Some(&detail), Some(&hist), 12, false, &theme)
                 .iter()
                 .any(|r| matches!(r, InspRow::Spans(_)))
         );
@@ -4541,5 +4590,95 @@ mod tests {
             cap_texts.iter().filter(|t| t.starts_with("  UNIX")).count(),
             24
         );
+    }
+
+    #[test]
+    fn inspector_cpu_and_lineage_cards_scale_for_solaris_and_irix_modes() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let parent = mk_proc(100, 1, "builder", 287.0, 2048, 0.0);
+        let child = mk_proc(101, 100, "rustc", 96.0, 1024, 0.0);
+        let procs = vec![parent.clone(), child];
+
+        let mut hist = InspectedHistory::new();
+        hist.reset(Some((parent.pid, parent.start_id)));
+        hist.push_proc(&mk_proc(100, 1, "builder", 96.0, 2048, 0.0));
+        hist.push_proc(&parent);
+
+        // Default Solaris mode on 12 logical cores: bar & readout reflect total CPU + core equiv.
+        let solaris_rows = build_cpu_card(&parent, None, Some(&hist), 12, false, &theme);
+        let solaris_bar = solaris_rows.iter().find_map(|r| match r {
+            InspRow::BarKv {
+                label: "CPU",
+                pct,
+                text,
+                ..
+            } => Some((*pct, text.clone())),
+            _ => None,
+        });
+        let (sol_pct, sol_text) = solaris_bar.expect("missing Solaris CPU bar row");
+        assert!((sol_pct - (287.0 / 12.0)).abs() < 1e-3);
+        assert_eq!(sol_text, "23.9% (2.87/12c)");
+        let sol_trend: String = solaris_rows
+            .iter()
+            .find_map(|r| match r {
+                InspRow::Spans(spans) => {
+                    Some(spans.iter().map(|(s, _)| s.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("missing Solaris Trend row");
+        assert!(
+            sol_trend.contains("pk 23.9% (2.87c)"),
+            "unexpected Solaris trend: {sol_trend:?}"
+        );
+
+        // Irix mode keeps GlowBar scaled to total CPU (23.9%) while displaying ceiling context.
+        let irix_rows = build_cpu_card(&parent, None, Some(&hist), 12, true, &theme);
+        let irix_bar = irix_rows.iter().find_map(|r| match r {
+            InspRow::BarKv {
+                label: "CPU",
+                pct,
+                text,
+                ..
+            } => Some((*pct, text.clone())),
+            _ => None,
+        });
+        let (irix_pct, irix_text) = irix_bar.expect("missing Irix CPU bar row");
+        assert!((irix_pct - (287.0 / 12.0)).abs() < 1e-3);
+        assert_eq!(irix_text, "287.0% / 1200% (23.9%)");
+        let irix_trend: String = irix_rows
+            .iter()
+            .find_map(|r| match r {
+                InspRow::Spans(spans) => {
+                    Some(spans.iter().map(|(s, _)| s.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("missing Irix Trend row");
+        assert!(
+            irix_trend.contains("pk 287.0% / 1200%"),
+            "unexpected Irix trend: {irix_trend:?}"
+        );
+
+        // Lineage subtree (287 + 96 = 383% raw -> 31.9% total on 12 cores) and child (96% -> 8.0%).
+        let lin_sol = build_lineage_card(&parent, &procs, 90, 12, false, &theme);
+        assert!(lin_sol.iter().any(|r| matches!(
+            r,
+            InspRow::Kv { label: "Subtree", value, .. } if value.contains("31.9% CPU")
+        )));
+        assert!(lin_sol.iter().any(|r| matches!(
+            r,
+            InspRow::Text { text, .. } if text.contains("rustc") && text.contains("8.0%")
+        )));
+
+        let lin_irix = build_lineage_card(&parent, &procs, 90, 12, true, &theme);
+        assert!(lin_irix.iter().any(|r| matches!(
+            r,
+            InspRow::Kv { label: "Subtree", value, .. } if value.contains("383.0% CPU")
+        )));
+        assert!(lin_irix.iter().any(|r| matches!(
+            r,
+            InspRow::Text { text, .. } if text.contains("rustc") && text.contains("96.0%")
+        )));
     }
 }
