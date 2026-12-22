@@ -4684,6 +4684,41 @@ mod tests {
         );
         assert!(insp_status.contains("IRIX"));
 
+        // Inspector trend peak stays unclipped even at the narrowest two-column split (96 cols).
+        for (irix, expected_peak) in [(false, "pk 23.9% (2.87c)"), (true, "pk 287.0% / 1200%")] {
+            let mut narrow_term = Terminal::new(TestBackend::new(96, 36)).unwrap();
+            let mut narrow_ui = UiState {
+                active_tab: 4,
+                irix_mode: irix,
+                ..Default::default()
+            };
+            narrow_ui.proc_ui.show_inspector = true;
+            narrow_term
+                .draw(|f| {
+                    let area = f.area();
+                    render_frame(
+                        f.buffer_mut(),
+                        area,
+                        &state,
+                        &mut narrow_ui,
+                        &theme,
+                        Instant::now(),
+                    );
+                })
+                .unwrap();
+            let narrow_full: String = narrow_term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                narrow_full.contains(expected_peak),
+                "trend peak {expected_peak:?} clipped at 96x36 (irix={irix}): {narrow_full}"
+            );
+        }
+
         // Tabs without process CPU% (3 Net/Disk, 5 Sensors) omit the IRIX status chip.
         for tab in [3usize, 5] {
             let mut ui = UiState {
@@ -4697,5 +4732,11 @@ mod tests {
                 "IRIX chip should be omitted on tab {tab}: {status}"
             );
         }
+
+        // Live per-core count takes precedence over stale startup topology (hot-plug/offline).
+        Arc::make_mut(&mut state.static_hw)
+            .cpu_topology
+            .logical_cores = 16;
+        assert_eq!(state.logical_cores(), 12);
     }
 }

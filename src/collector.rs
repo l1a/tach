@@ -95,18 +95,20 @@ pub struct TelemetryState {
 }
 
 impl TelemetryState {
-    /// Returns the effective logical CPU core count (`>= 1`) for process CPU% scaling.
+    /// Returns the effective logical CPU core count (`>= 1`) for process CPU% scaling,
+    /// preferring live per-core telemetry over startup topology so CPU hot-plug/offline
+    /// changes stay reflected.
     pub fn logical_cores(&self) -> usize {
-        let topo = self.static_hw.cpu_topology.logical_cores;
-        if topo > 0 {
-            topo
+        if let Some(live) = self
+            .snapshot
+            .cpu
+            .as_ref()
+            .map(|c| c.cores.len())
+            .filter(|&n| n > 0)
+        {
+            live
         } else {
-            self.snapshot
-                .cpu
-                .as_ref()
-                .map(|c| c.cores.len())
-                .unwrap_or(0)
-                .max(1)
+            self.static_hw.cpu_topology.logical_cores.max(1)
         }
     }
 }

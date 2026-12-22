@@ -1368,6 +1368,14 @@ enum InspRow {
         text: String,
         ramp: GradientRamp,
     },
+    TrendKv {
+        label: &'static str,
+        samples: Vec<f64>,
+        min_val: f64,
+        max_val: f64,
+        spark_color: Color,
+        peak_text: String,
+    },
     Spans(Vec<(String, Style)>),
     Text {
         text: String,
@@ -1735,6 +1743,46 @@ fn draw_insp_row(
                 buf.set_string(x + lbl_w as u16, y, truncate_ellipsis(text, avail), fg);
             }
         }
+        InspRow::TrendKv {
+            label,
+            samples,
+            min_val,
+            max_val,
+            spark_color,
+            peak_text,
+        } => {
+            let lbl = format!("  {label:<w$} ", w = INSP_LABEL_W);
+            let lbl_w = lbl.chars().count();
+            buf.set_string(x, y, truncate_ellipsis(&lbl, width), dim);
+            if lbl_w >= width {
+                return;
+            }
+            let avail = width - lbl_w;
+            let peak_w = peak_text.chars().count();
+            let spark_w = avail.saturating_sub(peak_w + 2).min(16);
+            if spark_w >= 4 {
+                let spark = render_inline_sparkline(samples, *min_val, *max_val, spark_w);
+                let spark_actual_w = spark.chars().count();
+                buf.set_string(
+                    x + lbl_w as u16,
+                    y,
+                    &spark,
+                    Style::default().fg(*spark_color),
+                );
+                let peak_x = x + (lbl_w + spark_actual_w + 2) as u16;
+                let peak_avail = width.saturating_sub(lbl_w + spark_actual_w + 2);
+                if peak_avail > 0 {
+                    buf.set_string(peak_x, y, truncate_ellipsis(peak_text, peak_avail), dim);
+                }
+            } else {
+                buf.set_string(
+                    x + lbl_w as u16,
+                    y,
+                    truncate_ellipsis(peak_text, avail),
+                    dim,
+                );
+            }
+        }
         InspRow::Spans(items) => {
             let line = Line::from(
                 items
@@ -1836,15 +1884,16 @@ fn build_trend_row(
     max_val: f64,
     spark_color: Color,
     peak_text: String,
-    theme: &Theme,
+    _theme: &Theme,
 ) -> InspRow {
-    let dim = Style::default().fg(theme.fg_dim);
-    let spark = render_inline_sparkline(samples, min_val, max_val, 16);
-    InspRow::Spans(vec![
-        (format!("  {label:<w$} ", w = INSP_LABEL_W), dim),
-        (spark, Style::default().fg(spark_color)),
-        (format!("  {peak_text}"), dim),
-    ])
+    InspRow::TrendKv {
+        label,
+        samples: samples.to_vec(),
+        min_val,
+        max_val,
+        spark_color,
+        peak_text,
+    }
 }
 
 fn build_cpu_card(
@@ -4271,23 +4320,23 @@ mod tests {
         assert!(
             !build_cpu_card(&p, Some(&detail), Some(&hist), 12, false, &theme)
                 .iter()
-                .any(|r| matches!(r, InspRow::Spans(_)))
+                .any(|r| matches!(r, InspRow::TrendKv { .. }))
         );
         hist.push_proc(&mk_proc(42, 1, "webapp", 55.0, 4096, 8192.0));
         assert!(
             build_cpu_card(&p, Some(&detail), Some(&hist), 12, false, &theme)
                 .iter()
-                .any(|r| matches!(r, InspRow::Spans(_)))
+                .any(|r| matches!(r, InspRow::TrendKv { .. }))
         );
         assert!(
             build_memory_card(&p, Some(&detail), Some(&hist), &theme)
                 .iter()
-                .any(|r| matches!(r, InspRow::Spans(_)))
+                .any(|r| matches!(r, InspRow::TrendKv { .. }))
         );
         assert!(
             build_io_card(&p, Some(&detail), Some(&hist), &theme)
                 .iter()
-                .any(|r| matches!(r, InspRow::Spans(_)))
+                .any(|r| matches!(r, InspRow::TrendKv { .. }))
         );
 
         // Socket filtering.
@@ -4621,16 +4670,11 @@ mod tests {
         let sol_trend: String = solaris_rows
             .iter()
             .find_map(|r| match r {
-                InspRow::Spans(spans) => {
-                    Some(spans.iter().map(|(s, _)| s.as_str()).collect::<String>())
-                }
+                InspRow::TrendKv { peak_text, .. } => Some(peak_text.clone()),
                 _ => None,
             })
             .expect("missing Solaris Trend row");
-        assert!(
-            sol_trend.contains("pk 23.9% (2.87c)"),
-            "unexpected Solaris trend: {sol_trend:?}"
-        );
+        assert_eq!(sol_trend, "pk 23.9% (2.87c)");
 
         // Irix mode keeps GlowBar scaled to total CPU (23.9%) while displaying ceiling context.
         let irix_rows = build_cpu_card(&parent, None, Some(&hist), 12, true, &theme);
@@ -4649,16 +4693,11 @@ mod tests {
         let irix_trend: String = irix_rows
             .iter()
             .find_map(|r| match r {
-                InspRow::Spans(spans) => {
-                    Some(spans.iter().map(|(s, _)| s.as_str()).collect::<String>())
-                }
+                InspRow::TrendKv { peak_text, .. } => Some(peak_text.clone()),
                 _ => None,
             })
             .expect("missing Irix Trend row");
-        assert!(
-            irix_trend.contains("pk 287.0% / 1200%"),
-            "unexpected Irix trend: {irix_trend:?}"
-        );
+        assert_eq!(irix_trend, "pk 287.0% / 1200%");
 
         // Lineage subtree (287 + 96 = 383% raw -> 31.9% total on 12 cores) and child (96% -> 8.0%).
         let lin_sol = build_lineage_card(&parent, &procs, 90, 12, false, &theme);
