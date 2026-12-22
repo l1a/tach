@@ -323,9 +323,13 @@ impl TelemetryHistory {
     /// Pushes updated CPU readings into total, breakdown, and per-core rings.
     pub fn push_cpu(&mut self, cpu: &retch_sysinfo::CpuSnapshot) {
         self.cpu_total.push(f64::from(cpu.total.total_pct));
-        self.cpu_user.push(f64::from(cpu.total.user_pct));
-        self.cpu_sys.push(f64::from(cpu.total.system_pct));
-        self.cpu_iowait.push(f64::from(cpu.total.iowait_pct));
+        let user_total = (cpu.total.user_pct.unwrap_or(0.0) + cpu.total.nice_pct.unwrap_or(0.0))
+            .clamp(0.0, 100.0);
+        self.cpu_user.push(f64::from(user_total));
+        self.cpu_sys
+            .push(f64::from(cpu.total.system_pct.unwrap_or(0.0)));
+        self.cpu_iowait
+            .push(f64::from(cpu.total.iowait_pct.unwrap_or(0.0)));
         if self.per_core.len() != cpu.cores.len() {
             self.per_core = (0..cpu.cores.len())
                 .map(|_| RingSeries::new(self.cap))
