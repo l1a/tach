@@ -2415,7 +2415,7 @@ fn build_network_card(
         return rows;
     }
 
-    let endpoint_w = full_w.saturating_sub(21).max(16);
+    let endpoint_w = full_w.saturating_sub(21);
     let fg = Style::default().fg(theme.fg);
     let tcp_style = Style::default()
         .fg(theme.net_rx)
@@ -2475,11 +2475,12 @@ fn build_network_card(
         ];
         if sock.count > 1 {
             let suffix = format!(" (×{})", sock.count);
-            let avail = endpoint_w.saturating_sub(suffix.chars().count()).max(8);
-            spans.push((truncate_ellipsis(endpoint, avail), fg));
+            let suffix_w = display_width(&suffix);
+            let avail = endpoint_w.saturating_sub(suffix_w);
+            spans.push((truncate_display_width(endpoint, avail), fg));
             spans.push((suffix, dim));
         } else {
-            spans.push((truncate_ellipsis(endpoint, endpoint_w), fg));
+            spans.push((truncate_display_width(endpoint, endpoint_w), fg));
         }
         rows.push(InspRow::Spans(spans));
     }
@@ -4424,14 +4425,39 @@ mod tests {
             "expected control chars sanitized in abstract socket: {texts:?}"
         );
 
-        // Multiplicity suffix `(×4)` stays intact even at narrow width.
-        let narrow = build_network_card(Some(&detail), "bus", 50, &theme);
+        // Multiplicity suffix `(×4)` stays intact and within `full_w` on narrow and wide-char paths.
+        let narrow = build_network_card(Some(&detail), "bus", 34, &theme);
         let narrow_texts: Vec<String> = narrow.iter().map(row_text).collect();
+        let bus_row = narrow_texts
+            .iter()
+            .find(|t| t.contains("UNIX") && t.ends_with(" (×4)"))
+            .expect("expected multiplicity preserved on narrow width");
         assert!(
-            narrow_texts
-                .iter()
-                .any(|t| t.contains("/run/user/1000/bus") && t.ends_with(" (×4)")),
-            "expected multiplicity preserved on narrow width: {narrow_texts:?}"
+            display_width(bus_row) <= 34,
+            "narrow row exceeded full_w=34 ({} cols): {bus_row:?}",
+            display_width(bus_row)
+        );
+        let mut wide_detail = ProcessDetail::default();
+        wide_detail.unix_sockets = Some(4);
+        wide_detail.unix_socket_entries = serde_json::from_value(serde_json::json!([
+            {
+                "path": "/tmp/日本語のとても長いソケット名/wayland-0",
+                "peer_path": null,
+                "state": "Established",
+                "count": 4
+            }
+        ]))
+        .expect("ProcessUnixSocket fixture");
+        let wide_rows = build_network_card(Some(&wide_detail), "", 50, &theme);
+        let wide_texts: Vec<String> = wide_rows.iter().map(row_text).collect();
+        let wide_row = wide_texts
+            .iter()
+            .find(|t| t.contains("UNIX") && t.ends_with(" (×4)"))
+            .expect("expected multiplicity preserved on wide-char path");
+        assert!(
+            display_width(wide_row) <= 50,
+            "wide-char row exceeded full_w=50 ({} cols): {wide_row:?}",
+            display_width(wide_row)
         );
 
         // Filtering covers "unix", path, peer_path, and state with exact shown/total counts.
