@@ -153,7 +153,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Reverse sort direction (works in both table and inspector views).
 
 `i`, `Enter`
-: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`). Displays identity (including Linux `Unit` and `Container` badges when present), scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, live per-process `Trend` sparklines for CPU/RSS/I/O, conditional `GPU` and `Network & Sockets` cards (active TCP/UDP sockets and Unix socket count), lineage, paths/command line, and a collapsed `Environment` prompt.
+: Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`). Displays identity (including Linux `Unit` and `Container` badges when present), scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, live per-process `Trend` sparklines for CPU/RSS/I/O, conditional `GPU` and `Network & Sockets` cards (active TCP/UDP sockets, deduplicated named Unix domain sockets with server/peer paths and `(×N)` multiplicity on Linux/macOS, and collapsed unnamed Unix socket count), lineage, paths/command line, and a collapsed `Environment` prompt.
 
 `e`, `v`
 : Inside the Process Inspector, `e` toggles the on-demand environment viewer (fetched once per open via PID-reuse-safe `inspect_process_env`, never polled automatically or emitted in `--json`/`--jsonl`, and automatically cleared on close, tab switch, or process switch). Sensitive values are masked by default; `v` toggles revealing or re-masking them.

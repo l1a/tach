@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 use retch_sysinfo::{
     GpuLiveSnapshot, ProcessDetail, ProcessEnvVar, ProcessSignal, ProcessSnapshot, ProcessState,
-    SocketProtocol, SocketState,
+    ProcessUnixSocket, SocketProtocol, SocketState,
 };
 
 use crate::collector::{InspectedEnv, InspectedHistory};
@@ -2251,21 +2251,62 @@ fn socket_state_label(state: SocketState) -> &'static str {
     }
 }
 
+fn socket_state_color(state: SocketState, theme: &Theme) -> Color {
+    match state {
+        SocketState::Listen => theme.accent,
+        SocketState::Established => theme.good,
+        SocketState::Bound => theme.fg_muted,
+        SocketState::SynSent
+        | SocketState::SynRecv
+        | SocketState::FinWait1
+        | SocketState::FinWait2
+        | SocketState::CloseWait
+        | SocketState::LastAck
+        | SocketState::Closing => theme.warn,
+        _ => theme.fg_dim,
+    }
+}
+
+fn format_unix_socket_endpoint(sock: &ProcessUnixSocket) -> String {
+    match (sock.path.as_deref(), sock.peer_path.as_deref()) {
+        (Some(local), Some(peer)) => {
+            format!("{} → {}", sanitize_env_text(local), sanitize_env_text(peer))
+        }
+        (Some(local), None) => sanitize_env_text(local),
+        (None, Some(peer)) => format!("→ {}", sanitize_env_text(peer)),
+        (None, None) => String::new(),
+    }
+}
+
 fn build_network_card(
     detail: Option<&ProcessDetail>,
     query: &str,
     full_w: usize,
     theme: &Theme,
 ) -> Vec<InspRow> {
+    const MAX_IP_SOCKET_ROWS: usize = 32;
+    const MAX_UNIX_SOCKET_ROWS: usize = 24;
+
     let sockets = detail.map(|d| d.sockets.as_slice()).unwrap_or(&[]);
-    let unix = detail.and_then(|d| d.unix_sockets).filter(|&n| n > 0);
-    if sockets.is_empty() && unix.is_none() {
+    let unix_entries = detail
+        .map(|d| d.unix_socket_entries.as_slice())
+        .unwrap_or(&[]);
+    let unix_named = unix_entries
+        .iter()
+        .fold(0u32, |acc, e| acc.saturating_add(e.count));
+    let unix_total = detail
+        .and_then(|d| d.unix_sockets)
+        .filter(|&n| n > 0)
+        .map(|t| t.max(unix_named))
+        .or_else(|| (unix_named > 0).then_some(unix_named));
+    if sockets.is_empty() && unix_entries.is_empty() && unix_total.is_none() {
         return Vec::new();
     }
 
     let dim = Style::default().fg(theme.fg_dim);
     if sockets.is_empty()
-        && let Some(u) = unix
+        && unix_entries.is_empty()
+        && let Some(u) = unix_total
     {
         return vec![
             InspRow::Heading("Network & Sockets"),
@@ -2276,7 +2317,7 @@ fn build_network_card(
         ];
     }
 
-    let filtered: Vec<_> = if query.is_empty() {
+    let filtered_ip: Vec<_> = if query.is_empty() {
         sockets.iter().collect()
     } else {
         sockets
@@ -2297,13 +2338,33 @@ fn build_network_card(
             })
             .collect()
     };
+    let filtered_unix: Vec<_> = if query.is_empty() {
+        unix_entries
+            .iter()
+            .map(|sock| (sock, format_unix_socket_endpoint(sock)))
+            .collect()
+    } else {
+        unix_entries
+            .iter()
+            .filter_map(|sock| {
+                let state_lbl = socket_state_label(sock.state);
+                let endpoint = format_unix_socket_endpoint(sock);
+                let matched = "unix".contains(query)
+                    || state_lbl.to_ascii_lowercase().contains(query)
+                    || endpoint.to_ascii_lowercase().contains(query);
+                matched.then_some((sock, endpoint))
+            })
+            .collect()
+    };
 
+    let total_rows = sockets.len() + unix_entries.len();
+    let shown_rows = filtered_ip.len() + filtered_unix.len();
     let mut rows = if query.is_empty() {
         vec![InspRow::Heading("Network & Sockets")]
     } else {
         vec![InspRow::HeadingWithMeta(
             "Network & Sockets",
-            format!("({}/{} shown)", filtered.len(), sockets.len()),
+            format!("({shown_rows}/{total_rows} shown)"),
         )]
     };
 
@@ -2335,14 +2396,18 @@ fn build_network_card(
     if udp_count > 0 {
         summary_parts.push(format!("{udp_count} UDP"));
     }
-    if let Some(u) = unix {
-        summary_parts.push(format!("{u} Unix"));
+    if let Some(u) = unix_total {
+        if unix_named > 0 && unix_named < u {
+            summary_parts.push(format!("{u} Unix ({unix_named} named)"));
+        } else {
+            summary_parts.push(format!("{u} Unix"));
+        }
     }
     if !summary_parts.is_empty() {
         rows.push(kv_row("Summary", summary_parts.join(" · ")));
     }
 
-    if filtered.is_empty() {
+    if filtered_ip.is_empty() && filtered_unix.is_empty() {
         rows.push(InspRow::Text {
             text: format!("  No sockets matching \"{query}\"."),
             style: dim,
@@ -2358,24 +2423,15 @@ fn build_network_card(
     let udp_style = Style::default()
         .fg(theme.net_tx)
         .add_modifier(Modifier::BOLD);
+    let unix_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
 
-    for sock in filtered.iter().take(32) {
+    for sock in filtered_ip.iter().take(MAX_IP_SOCKET_ROWS) {
         let (proto_lbl, is_tcp) = socket_proto_label(sock.protocol);
         let proto_style = if is_tcp { tcp_style } else { udp_style };
         let state_lbl = socket_state_label(sock.state);
-        let state_color = match sock.state {
-            SocketState::Listen => theme.accent,
-            SocketState::Established => theme.good,
-            SocketState::Bound => theme.fg_muted,
-            SocketState::SynSent
-            | SocketState::SynRecv
-            | SocketState::FinWait1
-            | SocketState::FinWait2
-            | SocketState::CloseWait
-            | SocketState::LastAck
-            | SocketState::Closing => theme.warn,
-            _ => theme.fg_dim,
-        };
+        let state_color = socket_state_color(sock.state, theme);
         let local = format_socket_endpoint(sock.local_addr, sock.local_port);
         let endpoint = match (sock.remote_addr, sock.remote_port) {
             (Some(raddr), Some(rport)) if !(raddr.is_unspecified() && rport == 0) => {
@@ -2392,9 +2448,47 @@ fn build_network_card(
             (truncate_ellipsis(&endpoint, endpoint_w), fg),
         ]));
     }
-    if filtered.len() > 32 {
+    if filtered_ip.len() > MAX_IP_SOCKET_ROWS {
+        let more_label = if filtered_unix.is_empty() {
+            "sockets"
+        } else {
+            "IP sockets"
+        };
         rows.push(InspRow::Text {
-            text: format!("  ... +{} more sockets", filtered.len() - 32),
+            text: format!(
+                "  ... +{} more {more_label}",
+                filtered_ip.len() - MAX_IP_SOCKET_ROWS
+            ),
+            style: dim,
+        });
+    }
+
+    for (sock, endpoint) in filtered_unix.iter().take(MAX_UNIX_SOCKET_ROWS) {
+        let state_lbl = socket_state_label(sock.state);
+        let state_color = socket_state_color(sock.state, theme);
+        let mut spans = vec![
+            ("  ".to_string(), dim),
+            ("UNIX".to_string(), unix_style),
+            ("  ".to_string(), dim),
+            (format!("{state_lbl:<11}"), Style::default().fg(state_color)),
+            ("  ".to_string(), dim),
+        ];
+        if sock.count > 1 {
+            let suffix = format!(" (×{})", sock.count);
+            let avail = endpoint_w.saturating_sub(suffix.chars().count()).max(8);
+            spans.push((truncate_ellipsis(endpoint, avail), fg));
+            spans.push((suffix, dim));
+        } else {
+            spans.push((truncate_ellipsis(endpoint, endpoint_w), fg));
+        }
+        rows.push(InspRow::Spans(spans));
+    }
+    if filtered_unix.len() > MAX_UNIX_SOCKET_ROWS {
+        rows.push(InspRow::Text {
+            text: format!(
+                "  ... +{} more Unix sockets",
+                filtered_unix.len() - MAX_UNIX_SOCKET_ROWS
+            ),
             style: dim,
         });
     }
@@ -4234,5 +4328,192 @@ mod tests {
         let mut no_cmd = p.clone();
         no_cmd.cmdline.clear();
         assert_eq!(build_inspector_yank_text(&no_cmd, None, false), "webapp");
+    }
+
+    #[test]
+    fn inspector_network_card_renders_and_filters_named_unix_sockets() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let row_text = |r: &InspRow| -> String {
+            match r {
+                InspRow::Heading(h) => (*h).to_string(),
+                InspRow::HeadingWithMeta(h, m) => format!("{h} {m}"),
+                InspRow::Kv { label, value, .. } => format!("{label}: {value}"),
+                InspRow::Text { text, .. } => text.clone(),
+                InspRow::Spans(spans) => spans.iter().map(|(s, _)| s.as_str()).collect(),
+                _ => String::new(),
+            }
+        };
+
+        let mut detail = ProcessDetail::default();
+        detail.sockets = serde_json::from_value(serde_json::json!([
+            {
+                "protocol": "Tcp",
+                "local_addr": "127.0.0.1",
+                "local_port": 8080,
+                "remote_addr": null,
+                "remote_port": null,
+                "state": "Listen"
+            }
+        ]))
+        .expect("ProcessSocket fixture");
+        detail.unix_sockets = Some(12);
+        detail.unix_socket_entries = serde_json::from_value(serde_json::json!([
+            {
+                "path": "/run/user/1000/wayland-0",
+                "peer_path": null,
+                "state": "Listen",
+                "count": 1
+            },
+            {
+                "path": "/run/user/1000/bus",
+                "peer_path": null,
+                "state": "Established",
+                "count": 4
+            },
+            {
+                "path": null,
+                "peer_path": "/run/user/1000/pipewire-0",
+                "state": "Established",
+                "count": 1
+            },
+            {
+                "path": "/tmp/client.sock",
+                "peer_path": "/run/dbus/system_bus_socket",
+                "state": "Established",
+                "count": 1
+            },
+            {
+                "path": "@/tmp/.X11-unix/\x1bX0",
+                "peer_path": null,
+                "state": "Listen",
+                "count": 1
+            }
+        ]))
+        .expect("ProcessUnixSocket fixture");
+
+        let rows = build_network_card(Some(&detail), "", 90, &theme);
+        let texts: Vec<String> = rows.iter().map(row_text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Summary: 1 listening · 12 Unix (8 named)"),
+            "unexpected summary rows: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("UNIX")
+                && t.contains("LISTEN")
+                && t.contains("/run/user/1000/wayland-0")),
+            "missing wayland listener: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("UNIX") && t.contains("→ /run/user/1000/pipewire-0")),
+            "missing client peer: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("/tmp/client.sock → /run/dbus/system_bus_socket")),
+            "missing dual local+peer: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("@/tmp/.X11-unix/ X0") && !t.contains('\x1b')),
+            "expected control chars sanitized in abstract socket: {texts:?}"
+        );
+
+        // Multiplicity suffix `(×4)` stays intact even at narrow width.
+        let narrow = build_network_card(Some(&detail), "bus", 50, &theme);
+        let narrow_texts: Vec<String> = narrow.iter().map(row_text).collect();
+        assert!(
+            narrow_texts
+                .iter()
+                .any(|t| t.contains("/run/user/1000/bus") && t.ends_with(" (×4)")),
+            "expected multiplicity preserved on narrow width: {narrow_texts:?}"
+        );
+
+        // Filtering covers "unix", path, peer_path, and state with exact shown/total counts.
+        let q_unix = build_network_card(Some(&detail), "unix", 90, &theme);
+        assert!(matches!(
+            &q_unix[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(5/6 shown)"
+        ));
+        let q_wayland = build_network_card(Some(&detail), "wayland", 90, &theme);
+        assert!(matches!(
+            &q_wayland[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(1/6 shown)"
+        ));
+        let q_pipewire = build_network_card(Some(&detail), "pipewire", 90, &theme);
+        assert!(matches!(
+            &q_pipewire[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(1/6 shown)"
+        ));
+        let q_listen = build_network_card(Some(&detail), "listen", 90, &theme);
+        assert!(matches!(
+            &q_listen[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(3/6 shown)"
+        ));
+
+        // Unix-only process (no IP sockets) still renders Summary, UNIX rows, and `/` filtering.
+        let mut unix_only = ProcessDetail::default();
+        unix_only.unix_sockets = Some(3);
+        unix_only.unix_socket_entries = serde_json::from_value(serde_json::json!([
+            {
+                "path": "/run/user/1000/wayland-0",
+                "peer_path": null,
+                "state": "Listen",
+                "count": 1
+            }
+        ]))
+        .expect("ProcessUnixSocket fixture");
+        let u_rows = build_network_card(Some(&unix_only), "", 80, &theme);
+        let u_texts: Vec<String> = u_rows.iter().map(row_text).collect();
+        assert!(u_texts.iter().any(|t| t == "Summary: 3 Unix (1 named)"));
+        assert!(
+            u_texts
+                .iter()
+                .any(|t| t.contains("UNIX") && t.contains("wayland-0"))
+        );
+        let u_filtered = build_network_card(Some(&unix_only), "missing", 80, &theme);
+        assert!(matches!(
+            &u_filtered[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(0/1 shown)"
+        ));
+
+        // Over-cap (> 24) named Unix sockets are capped cleanly without crowding out TCP rows.
+        let mut capped = ProcessDetail::default();
+        capped.sockets = detail.sockets.clone();
+        capped.unix_socket_entries = (0..27)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "path": format!("/tmp/svc-{i}.sock"),
+                    "peer_path": null,
+                    "state": "Listen",
+                    "count": 1
+                }))
+                .expect("ProcessUnixSocket fixture")
+            })
+            .collect();
+        capped.unix_sockets = Some(27);
+        let cap_rows = build_network_card(Some(&capped), "", 80, &theme);
+        let cap_texts: Vec<String> = cap_rows.iter().map(row_text).collect();
+        assert!(
+            cap_texts
+                .iter()
+                .any(|t| t.contains("TCP ") && t.contains("127.0.0.1:8080")),
+            "TCP row must remain visible: {cap_texts:?}"
+        );
+        assert!(
+            cap_texts
+                .iter()
+                .any(|t| t.contains("... +3 more Unix sockets")),
+            "expected Unix cap marker: {cap_texts:?}"
+        );
+        assert_eq!(
+            cap_texts.iter().filter(|t| t.starts_with("  UNIX")).count(),
+            24
+        );
     }
 }
