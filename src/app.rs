@@ -30,7 +30,6 @@ use crate::config::{AppConfig, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::format::format_osc52_clipboard;
 use crate::theme_watch::ThemeWatcher;
 use crate::ui::theme::{TerminalPalette, Theme, ThemeId, probe_terminal_palette};
-use crate::ui::views::dashboard::resolve_overview_gpu;
 use crate::ui::views::gpu::{gpu_header_click_sort, selected_gpu_proc_pid};
 use crate::ui::views::io::IoPane;
 use crate::ui::views::processes::{
@@ -1479,24 +1478,31 @@ fn handle_key(
         KeyCode::Char('G') if ui.active_tab == 0 => {
             let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
             if gpus.len() > 1 {
-                let next_pin = if ui.overview_gpu_pin.is_none() {
-                    Some(0usize)
-                } else {
-                    match resolve_overview_gpu(gpus, ui.overview_gpu_pin.as_deref()) {
-                        Some((idx, _, true)) if idx + 1 < gpus.len() => Some(idx + 1),
-                        _ => None,
+                match ui.overview_gpu.cycle_pin(
+                    gpus,
+                    &state.static_hw.gpus,
+                    ui.overview_gpu_pin.as_deref(),
+                ) {
+                    Some((idx, pin_token)) => {
+                        ui.overview_gpu_pin = Some(pin_token);
+                        ui.toast = Some((
+                            format!("Overview GPU: [{idx}] {}", gpus[idx].name),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
                     }
-                };
-                ui.overview_gpu_pin = next_pin.map(|i| i.to_string());
-                let msg = match next_pin {
-                    Some(idx) => format!("Overview GPU: [{idx}] {}", gpus[idx].name),
-                    None => "Overview GPU: Auto".to_string(),
-                };
-                ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+                    None => {
+                        ui.overview_gpu_pin = None;
+                        ui.toast = Some((
+                            "Overview GPU: Auto".to_string(),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
+                    }
+                }
             }
         }
         KeyCode::Esc if ui.active_tab == 0 && ui.overview_gpu_pin.is_some() => {
             ui.overview_gpu_pin = None;
+            ui.overview_gpu.reset_all();
             ui.toast = Some((
                 "Overview GPU: Auto".to_string(),
                 Instant::now() + Duration::from_secs(2),
