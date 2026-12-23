@@ -196,6 +196,9 @@ pub fn draw_braille_wave(
     }
 }
 
+/// Number of right-aligned Y-axis label columns reserved left of `│` in [`DualWavePanel`].
+pub const DUAL_WAVE_LABEL_CHARS: u16 = 7;
+
 /// Renders a single-series braille wave with Y-axis labels and optional time horizon footer.
 pub struct BrailleWavePanel<'a> {
     pub samples: &'a [f64],
@@ -207,6 +210,9 @@ pub struct BrailleWavePanel<'a> {
     pub label_mid: String,
     pub label_mid_style: Option<Style>,
     pub label_min: String,
+    /// Minimum label-column width left of `│` when `area.width >= 22` (pass
+    /// [`DUAL_WAVE_LABEL_CHARS`] to align vertically with [`DualWavePanel`]).
+    pub min_label_width: u16,
     pub horizon_secs: Option<u64>,
     pub axis_style: Style,
     pub no_color: bool,
@@ -224,13 +230,18 @@ impl Widget for BrailleWavePanel<'_> {
             area.height
         };
         let label_w = if area.width >= 18 {
-            self.label_max
+            let natural = self
+                .label_max
                 .chars()
                 .count()
                 .max(self.label_mid.chars().count())
-                .max(self.label_min.chars().count())
-                .min(8) as u16
-                + 1
+                .max(self.label_min.chars().count());
+            let min_w = if area.width >= 22 {
+                usize::from(self.min_label_width)
+            } else {
+                0
+            };
+            natural.max(min_w).min(8) as u16 + 1
         } else {
             0
         };
@@ -374,7 +385,11 @@ impl Widget for DualWavePanel<'_> {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let label_w = if area.width >= 22 { 8u16 } else { 0u16 };
+        let label_w = if area.width >= 22 {
+            DUAL_WAVE_LABEL_CHARS + 1
+        } else {
+            0u16
+        };
         let trailing_guard =
             u16::from(area.right() < buf.area.right() && area.width.saturating_sub(label_w) > 4);
         let plot_w = area.width.saturating_sub(label_w + trailing_guard);
@@ -918,6 +933,7 @@ mod tests {
             label_mid: "50%".to_string(),
             label_mid_style: None,
             label_min: "0%".to_string(),
+            min_label_width: 0,
             horizon_secs: None,
             axis_style: Style::default(),
             no_color: false,
@@ -1026,6 +1042,7 @@ mod tests {
             label_mid: "Util".to_string(),
             label_mid_style: None,
             label_min: "0%".to_string(),
+            min_label_width: 0,
             horizon_secs: Some(120),
             axis_style: Style::default(),
             no_color: false,
@@ -1091,5 +1108,72 @@ mod tests {
         let disk_txt: String = disk_buf.content().iter().map(|c| c.symbol()).collect();
         assert!(disk_txt.contains("1.0M/s"), "missing 1.0M/s: {disk_txt:?}");
         assert!(disk_txt.contains("4.0K/s"), "missing 4.0K/s: {disk_txt:?}");
+    }
+
+    #[test]
+    fn braille_wave_min_label_width_aligns_axis_with_dual_wave() {
+        let area = Rect::new(0, 0, 40, 5);
+        let mut aligned_buf = Buffer::empty(area);
+        BrailleWavePanel {
+            samples: &[10.0, 50.0, 80.0],
+            window: 6,
+            max_val: 100.0,
+            scroll_frac: 0.0,
+            ramp: test_ramp(),
+            label_max: "100%".to_string(),
+            label_mid: "50%".to_string(),
+            label_mid_style: None,
+            label_min: "0%".to_string(),
+            min_label_width: DUAL_WAVE_LABEL_CHARS,
+            horizon_secs: Some(30),
+            axis_style: Style::default(),
+            no_color: false,
+        }
+        .render(area, &mut aligned_buf);
+        assert_eq!(aligned_buf[(DUAL_WAVE_LABEL_CHARS, 0)].symbol(), "│");
+        assert_eq!(aligned_buf[(DUAL_WAVE_LABEL_CHARS, 4)].symbol(), "└");
+
+        let mut dual_buf = Buffer::empty(area);
+        DualWavePanel {
+            upper: &[10.0, 50.0],
+            lower: &[20.0, 40.0],
+            window: 6,
+            upper_max: 100.0,
+            lower_max: 100.0,
+            upper_tag: "TX",
+            lower_tag: "RX",
+            upper_ramp: test_ramp(),
+            lower_ramp: test_ramp(),
+            scroll_frac: 0.0,
+            mirrored: true,
+            rate_unit: RateUnit::BitsPerSec,
+            horizon_secs: Some(30),
+            axis_style: Style::default(),
+            divider_style: Style::default(),
+            no_color: false,
+        }
+        .render(area, &mut dual_buf);
+        assert_eq!(dual_buf[(DUAL_WAVE_LABEL_CHARS, 0)].symbol(), "│");
+        assert_eq!(dual_buf[(DUAL_WAVE_LABEL_CHARS, 2)].symbol(), "┼");
+
+        let mut compact_buf = Buffer::empty(area);
+        BrailleWavePanel {
+            samples: &[10.0, 50.0, 80.0],
+            window: 6,
+            max_val: 100.0,
+            scroll_frac: 0.0,
+            ramp: test_ramp(),
+            label_max: "100%".to_string(),
+            label_mid: "50%".to_string(),
+            label_mid_style: None,
+            label_min: "0%".to_string(),
+            min_label_width: 0,
+            horizon_secs: Some(30),
+            axis_style: Style::default(),
+            no_color: false,
+        }
+        .render(area, &mut compact_buf);
+        assert_eq!(compact_buf[(4, 0)].symbol(), "│");
+        assert_eq!(compact_buf[(4, 4)].symbol(), "└");
     }
 }

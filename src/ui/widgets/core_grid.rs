@@ -41,10 +41,11 @@ pub fn render_core_grid(
 
     let max_items = cols * rows_avail;
     let display_count = cores.len().min(max_items);
+    let rows_per_col = display_count.div_ceil(cols).max(1);
 
     for (idx, core) in cores.iter().take(display_count).enumerate() {
-        let col = idx / rows_avail;
-        let row = idx % rows_avail;
+        let col = idx / rows_per_col;
+        let row = idx % rows_per_col;
         let x = area.x + col as u16 * col_w;
         let y = area.y + row as u16;
         if x >= area.right() || y >= area.bottom() {
