@@ -241,5 +241,12 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].label, "act");
         assert_eq!(segs[0].bytes, 40);
+
+        // Windows NT with SystemMemoryListInformation reports disjoint act + cache (no buf/slab).
+        win_mem.cached_bytes = Some(25);
+        let win_segs = memory_segments(&win_mem, &theme);
+        let labels: Vec<&str> = win_segs.iter().map(|s| s.label).collect();
+        assert_eq!(labels, vec!["act", "cache"]);
+        assert_eq!(win_segs[1].bytes, 25);
     }
 }

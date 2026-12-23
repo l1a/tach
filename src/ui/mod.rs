@@ -949,31 +949,69 @@ mod tests {
             );
         }
 
-        // 3. Windows/minimal: omit usr/sys/io on Overview, 2x1 Busy/Idle grid.
-        let mut win_state = sample_state();
-        if let Some(ref mut cpu) = win_state.snapshot.cpu {
+        // 3. Windows NT: omit io/nice/steal, show irq, 2x2 User/System/IRQ/Idle grid.
+        let mut win_nt_state = sample_state();
+        if let Some(ref mut cpu) = win_nt_state.snapshot.cpu {
+            cpu.total = retch_sysinfo::CpuUsage::default();
+            cpu.total.total_pct = 42.0;
+            cpu.total.user_pct = Some(25.0);
+            cpu.total.system_pct = Some(12.0);
+            cpu.total.irq_pct = Some(2.0);
+            cpu.total.softirq_pct = Some(3.0);
+            cpu.total.idle_pct = 58.0;
+        }
+        let win_nt_ov = cpu_header_of(&render_tab(&win_nt_state, 0));
+        for needle in ["usr 25%", "sys 12%", "irq 5%"] {
+            assert!(
+                win_nt_ov.contains(needle),
+                "missing {needle:?} in Windows NT CPU header: {win_nt_ov:?}"
+            );
+        }
+        assert!(
+            !win_nt_ov.contains("io "),
+            "unexpected io in Windows NT CPU header: {win_nt_ov:?}"
+        );
+        let win_nt_cpu = breakdown_of(&render_tab(&win_nt_state, 1));
+        for needle in [
+            "User  ", "25.0%", "System", "12.0%", "IRQ   ", "5.0%", "Idle  ", "58.0%",
+        ] {
+            assert!(
+                win_nt_cpu.contains(needle),
+                "missing {needle:?} in Windows NT CPU Breakdown:\n{win_nt_cpu}"
+            );
+        }
+        for absent in ["IOWait", "Steal ", "Nice  ", "Busy  "] {
+            assert!(
+                !win_nt_cpu.contains(absent),
+                "unexpected {absent:?} in Windows NT CPU Breakdown:\n{win_nt_cpu}"
+            );
+        }
+
+        // 4. Minimal fallback: omit usr/sys/io/irq on Overview, 2x1 Busy/Idle grid.
+        let mut min_state = sample_state();
+        if let Some(ref mut cpu) = min_state.snapshot.cpu {
             cpu.total = retch_sysinfo::CpuUsage::default();
             cpu.total.total_pct = 42.0;
             cpu.total.idle_pct = 58.0;
         }
-        let cpu_header = cpu_header_of(&render_tab(&win_state, 0));
-        for absent in ["usr ", "sys ", "io "] {
+        let cpu_header = cpu_header_of(&render_tab(&min_state, 0));
+        for absent in ["usr ", "sys ", "io ", "irq "] {
             assert!(
                 !cpu_header.contains(absent),
-                "unexpected {absent:?} in Windows CPU header: {cpu_header:?}"
+                "unexpected {absent:?} in minimal CPU header: {cpu_header:?}"
             );
         }
-        let win_cpu = breakdown_of(&render_tab(&win_state, 1));
+        let min_cpu = breakdown_of(&render_tab(&min_state, 1));
         for needle in ["Busy  ", "42.0%", "Idle  ", "58.0%"] {
             assert!(
-                win_cpu.contains(needle),
-                "missing {needle:?} in Windows CPU Breakdown:\n{win_cpu}"
+                min_cpu.contains(needle),
+                "missing {needle:?} in minimal CPU Breakdown:\n{min_cpu}"
             );
         }
         for absent in ["User  ", "System", "IOWait", "IRQ   ", "Steal ", "Nice  "] {
             assert!(
-                !win_cpu.contains(absent),
-                "unexpected {absent:?} in Windows CPU Breakdown:\n{win_cpu}"
+                !min_cpu.contains(absent),
+                "unexpected {absent:?} in minimal CPU Breakdown:\n{min_cpu}"
             );
         }
     }

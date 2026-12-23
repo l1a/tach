@@ -59,11 +59,7 @@ fn cpu_breakdown_columns(
     usage: &retch_sysinfo::CpuUsage,
     theme: &Theme,
 ) -> (Vec<BreakdownItem>, Vec<BreakdownItem>) {
-    if usage.iowait_pct.is_some()
-        || usage.irq_pct.is_some()
-        || usage.softirq_pct.is_some()
-        || usage.steal_pct.is_some()
-    {
+    if usage.iowait_pct.is_some() || usage.steal_pct.is_some() {
         let user_total =
             (usage.user_pct.unwrap_or(0.0) + usage.nice_pct.unwrap_or(0.0)).clamp(0.0, 100.0);
         let irq_total =
@@ -101,6 +97,39 @@ fn cpu_breakdown_columns(
                     theme.crit,
                     theme.crit_ramp,
                 ),
+                (
+                    "Idle  ",
+                    "cpu.bd.idle",
+                    usage.idle_pct,
+                    theme.good,
+                    theme.good_ramp,
+                ),
+            ],
+        )
+    } else if usage.irq_pct.is_some() || usage.softirq_pct.is_some() {
+        let user_total =
+            (usage.user_pct.unwrap_or(0.0) + usage.nice_pct.unwrap_or(0.0)).clamp(0.0, 100.0);
+        let irq_total =
+            (usage.irq_pct.unwrap_or(0.0) + usage.softirq_pct.unwrap_or(0.0)).clamp(0.0, 100.0);
+        (
+            vec![
+                (
+                    "User  ",
+                    "cpu.bd.user",
+                    user_total,
+                    theme.cpu,
+                    theme.cpu_ramp,
+                ),
+                (
+                    "System",
+                    "cpu.bd.sys",
+                    usage.system_pct.unwrap_or(0.0),
+                    theme.cpu_sys,
+                    theme.cpu_sys_ramp,
+                ),
+            ],
+            vec![
+                ("IRQ   ", "cpu.bd.irq", irq_total, theme.gpu, theme.gpu_ramp),
                 (
                     "Idle  ",
                     "cpu.bd.idle",

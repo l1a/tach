@@ -597,6 +597,120 @@ fn poll_input_loop(
     }
 }
 
+#[cfg(windows)]
+struct SendHandle(*mut std::ffi::c_void);
+
+// SAFETY: Win32 kernel handles (events, console input handles) are process-global and thread-safe.
+#[cfg(windows)]
+unsafe impl Send for SendHandle {}
+
+#[cfg(windows)]
+mod win_input {
+    use std::ffi::c_void;
+
+    pub(super) const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    pub(super) const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    pub(super) const GENERIC_READ: u32 = 0x8000_0000;
+    pub(super) const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub(super) const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub(super) const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    pub(super) const OPEN_EXISTING: u32 = 3;
+    pub(super) const WAIT_OBJECT_0: u32 = 0;
+    pub(super) const WAIT_FAILED: u32 = u32::MAX;
+    pub(super) const INFINITE: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    // SAFETY: Win32 kernel32 FFI signatures match the Windows SDK ABI.
+    unsafe extern "system" {
+        pub(super) fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub(super) fn SetEvent(h_event: *mut c_void) -> i32;
+        pub(super) fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        pub(super) fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        pub(super) fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const *mut c_void,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        pub(super) fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct OwnedHandle {
+        raw: *mut c_void,
+        owned: bool,
+    }
+
+    // SAFETY: Win32 kernel handles are process-global and thread-safe.
+    unsafe impl Send for OwnedHandle {}
+
+    impl OwnedHandle {
+        pub(super) fn raw(&self) -> *mut c_void {
+            self.raw
+        }
+
+        pub(super) fn open_console_input() -> Option<Self> {
+            let name: [u16; 7] = [
+                u16::from(b'C'),
+                u16::from(b'O'),
+                u16::from(b'N'),
+                u16::from(b'I'),
+                u16::from(b'N'),
+                u16::from(b'$'),
+                0,
+            ];
+            // SAFETY: `name` is NUL-terminated UTF-16 `"CONIN$"` matching crossterm's input handle.
+            let raw = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+                return Some(Self { raw, owned: true });
+            }
+            // SAFETY: `STD_INPUT_HANDLE` is a constant selector; do not close the borrowed handle.
+            let stdin_h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if !stdin_h.is_null() && stdin_h != INVALID_HANDLE_VALUE {
+                Some(Self {
+                    raw: stdin_h,
+                    owned: false,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.owned && !self.raw.is_null() && self.raw != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.raw` is an exclusively owned handle opened by `CreateFileW`.
+                unsafe {
+                    let _ = CloseHandle(self.raw);
+                }
+            }
+        }
+    }
+}
+
 /// RAII guard owning the terminal input reader thread so it stops and joins before
 /// [`TerminalGuard`] restores raw mode and leaves the alternate screen.
 struct InputReaderGuard {
@@ -608,6 +722,8 @@ struct InputReaderGuard {
     wake_wr: libc::c_int,
     #[cfg(unix)]
     old_sigwinch: Option<libc::sigaction>,
+    #[cfg(windows)]
+    stop_event: SendHandle,
 }
 
 impl InputReaderGuard {
@@ -684,7 +800,92 @@ impl InputReaderGuard {
             }
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // SAFETY: creates an anonymous manual-reset unsignaled event handle.
+            let raw_event =
+                unsafe { win_input::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+            if raw_event.is_null() || raw_event == win_input::INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error().into());
+            }
+            let Some(in_handle) = win_input::OwnedHandle::open_console_input() else {
+                let err = io::Error::last_os_error();
+                // SAFETY: closes the newly created event handle on initialization failure.
+                unsafe {
+                    let _ = win_input::CloseHandle(raw_event);
+                }
+                return Err(err.into());
+            };
+            let stop_event_bg = SendHandle(raw_event);
+            let spawn_res = std::thread::Builder::new()
+                .name("tach-input".to_string())
+                .spawn(move || {
+                    let stop_ev = stop_event_bg;
+                    let handles = [in_handle.raw(), stop_ev.0];
+                    'outer: while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        // SAFETY: both handles remain open until after this thread exits and joins.
+                        let wait = unsafe {
+                            win_input::WaitForMultipleObjects(
+                                handles.len() as u32,
+                                handles.as_ptr(),
+                                0,
+                                win_input::INFINITE,
+                            )
+                        };
+                        match wait {
+                            win_input::WAIT_OBJECT_0 => {
+                                while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                    match event::poll(Duration::ZERO) {
+                                        Ok(true) => match event::read() {
+                                            Ok(ev) => {
+                                                if tx.send(AppEvent::Input(ev)).is_err() {
+                                                    break 'outer;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = tx.send(AppEvent::InputError(err));
+                                                break 'outer;
+                                            }
+                                        },
+                                        Ok(false) => break,
+                                        Err(err) => {
+                                            let _ = tx.send(AppEvent::InputError(err));
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            }
+                            x if x == win_input::WAIT_OBJECT_0 + 1 => break,
+                            win_input::WAIT_FAILED => {
+                                let _ = tx.send(AppEvent::InputError(io::Error::last_os_error()));
+                                break;
+                            }
+                            _ => {
+                                let _ = tx.send(AppEvent::InputError(io::Error::other(
+                                    "WaitForMultipleObjects returned unexpected status",
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                });
+            match spawn_res {
+                Ok(join) => Ok(Self {
+                    stop,
+                    join: Some(join),
+                    stop_event: SendHandle(raw_event),
+                }),
+                Err(err) => {
+                    // SAFETY: thread failed to spawn, so `raw_event` is unreferenced.
+                    unsafe {
+                        let _ = win_input::CloseHandle(raw_event);
+                    }
+                    Err(err.into())
+                }
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let join = std::thread::Builder::new()
                 .name("tach-input".to_string())
@@ -741,8 +942,18 @@ impl Drop for InputReaderGuard {
                 }
             }
         }
+        #[cfg(windows)]
+        // SAFETY: signals the stop event so `WaitForMultipleObjects` wakes immediately.
+        unsafe {
+            let _ = win_input::SetEvent(self.stop_event.0);
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+        #[cfg(windows)]
+        // SAFETY: `tach-input` has exited and joined, so `self.stop_event` is unreferenced.
+        unsafe {
+            let _ = win_input::CloseHandle(self.stop_event.0);
         }
         #[cfg(unix)]
         // SAFETY: `tach-input` has exited and `SIGWINCH` is restored, so both fds are unreferenced.
@@ -3071,6 +3282,30 @@ mod tests {
         // SAFETY: closes the owned read end of the test pipe.
         unsafe {
             libc::close(rd);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_stop_event_wakes_wait_for_multiple_objects() {
+        // SAFETY: creates a manual-reset unsignaled anonymous event for the test.
+        let ev = unsafe { win_input::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        assert!(!ev.is_null() && ev != win_input::INVALID_HANDLE_VALUE);
+        let handles = [ev];
+        // SAFETY: polls the valid event handle with a 0 ms timeout.
+        assert_ne!(
+            unsafe { win_input::WaitForMultipleObjects(1, handles.as_ptr(), 0, 0) },
+            win_input::WAIT_OBJECT_0
+        );
+        // SAFETY: signals the valid event handle and waits for it to report signaled.
+        assert_ne!(unsafe { win_input::SetEvent(ev) }, 0);
+        assert_eq!(
+            unsafe { win_input::WaitForMultipleObjects(1, handles.as_ptr(), 0, 100) },
+            win_input::WAIT_OBJECT_0
+        );
+        // SAFETY: closes the owned event handle created above.
+        unsafe {
+            let _ = win_input::CloseHandle(ev);
         }
     }
 }
