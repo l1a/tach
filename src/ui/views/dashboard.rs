@@ -514,6 +514,13 @@ fn render_mem_gpu_band(
                         &vram_tail,
                         Style::default().fg(theme.fg_dim),
                     );
+                } else {
+                    buf.set_string(
+                        bx,
+                        vram_y,
+                        truncate_ellipsis(&vram_tail, g_area.right().saturating_sub(bx) as usize),
+                        Style::default().fg(theme.fg_dim),
+                    );
                 }
             } else {
                 let vram_text = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {

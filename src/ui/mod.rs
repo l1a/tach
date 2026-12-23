@@ -1701,6 +1701,38 @@ mod tests {
             })
             .collect();
         assert_eq!(core_rows.len(), 8, "expected 8 balanced rows for 16 cores");
+
+        // Narrow railed GPU panel (23 cols at width 48) falls back to VRAM text when bw < 4.
+        let mut narrow_gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        narrow_gpu.card_id = Some("card1".to_string());
+        narrow_gpu.name = "GPU".to_string();
+        narrow_gpu.mem_util_pct = Some(75);
+        narrow_gpu.vram_used_bytes = Some(12 * 1024 * 1024 * 1024);
+        narrow_gpu.vram_total_bytes = Some(16 * 1024 * 1024 * 1024);
+        state.snapshot.gpus = Some(vec![narrow_gpu]);
+        let mut narrow_term = Terminal::new(TestBackend::new(48, 28)).unwrap();
+        narrow_term
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let nbuf = narrow_term.backend().buffer();
+        let ntext: String = (0..28)
+            .map(|y| (0..48).map(|x| nbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            ntext.contains("VRAM│ 12.0G/16.0G"),
+            "expected narrow VRAM capacity fallback in:\n{ntext}"
+        );
     }
 
     #[test]
