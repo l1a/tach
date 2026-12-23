@@ -131,7 +131,7 @@ pub fn env_in_multiplexer(
         .is_some_and(|t| t.starts_with("tmux") || t.starts_with("screen"))
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn ends_with_da1(buf: &[u8]) -> bool {
     let Some(mut idx) = buf.len().checked_sub(1) else {
         return false;
@@ -309,6 +309,54 @@ pub fn parse_osc_palette_responses(bytes: &[u8]) -> (TerminalPalette, bool) {
     (palette, saw_da1)
 }
 
+#[cfg(any(unix, windows, test))]
+fn build_osc_palette_query() -> String {
+    let mut query = String::with_capacity(256);
+    query.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+    for idx in 0..16 {
+        use std::fmt::Write as _;
+        let _ = write!(query, "\x1b]4;{idx};?\x1b\\");
+    }
+    query.push_str("\x1b[c");
+    query
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct WinKeyEventRecord {
+    key_down: i32,
+    repeat_count: u16,
+    virtual_key_code: u16,
+    virtual_scan_code: u16,
+    unicode_char: u16,
+    control_key_state: u32,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct WinInputRecord {
+    event_type: u16,
+    _pad: u16,
+    key: WinKeyEventRecord,
+}
+
+#[cfg(any(windows, test))]
+fn extract_win_vt_input_bytes(
+    event_type: u16,
+    key_down: i32,
+    repeat_count: u16,
+    unicode_char: u16,
+) -> Option<(u8, usize)> {
+    const KEY_EVENT: u16 = 0x0001;
+    if event_type == KEY_EVENT && key_down != 0 && unicode_char != 0 && unicode_char <= 0x7F {
+        Some((unicode_char as u8, usize::from(repeat_count.max(1))))
+    } else {
+        None
+    }
+}
+
 /// Probes the active terminal's default fg/bg and ANSI 0..15 palette via OSC 4/10/11 + DA1.
 ///
 /// Must be called after entering raw mode and before enabling mouse capture or polling events.
@@ -350,13 +398,7 @@ pub fn probe_terminal_palette() -> Option<TerminalPalette> {
         return None;
     }
 
-    let mut query = String::with_capacity(256);
-    query.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
-    for idx in 0..16 {
-        use std::fmt::Write as _;
-        let _ = write!(query, "\x1b]4;{idx};?\x1b\\");
-    }
-    query.push_str("\x1b[c");
+    let query = build_osc_palette_query();
 
     let mut stdout = std::io::stdout();
     if stdout.write_all(query.as_bytes()).is_err() || stdout.flush().is_err() {
@@ -434,8 +476,180 @@ pub fn probe_terminal_palette() -> Option<TerminalPalette> {
     (!palette.is_empty()).then_some(palette)
 }
 
-/// Non-Unix stub returning `None` cleanly without blocking on terminal I/O.
-#[cfg(not(unix))]
+/// Probes the active Windows Terminal / ConPTY palette via OSC 4/10/11 + DA1 using VT console modes.
+#[cfg(windows)]
+pub fn probe_terminal_palette() -> Option<TerminalPalette> {
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    // SAFETY: Win32 kernel32 console FFI signatures match the Windows SDK ABI.
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn GetConsoleMode(handle: *mut c_void, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: *mut c_void, dw_mode: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn ReadConsoleInputW(
+            console_input: *mut c_void,
+            lp_buffer: *mut WinInputRecord,
+            n_length: u32,
+            lp_number_of_events_read: *mut u32,
+        ) -> i32;
+        fn FlushConsoleInputBuffer(console_input: *mut c_void) -> i32;
+    }
+
+    struct ConsoleModeGuard {
+        in_handle: *mut c_void,
+        out_handle: *mut c_void,
+        orig_in_mode: u32,
+        orig_out_mode: u32,
+    }
+
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the console modes captured from these live standard handles.
+            unsafe {
+                let _ = SetConsoleMode(self.in_handle, self.orig_in_mode);
+                let _ = SetConsoleMode(self.out_handle, self.orig_out_mode);
+            }
+        }
+    }
+
+    let term = std::env::var("TERM").ok();
+    let colorterm = std::env::var("COLORTERM").ok();
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let wt_session = std::env::var("WT_SESSION").ok();
+    let tmux = std::env::var("TMUX").ok();
+    let sty = std::env::var("STY").ok();
+    let zellij = std::env::var("ZELLIJ")
+        .ok()
+        .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok());
+    if !env_supports_truecolor(
+        term.as_deref(),
+        colorterm.as_deref(),
+        term_program.as_deref(),
+        wt_session.as_deref(),
+    ) || env_in_multiplexer(
+        term.as_deref(),
+        tmux.as_deref(),
+        sty.as_deref(),
+        zellij.as_deref(),
+    ) {
+        return None;
+    }
+
+    // SAFETY: `GetStdHandle` accepts constant standard handle selectors.
+    let (in_handle, out_handle) = unsafe {
+        (
+            GetStdHandle(STD_INPUT_HANDLE),
+            GetStdHandle(STD_OUTPUT_HANDLE),
+        )
+    };
+    if in_handle.is_null()
+        || in_handle == INVALID_HANDLE_VALUE
+        || out_handle.is_null()
+        || out_handle == INVALID_HANDLE_VALUE
+    {
+        return None;
+    }
+
+    let mut orig_in_mode = 0u32;
+    let mut orig_out_mode = 0u32;
+    // SAFETY: `GetConsoleMode` returns 0 cleanly when stdin or stdout is redirected/piped.
+    if unsafe { GetConsoleMode(in_handle, &mut orig_in_mode) } == 0
+        || unsafe { GetConsoleMode(out_handle, &mut orig_out_mode) } == 0
+    {
+        return None;
+    }
+
+    let _mode_guard = ConsoleModeGuard {
+        in_handle,
+        out_handle,
+        orig_in_mode,
+        orig_out_mode,
+    };
+    let desired_out = orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    let desired_in = orig_in_mode | ENABLE_VIRTUAL_TERMINAL_INPUT;
+    // SAFETY: enables VT processing/input on verified console handles; restored by `_mode_guard`.
+    if (desired_out != orig_out_mode && unsafe { SetConsoleMode(out_handle, desired_out) } == 0)
+        || (desired_in != orig_in_mode && unsafe { SetConsoleMode(in_handle, desired_in) } == 0)
+    {
+        return None;
+    }
+
+    let query = build_osc_palette_query();
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(query.as_bytes()).is_err() || stdout.flush().is_err() {
+        return None;
+    }
+
+    const MAX_BUF: usize = 4096;
+    const PROBE_TIMEOUT_MS: u64 = 200;
+    let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
+    let mut buf = Vec::with_capacity(512);
+    let mut saw_da1 = false;
+
+    'read: while buf.len() < MAX_BUF {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        // SAFETY: `in_handle` is a valid console input handle.
+        let wait = unsafe { WaitForSingleObject(in_handle, remaining_ms.max(1)) };
+        if wait != WAIT_OBJECT_0 {
+            break;
+        }
+
+        let mut rec = WinInputRecord::default();
+        let mut read = 0u32;
+        // SAFETY: `rec` holds 1 writable `INPUT_RECORD` struct matching Win32 ABI.
+        if unsafe { ReadConsoleInputW(in_handle, &mut rec, 1, &mut read) } == 0 || read == 0 {
+            break;
+        }
+        if let Some((byte, count)) = extract_win_vt_input_bytes(
+            rec.event_type,
+            rec.key.key_down,
+            rec.key.repeat_count,
+            rec.key.unicode_char,
+        ) {
+            for _ in 0..count {
+                if buf.len() >= MAX_BUF {
+                    break 'read;
+                }
+                buf.push(byte);
+                if ends_with_da1(&buf) {
+                    saw_da1 = true;
+                    break 'read;
+                }
+            }
+        }
+    }
+
+    if !saw_da1 {
+        // SAFETY: flushes unread partial/late OSC replies so they never leak into crossterm.
+        unsafe {
+            let _ = FlushConsoleInputBuffer(in_handle);
+        }
+    }
+
+    let (palette, _) = parse_osc_palette_responses(&buf);
+    (!palette.is_empty()).then_some(palette)
+}
+
+/// Stub returning `None` on targets without Unix tty or Windows console VT probing.
+#[cfg(not(any(unix, windows)))]
 pub fn probe_terminal_palette() -> Option<TerminalPalette> {
     None
 }
@@ -625,5 +839,49 @@ mod tests {
         assert!(!ends_with_da1(b"\x1b]10;rgb:11/22/cc"));
         assert!(!ends_with_da1(b"\x1b]10;1c"));
         assert!(!ends_with_da1(b"\x1b[?62;22cq"));
+    }
+
+    #[test]
+    fn build_osc_palette_query_requests_osc10_osc11_osc4_and_da1() {
+        let q = build_osc_palette_query();
+        assert!(q.starts_with("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+        for idx in 0..16 {
+            assert!(q.contains(&format!("\x1b]4;{idx};?\x1b\\")));
+        }
+        assert!(q.ends_with("\x1b[c"));
+    }
+
+    #[test]
+    fn win_input_record_layout_and_vt_byte_extraction() {
+        assert_eq!(std::mem::size_of::<WinKeyEventRecord>(), 16);
+        assert_eq!(std::mem::size_of::<WinInputRecord>(), 20);
+        assert_eq!(std::mem::offset_of!(WinInputRecord, event_type), 0);
+        assert_eq!(std::mem::offset_of!(WinInputRecord, key), 4);
+        assert_eq!(std::mem::offset_of!(WinKeyEventRecord, key_down), 0);
+        assert_eq!(std::mem::offset_of!(WinKeyEventRecord, repeat_count), 4);
+        assert_eq!(std::mem::offset_of!(WinKeyEventRecord, unicode_char), 10);
+
+        assert_eq!(
+            extract_win_vt_input_bytes(0x0001, 1, 1, u16::from(b'\x1b')),
+            Some((0x1b, 1))
+        );
+        assert_eq!(
+            extract_win_vt_input_bytes(0x0001, 1, 0, u16::from(b'c')),
+            Some((b'c', 1))
+        );
+        assert_eq!(
+            extract_win_vt_input_bytes(0x0001, 1, 3, u16::from(b'0')),
+            Some((b'0', 3))
+        );
+        assert_eq!(
+            extract_win_vt_input_bytes(0x0001, 0, 1, u16::from(b'c')),
+            None
+        );
+        assert_eq!(
+            extract_win_vt_input_bytes(0x0002, 1, 1, u16::from(b'c')),
+            None
+        );
+        assert_eq!(extract_win_vt_input_bytes(0x0001, 1, 1, 0), None);
+        assert_eq!(extract_win_vt_input_bytes(0x0001, 1, 1, 0x0080), None);
     }
 }

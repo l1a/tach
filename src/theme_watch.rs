@@ -3,7 +3,7 @@
 
 //! OS-native filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`) for live theme reloads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
@@ -16,12 +16,45 @@ const DEBOUNCE_WINDOW: Duration = Duration::from_millis(80);
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRIES: u8 = 2;
 
+fn path_eq_platform(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        normalize_windows_cmp_key(a) == normalize_windows_cmp_key(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn os_str_eq_platform(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn dir_watch_key(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(normalize_windows_cmp_key(dir))
+    }
+    #[cfg(not(windows))]
+    {
+        dir.to_path_buf()
+    }
+}
+
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if path_eq_platform(a, b) {
         return true;
     }
     match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
+        (Ok(ca), Ok(cb)) => path_eq_platform(&ca, &cb),
         _ => false,
     }
 }
@@ -50,7 +83,7 @@ pub fn event_matches_targets(event: &Event, targets: &[PathBuf]) -> bool {
                 target.file_name(),
                 ev_path.parent(),
                 target.parent(),
-            ) && ev_name == t_name
+            ) && os_str_eq_platform(ev_name, t_name)
                 && paths_equivalent(ev_parent, t_parent)
             {
                 return true;
@@ -87,23 +120,43 @@ fn event_may_invalidate_watch(event: &Event, targets: &[PathBuf]) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_cmp_key(path: &Path) -> String {
+    strip_windows_verbatim(path)
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
 fn normalize_canonical(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(s) = path.to_str()
-            && let Some(rest) = s.strip_prefix(r"\\?\")
-            && !rest.starts_with(r"UNC\")
-        {
-            return PathBuf::from(rest);
-        }
+        strip_windows_verbatim(&path)
     }
-    path
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 fn expand_targets(raw_targets: &[PathBuf]) -> Vec<PathBuf> {
-    let mut expanded = Vec::with_capacity(raw_targets.len());
+    let mut expanded: Vec<PathBuf> = Vec::with_capacity(raw_targets.len());
     let mut push_unique = |path: PathBuf| {
-        if !expanded.contains(&path) {
+        if !expanded
+            .iter()
+            .any(|existing| path_eq_platform(existing, &path))
+        {
             expanded.push(path);
         }
     };
@@ -205,7 +258,7 @@ impl ReloadState {
 /// so atomic renames, direct edits, deletes, and newly created files trigger debounced reloads.
 pub struct ThemeWatcher {
     watcher: RecommendedWatcher,
-    watched_dirs: HashMap<PathBuf, Option<(u64, u64)>>,
+    watched_dirs: HashMap<PathBuf, (PathBuf, Option<(u64, u64)>)>,
     raw_targets: Vec<PathBuf>,
     targets: Arc<RwLock<Vec<PathBuf>>>,
     rewatch_pending: Arc<AtomicBool>,
@@ -283,42 +336,43 @@ impl ThemeWatcher {
         if let Ok(mut guard) = self.targets.write() {
             *guard = expanded.clone();
         }
-        let desired: HashSet<PathBuf> = expanded
-            .iter()
-            .flat_map(|p| watch_dirs_for_target(p))
-            .collect();
+        let mut desired: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for dir in expanded.iter().flat_map(|p| watch_dirs_for_target(p)) {
+            desired.entry(dir_watch_key(&dir)).or_insert(dir);
+        }
         let stale: Vec<PathBuf> = self
             .watched_dirs
             .keys()
-            .filter(|dir| !desired.contains(*dir))
+            .filter(|key| !desired.contains_key(*key))
             .cloned()
             .collect();
-        for dir in stale {
-            let _ = self.watcher.unwatch(&dir);
-            self.watched_dirs.remove(&dir);
+        for key in stale {
+            if let Some((orig_dir, _)) = self.watched_dirs.remove(&key) {
+                let _ = self.watcher.unwatch(&orig_dir);
+            }
         }
-        for dir in desired {
+        for (key, dir) in desired {
             let id = dir_identity(&dir);
-            match self.watched_dirs.get(&dir).copied() {
+            match self.watched_dirs.get(&key).cloned() {
                 None => {
                     if self
                         .watcher
                         .watch(&dir, RecursiveMode::NonRecursive)
                         .is_ok()
                     {
-                        self.watched_dirs.insert(dir, id);
+                        self.watched_dirs.insert(key, (dir, id));
                     }
                 }
-                Some(prev_id) if rewatch_all || prev_id != id => {
-                    let _ = self.watcher.unwatch(&dir);
+                Some((orig_dir, prev_id)) if rewatch_all || prev_id != id => {
+                    let _ = self.watcher.unwatch(&orig_dir);
                     if self
                         .watcher
                         .watch(&dir, RecursiveMode::NonRecursive)
                         .is_ok()
                     {
-                        self.watched_dirs.insert(dir, id);
+                        self.watched_dirs.insert(key, (dir, id));
                     } else {
-                        self.watched_dirs.remove(&dir);
+                        self.watched_dirs.remove(&key);
                     }
                 }
                 Some(_) => {}
@@ -642,7 +696,9 @@ mod tests {
         }
         watcher.refresh_watches();
         assert!(
-            watcher.watched_dirs.contains_key(&themes_dir),
+            watcher
+                .watched_dirs
+                .contains_key(&dir_watch_key(&themes_dir)),
             "expected themes dir to be re-watched after refresh_watches"
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -684,5 +740,34 @@ mod tests {
         assert_eq!(state.next_deadline(), Some(t0 + RETRY_DELAY));
         state.clear_retry();
         assert_eq!(state.next_deadline(), None);
+    }
+
+    #[test]
+    fn windows_cmp_key_normalizes_verbatim_slashes_and_case() {
+        assert_eq!(
+            normalize_windows_cmp_key(Path::new(r"\\?\C:\Users\Alice/AppData\tach\Noctalia.TOML")),
+            r"c:\users\alice\appdata\tach\noctalia.toml"
+        );
+        assert_eq!(
+            normalize_windows_cmp_key(Path::new(r"\\?\UNC\Server\Share\Theme.toml")),
+            r"\\?\unc\server\share\theme.toml"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn event_matches_targets_is_case_insensitive_on_windows() {
+        let dir = TempDir::new("win-case");
+        let target = dir.0.join("Themes").join("Noctalia.toml");
+        let targets = vec![target];
+
+        let raw_dir = dir.0.to_string_lossy().to_lowercase().replace('/', "\\");
+        let ev_path = PathBuf::from(format!(r"{raw_dir}\themes\noctalia.toml"));
+        let ev = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![ev_path],
+            attrs: Default::default(),
+        };
+        assert!(event_matches_targets(&ev, &targets));
     }
 }

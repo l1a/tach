@@ -129,6 +129,10 @@ fn render_cpu_band(
     }
     if let Some(io) = cpu.total.iowait_pct {
         bd_parts.push((format!("io {io:.0}%"), theme.cpu_iowait));
+    } else if cpu.total.irq_pct.is_some() || cpu.total.softirq_pct.is_some() {
+        let irq = (cpu.total.irq_pct.unwrap_or(0.0) + cpu.total.softirq_pct.unwrap_or(0.0))
+            .clamp(0.0, 100.0);
+        bd_parts.push((format!("irq {irq:.0}%"), theme.gpu));
     }
     let cpu_load = state
         .snapshot
