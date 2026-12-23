@@ -293,24 +293,40 @@ fn render_mem_gpu_band(
             theme.mem_active,
             theme,
         );
-        let bar_y = m_area.y + 1;
-        let legend_y = if m_area.height >= 5 {
-            m_area.y + 3
-        } else {
-            m_area.y + 2
-        };
-        let swap_y = if m_area.height >= 6 {
-            m_area.y + 5
-        } else if m_area.height >= 5 {
-            m_area.y + 4
-        } else {
-            m_area.y + 3
-        };
         let axis_style = Style::default().fg(theme.fg_dim);
-        let use_rail = m_area.width >= 48;
+        let can_wrap_legend = m_area.height >= 5;
+        let use_rail = m_area.width >= 22 && (m_area.width >= 48 || can_wrap_legend);
         let axis_x = m_area.x + DUAL_WAVE_LABEL_CHARS;
         let content_x = axis_x + 1;
         let content_w = m_area.width.saturating_sub(DUAL_WAVE_LABEL_CHARS + 1);
+        let legend_w = if use_rail { content_w } else { m_area.width };
+        let legend_max_rows = if can_wrap_legend { 2 } else { 1 };
+        let legend_lines = build_memory_legend_lines(mem, legend_w, legend_max_rows, theme);
+        let legend_rows = legend_lines.len() as u16;
+        let bar_y = m_area.y + 1;
+        let (legend_y, swap_y) = if legend_rows >= 2 {
+            if m_area.height >= 7 {
+                (m_area.y + 3, m_area.y + 6)
+            } else if m_area.height >= 6 {
+                (m_area.y + 3, m_area.y + 5)
+            } else {
+                (m_area.y + 2, m_area.y + 4)
+            }
+        } else {
+            let ly = if m_area.height >= 5 {
+                m_area.y + 3
+            } else {
+                m_area.y + 2
+            };
+            let sy = if m_area.height >= 6 {
+                m_area.y + 5
+            } else if m_area.height >= 5 {
+                m_area.y + 4
+            } else {
+                m_area.y + 3
+            };
+            (ly, sy)
+        };
         if use_rail && bar_y < m_area.bottom() {
             let rail_end = swap_y.min(m_area.bottom().saturating_sub(1));
             for y in bar_y..=rail_end {
@@ -338,13 +354,11 @@ fn render_mem_gpu_band(
                 );
             }
         }
-        if legend_y < m_area.bottom() {
-            if use_rail {
-                let line = build_memory_legend(mem, content_w, theme);
-                buf.set_line(content_x, legend_y, &line, content_w);
-            } else {
-                let line = build_memory_legend(mem, m_area.width, theme);
-                buf.set_line(m_area.x, legend_y, &line, m_area.width);
+        let legend_x = if use_rail { content_x } else { m_area.x };
+        for (idx, line) in legend_lines.iter().enumerate() {
+            let y = legend_y + idx as u16;
+            if y < m_area.bottom() {
+                buf.set_line(legend_x, y, line, legend_w);
             }
         }
         if swap_y < m_area.bottom() {
@@ -582,11 +596,12 @@ fn render_mem_gpu_band(
     }
 }
 
-fn build_memory_legend(
+fn build_memory_legend_lines(
     mem: &retch_sysinfo::MemorySnapshot,
     width: u16,
+    max_rows: usize,
     theme: &Theme,
-) -> Line<'static> {
+) -> Vec<Line<'static>> {
     let muted = Style::default().fg(theme.fg_muted);
     let swatch = |color| {
         if theme.no_color {
@@ -608,46 +623,107 @@ fn build_memory_legend(
             )
         })
         .collect();
+    if formatted.is_empty() {
+        return Vec::new();
+    }
 
+    let entry_width =
+        |lbl: &str, slbl: &str, sz: &str, after_swatch: usize, short: bool| -> usize {
+            1 + after_swatch + if short { slbl.len() } else { lbl.len() } + 1 + sz.chars().count()
+        };
     let tier_len = |lead: usize, space_after_swatch: usize, sep: usize, short: bool| -> usize {
-        if formatted.is_empty() {
-            return 0;
-        }
         let body: usize = formatted
             .iter()
-            .map(|(lbl, slbl, sz, _)| {
-                1 + space_after_swatch
-                    + if short { slbl.len() } else { lbl.len() }
-                    + 1
-                    + sz.chars().count()
-            })
+            .map(|(lbl, slbl, sz, _)| entry_width(lbl, slbl, sz, space_after_swatch, short))
             .sum();
         lead + body + sep * formatted.len().saturating_sub(1)
     };
-
-    let (lead, after_swatch, sep, use_short) = if tier_len(1, 1, 2, false) <= max_w {
-        (" ", " ", "  ", false)
-    } else if tier_len(1, 1, 1, false) <= max_w {
-        (" ", " ", " ", false)
-    } else if tier_len(1, 0, 1, true) <= max_w {
-        (" ", "", " ", true)
-    } else {
-        ("", "", " ", true)
+    let build_single_line = |lead: &'static str,
+                             after_swatch: &'static str,
+                             sep: &'static str,
+                             use_short: bool|
+     -> Line<'static> {
+        let mut spans = Vec::with_capacity(formatted.len() * 3 + 1);
+        if !lead.is_empty() {
+            spans.push(Span::styled(lead, muted));
+        }
+        for (i, (lbl, slbl, sz, color)) in formatted.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(sep, muted));
+            }
+            spans.push(Span::styled("■", swatch(*color)));
+            let name = if use_short { slbl } else { lbl };
+            spans.push(Span::styled(format!("{after_swatch}{name} {sz}"), muted));
+        }
+        Line::from(spans)
     };
 
-    let mut spans = Vec::with_capacity(formatted.len() * 3 + 1);
-    if !lead.is_empty() {
-        spans.push(Span::styled(lead, muted));
+    if tier_len(1, 1, 2, false) <= max_w {
+        return vec![build_single_line(" ", " ", "  ", false)];
     }
-    for (i, (lbl, slbl, sz, color)) in formatted.into_iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(sep, muted));
-        }
-        spans.push(Span::styled("■", swatch(color)));
-        let name = if use_short { slbl } else { lbl };
-        spans.push(Span::styled(format!("{after_swatch}{name} {sz}"), muted));
+    if tier_len(1, 1, 1, false) <= max_w {
+        return vec![build_single_line(" ", " ", " ", false)];
     }
-    Line::from(spans)
+
+    if max_rows >= 2 && formatted.len() > 2 {
+        let split = formatted.len().div_ceil(2);
+        let top = &formatted[..split];
+        let bot = &formatted[split..];
+        let grid_metrics = |lead: usize, after_swatch: usize, col_gap: usize, short: bool| {
+            let col_widths: Vec<usize> = (0..split)
+                .map(|c| {
+                    let tw = entry_width(top[c].0, top[c].1, &top[c].2, after_swatch, short);
+                    let bw = bot
+                        .get(c)
+                        .map_or(0, |b| entry_width(b.0, b.1, &b.2, after_swatch, short));
+                    tw.max(bw)
+                })
+                .collect();
+            let total = lead + col_widths.iter().sum::<usize>() + col_gap * split.saturating_sub(1);
+            (col_widths, total)
+        };
+        let (lead, after_swatch, col_gap, use_short, col_widths) = [
+            (" ", " ", 2usize, false),
+            (" ", " ", 1usize, false),
+            (" ", " ", 1usize, true),
+            (" ", "", 1usize, true),
+        ]
+        .into_iter()
+        .find_map(|(lead, after_sw, gap, short)| {
+            let (cw, total) = grid_metrics(lead.len(), after_sw.len(), gap, short);
+            (total <= max_w).then_some((lead, after_sw, gap, short, cw))
+        })
+        .unwrap_or_else(|| {
+            let (cw, _) = grid_metrics(1, 0, 1, true);
+            (" ", "", 1usize, true, cw)
+        });
+
+        let build_grid_row =
+            |row: &[(&'static str, &'static str, String, ratatui::style::Color)]| {
+                let mut spans = Vec::with_capacity(row.len() * 3 + 1);
+                if !lead.is_empty() {
+                    spans.push(Span::styled(lead, muted));
+                }
+                for (c, (lbl, slbl, sz, color)) in row.iter().enumerate() {
+                    spans.push(Span::styled("■", swatch(*color)));
+                    let name = if use_short { slbl } else { lbl };
+                    spans.push(Span::styled(format!("{after_swatch}{name} {sz}"), muted));
+                    if c + 1 < row.len() {
+                        let ew = entry_width(lbl, slbl, sz, after_swatch.len(), use_short);
+                        let pad = col_widths[c].saturating_sub(ew) + col_gap;
+                        spans.push(Span::styled(" ".repeat(pad), muted));
+                    }
+                }
+                Line::from(spans)
+            };
+        return vec![build_grid_row(top), build_grid_row(bot)];
+    }
+
+    if tier_len(1, 0, 1, true) <= max_w {
+        vec![build_single_line(" ", "", " ", true)]
+    } else {
+        vec![build_single_line("", "", " ", true)]
+    }
 }
 
 /// Dwell time a non-urgent challenger must stay ahead before `Auto` switches GPUs.

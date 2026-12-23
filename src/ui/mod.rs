@@ -1702,6 +1702,62 @@ mod tests {
             .collect();
         assert_eq!(core_rows.len(), 8, "expected 8 balanced rows for 16 cores");
 
+        // Narrow portrait tile (84x40, m_area.width = 42, height >= 7) keeps the Memory rail
+        // at x = 7 and wraps the 4-item legend into a 2x2 aligned grid with full labels.
+        let mut portrait_term = Terminal::new(TestBackend::new(84, 40)).unwrap();
+        portrait_term
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let pbuf = portrait_term.backend().buffer();
+        let prow = |y: u16| -> String { (0..84).map(|x| pbuf[(x, y)].symbol()).collect() };
+        let p_mem_hdr = (0..40)
+            .find(|&y| prow(y).contains("▎ Memory "))
+            .expect("portrait Memory header missing");
+        let p_net_hdr = (0..40)
+            .find(|&y| prow(y).contains("▎ Net "))
+            .expect("portrait Net header missing");
+        let p_swap_y = (p_mem_hdr + 1..p_net_hdr)
+            .find(|&y| prow(y).contains("Swap"))
+            .expect("portrait Swap row missing");
+        for y in (p_mem_hdr + 1)..=p_swap_y {
+            assert_eq!(
+                pbuf[(7, y)].symbol(),
+                "│",
+                "expected portrait Memory rail at (7,{y}), got {:?}",
+                pbuf[(7, y)].symbol()
+            );
+        }
+        assert!(prow(p_mem_hdr + 1).starts_with("    RAM│"));
+        assert!(prow(p_swap_y).starts_with("   Swap│"));
+        let p_legend: String = (p_mem_hdr + 2..p_swap_y)
+            .map(|y| (8..42).map(|x| pbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for full_lbl in ["act ", "buf ", "cache ", "slab "] {
+            assert!(
+                p_legend.contains(full_lbl),
+                "expected full legend label {full_lbl:?} in:\n{p_legend}"
+            );
+        }
+        assert!(
+            !p_legend.contains("cch ") && !p_legend.contains("slb "),
+            "unexpected abbreviated labels in wrapped portrait legend:\n{p_legend}"
+        );
+        let legend_rows_used = (p_mem_hdr + 2..p_swap_y)
+            .filter(|&y| (8..42).any(|x| pbuf[(x, y)].symbol() == "■"))
+            .count();
+        assert_eq!(legend_rows_used, 2, "expected 2-row wrapped legend");
+
         // Narrow railed GPU panel (23 cols at width 48) falls back to VRAM text when bw < 4.
         let mut narrow_gpu = retch_sysinfo::GpuLiveSnapshot::default();
         narrow_gpu.card_id = Some("card1".to_string());
