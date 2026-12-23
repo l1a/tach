@@ -23,7 +23,9 @@ use crate::ui::theme::Theme;
 use crate::ui::views::gpu::{
     EngineRow, engine_ramp, gpu_suspended_badge, is_integrated_gpu, resolve_gpu_engines,
 };
-use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel, RateUnit};
+use crate::ui::widgets::braille_wave::{
+    BrailleWavePanel, DUAL_WAVE_LABEL_CHARS, DualWavePanel, RateUnit,
+};
 use crate::ui::widgets::chrome::{
     draw_section_header, draw_section_header_full, draw_section_header_spans,
 };
@@ -184,7 +186,7 @@ fn render_cpu_band(
     let cols = if body.width >= 68 {
         Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(body)
     } else {
         Layout::default()
@@ -208,6 +210,7 @@ fn render_cpu_band(
         label_mid: "50%".to_string(),
         label_mid_style: None,
         label_min: "0%".to_string(),
+        min_label_width: DUAL_WAVE_LABEL_CHARS,
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         no_color: theme.no_color,
@@ -303,15 +306,46 @@ fn render_mem_gpu_band(
         } else {
             m_area.y + 3
         };
+        let axis_style = Style::default().fg(theme.fg_dim);
+        let use_rail = m_area.width >= 48;
+        let axis_x = m_area.x + DUAL_WAVE_LABEL_CHARS;
+        let content_x = axis_x + 1;
+        let content_w = m_area.width.saturating_sub(DUAL_WAVE_LABEL_CHARS + 1);
+        if use_rail && bar_y < m_area.bottom() {
+            let rail_end = swap_y.min(m_area.bottom().saturating_sub(1));
+            for y in bar_y..=rail_end {
+                buf[(axis_x, y)].set_char('│').set_style(axis_style);
+            }
+        }
         if bar_y < m_area.bottom() {
-            SegmentedMemBar { mem, theme }.render(
-                Rect::new(m_area.x + 1, bar_y, m_area.width.saturating_sub(2), 1),
-                buf,
-            );
+            if use_rail {
+                draw_overview_rail_label(
+                    buf,
+                    m_area.x,
+                    bar_y,
+                    "RAM",
+                    Style::default().fg(theme.fg_muted),
+                    axis_style,
+                );
+                SegmentedMemBar { mem, theme }.render(
+                    Rect::new(content_x, bar_y, content_w.saturating_sub(1), 1),
+                    buf,
+                );
+            } else {
+                SegmentedMemBar { mem, theme }.render(
+                    Rect::new(m_area.x + 1, bar_y, m_area.width.saturating_sub(2), 1),
+                    buf,
+                );
+            }
         }
         if legend_y < m_area.bottom() {
-            let line = build_memory_legend(mem, m_area.width, theme);
-            buf.set_line(m_area.x, legend_y, &line, m_area.width);
+            if use_rail {
+                let line = build_memory_legend(mem, content_w, theme);
+                buf.set_line(content_x, legend_y, &line, content_w);
+            } else {
+                let line = build_memory_legend(mem, m_area.width, theme);
+                buf.set_line(m_area.x, legend_y, &line, m_area.width);
+            }
         }
         if swap_y < m_area.bottom() {
             let swap_pct = if mem.swap_total_bytes > 0 {
@@ -320,7 +354,6 @@ fn render_mem_gpu_band(
                 0.0
             };
             let anim_sw = anims.sample("mem.swap", swap_pct, now);
-            let sw_lbl = " Swap ";
             let zram_badge = mem
                 .zram
                 .first()
@@ -332,13 +365,26 @@ fn render_mem_gpu_band(
                 format_bytes_compact(mem.swap_used_bytes),
                 format_bytes_compact(mem.swap_total_bytes)
             );
-            buf.set_string(
-                m_area.x,
-                swap_y,
-                sw_lbl,
-                Style::default().fg(theme.fg_muted),
-            );
-            let bar_x = m_area.x + sw_lbl.len() as u16;
+            let bar_x = if use_rail {
+                draw_overview_rail_label(
+                    buf,
+                    m_area.x,
+                    swap_y,
+                    "Swap",
+                    Style::default().fg(theme.fg_muted),
+                    axis_style,
+                );
+                content_x
+            } else {
+                let sw_lbl = " Swap ";
+                buf.set_string(
+                    m_area.x,
+                    swap_y,
+                    sw_lbl,
+                    Style::default().fg(theme.fg_muted),
+                );
+                m_area.x + sw_lbl.len() as u16
+            };
             let bar_w = m_area
                 .right()
                 .saturating_sub(bar_x + sw_tail.chars().count() as u16 + 1);
@@ -427,14 +473,21 @@ fn render_mem_gpu_band(
             has_vram_pct || gpu.vram_used_bytes.is_some() || gpu.vram_total_bytes.is_some();
         if show_vram_row {
             let vram_y = g_area.y + 1;
-            let vram_lbl = " VRAM ";
             let vram_lbl_style = if theme.no_color {
                 Style::default()
             } else {
                 Style::default().fg(theme.vram)
             };
-            buf.set_string(g_area.x, vram_y, vram_lbl, vram_lbl_style);
-            let bx = g_area.x + vram_lbl.len() as u16;
+            let axis_style = Style::default().fg(theme.fg_dim);
+            let use_rail = g_area.width >= 22;
+            let bx = if use_rail {
+                draw_overview_rail_label(buf, g_area.x, vram_y, "VRAM", vram_lbl_style, axis_style);
+                g_area.x + DUAL_WAVE_LABEL_CHARS + 1
+            } else {
+                let vram_lbl = " VRAM ";
+                buf.set_string(g_area.x, vram_y, vram_lbl, vram_lbl_style);
+                g_area.x + vram_lbl.len() as u16
+            };
             if has_vram_pct {
                 let vram_pct = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
                 let vram_anim = anims.sample(&format!("ov.gpu.{key}.vram"), vram_pct, now);
@@ -468,10 +521,11 @@ fn render_mem_gpu_band(
                     (None, Some(t)) => format!("total {}", format_bytes(t)),
                     _ => String::new(),
                 };
+                let tx = if use_rail { bx + 1 } else { bx };
                 buf.set_string(
-                    bx,
+                    tx,
                     vram_y,
-                    truncate_ellipsis(&vram_text, g_area.right().saturating_sub(bx) as usize),
+                    truncate_ellipsis(&vram_text, g_area.right().saturating_sub(tx) as usize),
                     Style::default().fg(theme.fg_dim),
                 );
             }
@@ -493,6 +547,7 @@ fn render_mem_gpu_band(
                 label_mid: "".to_string(),
                 label_mid_style: None,
                 label_min: "0%".to_string(),
+                min_label_width: DUAL_WAVE_LABEL_CHARS,
                 horizon_secs: None,
                 axis_style: Style::default().fg(theme.fg_dim),
                 no_color: theme.no_color,
@@ -951,6 +1006,23 @@ fn compact_engine_name(name: &str) -> String {
     }
 }
 
+fn draw_overview_rail_label(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    label: &str,
+    label_style: Style,
+    axis_style: Style,
+) {
+    let width = usize::from(DUAL_WAVE_LABEL_CHARS);
+    let trimmed: String = label.chars().take(width).collect();
+    let pad = width.saturating_sub(trimmed.chars().count()) as u16;
+    buf.set_string(x + pad, y, &trimmed, label_style);
+    buf[(x + DUAL_WAVE_LABEL_CHARS, y)]
+        .set_char('│')
+        .set_style(axis_style);
+}
+
 /// Renders a compact single-line GPU engine summary beneath the Overview GPU wave.
 pub(crate) fn render_overview_gpu_engines(
     buf: &mut Buffer,
@@ -963,11 +1035,17 @@ pub(crate) fn render_overview_gpu_engines(
         return;
     }
     let dim = Style::default().fg(theme.fg_dim);
-    let lead = if area.width >= 44 { " Eng  " } else { " Eng " };
-    let mut x = area.x;
     let y = area.y;
-    buf.set_string(x, y, lead, dim);
-    x = x.saturating_add(lead.chars().count() as u16);
+    let mut x = if area.width >= 22 {
+        draw_overview_rail_label(buf, area.x, y, "Eng", dim, dim);
+        let start = area.x + DUAL_WAVE_LABEL_CHARS + 1;
+        buf[(start, y)].set_char(' ').set_style(dim);
+        start.saturating_add(1)
+    } else {
+        let lead = " Eng ";
+        buf.set_string(area.x, y, lead, dim);
+        area.x.saturating_add(lead.chars().count() as u16)
+    };
 
     for (i, eng) in engines.iter().enumerate() {
         let sep = if i > 0 { " · " } else { "" };

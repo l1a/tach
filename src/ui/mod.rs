@@ -663,7 +663,7 @@ mod tests {
         }
 
         let swap_y = (0..40)
-            .find(|&y| row_text(y).contains(" Swap "))
+            .find(|&y| row_text(y).contains("Swap"))
             .expect("swap row not found");
         let total_swap_cols = (0..60)
             .filter(|&x| buf[(x, swap_y)].symbol() == "▃")
@@ -1125,7 +1125,7 @@ mod tests {
                 .find(|&y| row_text(y).contains("▎ GPU "))
                 .expect("overview GPU header not found");
             let vram_y = (0..40)
-                .find(|&y| row_text(y).contains(" VRAM "))
+                .find(|&y| row_text(y).contains("VRAM│"))
                 .expect("overview VRAM row not found");
             assert_eq!(
                 vram_y,
@@ -1560,6 +1560,150 @@ mod tests {
     }
 
     #[test]
+    fn overview_vertical_axes_align_across_left_and_right_columns() {
+        let mut state = sample_state();
+        if let Some(ref mut cpu) = state.snapshot.cpu
+            && let Some(template) = cpu.cores.first().cloned()
+        {
+            cpu.cores = (0..16)
+                .map(|id| {
+                    let mut c = template.clone();
+                    c.id = id;
+                    c.kind = if id < 8 {
+                        retch_sysinfo::CoreKind::Performance
+                    } else {
+                        retch_sysinfo::CoreKind::Efficiency
+                    };
+                    c.usage.total_pct = (id as f32) * 2.0;
+                    c
+                })
+                .collect();
+        }
+        if let Some(ref mut mem) = state.snapshot.memory {
+            mem.total_bytes = 16 * 1024 * 1024 * 1024;
+            mem.used_bytes = 4 * 1024 * 1024 * 1024;
+            mem.buffers_bytes = Some(1024 * 1024);
+            mem.cached_bytes = Some(4 * 1024 * 1024 * 1024);
+            mem.slab_reclaimable_bytes = Some(1024 * 1024 * 1024);
+            mem.swap_total_bytes = 8 * 1024 * 1024 * 1024;
+            mem.swap_used_bytes = 512 * 1024 * 1024;
+        }
+        let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu.card_id = Some("card1".to_string());
+        gpu.name = "Integrated GPU".to_string();
+        gpu.util_pct = Some(20);
+        gpu.vram_used_bytes = Some(1024 * 1024 * 1024);
+        let mut eng = retch_sysinfo::GpuEngineSnapshot::default();
+        eng.name = "GFX".to_string();
+        eng.kind = retch_sysinfo::GpuEngineKind::Graphics;
+        eng.util_pct = 20.0;
+        gpu.engines = vec![eng];
+        state.snapshot.gpus = Some(vec![gpu]);
+        state
+            .history
+            .push_gpus(state.snapshot.gpus.as_deref().unwrap());
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            ..Default::default()
+        };
+        term.draw(|frame| {
+            let area = frame.area();
+            render_frame(
+                frame.buffer_mut(),
+                area,
+                &state,
+                &mut ui,
+                &theme,
+                Instant::now(),
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let slice_text = |y: u16, x0: u16, x1: u16| -> String {
+            (x0..x1).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        let row_text = |y: u16| -> String { slice_text(y, 0, 120) };
+
+        let cpu_hdr = (0..40)
+            .find(|&y| row_text(y).contains("▎ CPU "))
+            .expect("CPU header missing");
+        let mem_hdr = (0..40)
+            .find(|&y| row_text(y).contains("▎ Memory "))
+            .expect("Memory header missing");
+        let net_hdr = (0..40)
+            .find(|&y| row_text(y).contains("▎ Net "))
+            .expect("Net header missing");
+        let proc_hdr = (0..40)
+            .find(|&y| row_text(y).contains("▎ Top Processes"))
+            .expect("Top Processes header missing");
+
+        // Right-column section headers all start at x = 61 (50/50 split + 1-col gutter).
+        assert_eq!(slice_text(mem_hdr, 61, 66), "▎ GPU");
+        assert_eq!(slice_text(net_hdr, 61, 67), "▎ Disk");
+
+        // Left-column vertical rails all align at x = 7.
+        for y in (cpu_hdr + 1)..mem_hdr {
+            assert!(
+                matches!(buf[(7, y)].symbol(), "│" | "└"),
+                "expected CPU rail at (7,{y}), got {:?}",
+                buf[(7, y)].symbol()
+            );
+        }
+        let swap_y = (mem_hdr + 1..net_hdr)
+            .find(|&y| row_text(y).contains("Swap"))
+            .expect("Swap row missing");
+        for y in (mem_hdr + 1)..=swap_y {
+            assert_eq!(
+                buf[(7, y)].symbol(),
+                "│",
+                "expected Memory rail at (7,{y}), got {:?}",
+                buf[(7, y)].symbol()
+            );
+        }
+        assert!(row_text(mem_hdr + 1).starts_with("    RAM│"));
+        assert!(row_text(swap_y).starts_with("   Swap│"));
+        for y in (net_hdr + 1)..proc_hdr {
+            assert!(
+                matches!(buf[(7, y)].symbol(), "│" | "┼"),
+                "expected Net rail at (7,{y}), got {:?}",
+                buf[(7, y)].symbol()
+            );
+        }
+
+        // Right-column vertical rails all align at x = 68 (61 + 7).
+        for y in (mem_hdr + 1)..net_hdr {
+            assert_eq!(
+                buf[(68, y)].symbol(),
+                "│",
+                "expected GPU rail at (68,{y}), got {:?}",
+                buf[(68, y)].symbol()
+            );
+        }
+        assert!(slice_text(mem_hdr + 1, 61, 120).contains("VRAM│"));
+        assert!(slice_text(net_hdr - 1, 61, 120).contains("Eng│"));
+        for y in (net_hdr + 1)..proc_hdr {
+            assert!(
+                matches!(buf[(68, y)].symbol(), "│" | "┼"),
+                "expected Disk rail at (68,{y}), got {:?}",
+                buf[(68, y)].symbol()
+            );
+        }
+
+        // 16 cores balance evenly (8 rows in each of 2 columns) starting at x = 61.
+        let core_rows: Vec<u16> = ((cpu_hdr + 1)..mem_hdr)
+            .filter(|&y| {
+                let right = slice_text(y, 61, 120);
+                right.starts_with('P') || right.starts_with('E')
+            })
+            .collect();
+        assert_eq!(core_rows.len(), 8, "expected 8 balanced rows for 16 cores");
+    }
+
+    #[test]
     fn all_bar_views_use_unified_slim_three_eighths_bars() {
         let mut state = sample_state();
         let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
@@ -1843,7 +1987,7 @@ mod tests {
         let ov_active = render_text(&mut terminal, &state, 0);
         assert!(ov_active.contains("0.0%"), "missing derived GPU util");
         assert!(!ov_active.contains("--  --  --"));
-        assert!(ov_active.contains("Eng  GFX 0%"));
+        assert!(ov_active.contains("Eng│ GFX 0%"));
 
         let gpu_active = render_text(&mut terminal, &state, 2);
         assert!(gpu_active.contains("Engines"));
@@ -1859,7 +2003,7 @@ mod tests {
 
         let ov_susp = render_text(&mut terminal, &state, 0);
         assert!(ov_susp.contains("[D3cold]"));
-        assert!(ov_susp.contains("Eng  GFX 0%"));
+        assert!(ov_susp.contains("Eng│ GFX 0%"));
 
         let gpu_susp = render_text(&mut terminal, &state, 2);
         assert!(gpu_susp.contains("[D3cold]"));
@@ -1915,7 +2059,7 @@ mod tests {
 
         let ov = render_text(&mut terminal, &state, 0);
         assert!(
-            !ov.contains(" VRAM "),
+            !ov.contains("VRAM│") && !ov.contains(" VRAM "),
             "expected VRAM row omitted on Overview for VRAM-less iGPU"
         );
         let gpu_txt = render_text(&mut terminal, &state, 2);
@@ -1934,7 +2078,7 @@ mod tests {
         state.snapshot.gpus = Some(vec![ugpu]);
 
         let ov_u = render_text(&mut terminal, &state, 0);
-        assert!(ov_u.contains(" VRAM 512 MiB"), "missing unified VRAM text");
+        assert!(ov_u.contains("VRAM│ 512 MiB"), "missing unified VRAM text");
         let gpu_u = render_text(&mut terminal, &state, 2);
         assert!(gpu_u.contains("VRAM 512 MiB"), "missing unified VRAM line");
         assert!(!gpu_u.contains("VRAM: --"));
@@ -1953,7 +2097,7 @@ mod tests {
 
         let ov_d = render_text(&mut terminal, &state, 0);
         assert!(
-            ov_d.contains(" VRAM "),
+            ov_d.contains("VRAM│"),
             "expected suspended dGPU to retain VRAM row on Overview"
         );
         let gpu_d = render_text(&mut terminal, &state, 2);
@@ -4038,7 +4182,7 @@ mod tests {
             "expected Overview to select active Integrated GPU: {ov_hybrid}"
         );
         assert!(
-            ov_hybrid.contains("12.0%") && ov_hybrid.contains("Eng  GFX 12%"),
+            ov_hybrid.contains("12.0%") && ov_hybrid.contains("Eng│ GFX 12%"),
             "expected Overview to show gpu1 history/engines: {ov_hybrid}"
         );
     }

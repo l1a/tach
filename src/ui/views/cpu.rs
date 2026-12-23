@@ -291,6 +291,7 @@ pub fn render(
         label_mid: "50%".to_string(),
         label_mid_style: None,
         label_min: "0%".to_string(),
+        min_label_width: 0,
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         no_color: theme.no_color,

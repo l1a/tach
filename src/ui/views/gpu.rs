@@ -839,6 +839,7 @@ fn render_gpu_card(
         label_mid_style: (!theme.no_color)
             .then(|| Style::default().fg(theme.gpu).add_modifier(Modifier::BOLD)),
         label_min: "0%".to_string(),
+        min_label_width: 0,
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         no_color: theme.no_color,
@@ -857,6 +858,7 @@ fn render_gpu_card(
             label_mid_style: (!theme.no_color)
                 .then(|| Style::default().fg(theme.vram).add_modifier(Modifier::BOLD)),
             label_min: "0%".to_string(),
+            min_label_width: 0,
             horizon_secs: horizon,
             axis_style: Style::default().fg(theme.fg_dim),
             no_color: theme.no_color,
@@ -1209,6 +1211,7 @@ fn render_npu_card(
                 .add_modifier(Modifier::BOLD)
         }),
         label_min: "0%".to_string(),
+        min_label_width: 0,
         horizon_secs: horizon,
         axis_style: Style::default().fg(theme.fg_dim),
         no_color: theme.no_color,
