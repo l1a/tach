@@ -42,6 +42,7 @@ pub struct UiState {
     pub mirrored: bool,
     pub irix_mode: bool,
     pub overview_gpu_pin: Option<String>,
+    pub overview_gpu: views::dashboard::OverviewGpuState,
     pub show_help: bool,
     pub sensors_scroll: usize,
     pub gpu_ui: views::gpu::GpuUiState,
@@ -98,6 +99,7 @@ pub fn render_frame(
             ui.mirrored,
             ui.irix_mode,
             ui.overview_gpu_pin.as_deref(),
+            &mut ui.overview_gpu,
             ui.io_ui.pinned_net.as_deref(),
             ui.io_ui.pinned_disk.as_deref(),
             &mut ui.bar_anims,
@@ -3176,6 +3178,7 @@ mod tests {
             state.snapshot.net_io = Some(Vec::new());
             state.snapshot.disk_io = Some(Vec::new());
             state.snapshot.filesystems = Some(Vec::new());
+            state.snapshot.gpus = Some(Vec::new());
             let mut ui = UiState::default();
 
             // 1 Overview: Mirror, CPU%, Help, and Quit (active_tab defaults to 0).
@@ -3197,6 +3200,17 @@ mod tests {
                     "expected extra Overview hints at {w}x{h}: {s0:?}"
                 );
             }
+            // Multi-GPU Overview exposes [G] GPU alongside [m] Mirror.
+            state.snapshot.gpus = Some(vec![
+                retch_sysinfo::GpuLiveSnapshot::default(),
+                retch_sysinfo::GpuLiveSnapshot::default(),
+            ]);
+            let s0_multi = status_for(w, h, &state, &mut ui);
+            assert!(
+                s0_multi.contains("GPU") && s0_multi.contains("Mirror"),
+                "expected multi-GPU Overview hints at {w}x{h}: {s0_multi:?}"
+            );
+            state.snapshot.gpus = Some(Vec::new());
 
             // 2 CPU & 3 GPU/NPU: Refresh, Help, and Quit, never Mirror (when GPU procs empty).
             if let Some(ref mut gpus) = state.snapshot.gpus {

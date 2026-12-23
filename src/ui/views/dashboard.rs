@@ -3,7 +3,7 @@
 
 //! Unified `btop`-class Overview dashboard (`1`).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -20,7 +20,9 @@ use crate::format::{
 use crate::history::{effective_gpu_util_pct, gpu_identity_key};
 use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
-use crate::ui::views::gpu::{EngineRow, engine_ramp, gpu_suspended_badge, resolve_gpu_engines};
+use crate::ui::views::gpu::{
+    EngineRow, engine_ramp, gpu_suspended_badge, is_integrated_gpu, resolve_gpu_engines,
+};
 use crate::ui::widgets::braille_wave::{BrailleWavePanel, DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{
     draw_section_header, draw_section_header_full, draw_section_header_spans,
@@ -39,6 +41,7 @@ pub fn render(
     mirrored: bool,
     irix_mode: bool,
     overview_gpu_pin: Option<&str>,
+    overview_gpu: &mut OverviewGpuState,
     pinned_net: Option<&str>,
     pinned_disk: Option<&str>,
     anims: &mut BarAnimations,
@@ -72,6 +75,7 @@ pub fn render(
         state,
         scroll_frac,
         overview_gpu_pin,
+        overview_gpu,
         anims,
         now,
         theme,
@@ -228,6 +232,7 @@ fn render_mem_gpu_band(
     state: &TelemetryState,
     scroll_frac: f64,
     overview_gpu_pin: Option<&str>,
+    overview_gpu: &mut OverviewGpuState,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -373,7 +378,13 @@ fn render_mem_gpu_band(
         return;
     }
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
-    if let Some((gpu_idx, gpu, is_pinned)) = resolve_overview_gpu(gpus, overview_gpu_pin) {
+    if let Some((gpu_idx, gpu, is_pinned)) = overview_gpu.resolve(
+        gpus,
+        &state.static_hw.gpus,
+        overview_gpu_pin,
+        state.paused,
+        now,
+    ) {
         let key = gpu_identity_key(gpu_idx, gpu.card_id.as_deref(), &gpu.name);
         let known = state
             .history
@@ -426,7 +437,7 @@ fn render_mem_gpu_band(
             let bx = g_area.x + vram_lbl.len() as u16;
             if has_vram_pct {
                 let vram_pct = gpu.mem_util_pct.map(|v| v as f32).unwrap_or(0.0);
-                let vram_anim = anims.sample(&format!("ov.gpu.{gpu_idx}.vram"), vram_pct, now);
+                let vram_anim = anims.sample(&format!("ov.gpu.{key}.vram"), vram_pct, now);
                 let vram_tail = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
                     (Some(u), Some(t)) => {
                         format!(" {}/{}", format_bytes_compact(u), format_bytes_compact(t))
@@ -577,57 +588,330 @@ fn build_memory_legend(
     Line::from(spans)
 }
 
+/// Dwell time a non-urgent challenger must stay ahead before `Auto` switches GPUs.
+pub(crate) const OVERVIEW_GPU_DWELL: Duration = Duration::from_secs(6);
+const OVERVIEW_GPU_TAKEOVER_UTIL: f32 = 15.0;
+const OVERVIEW_GPU_TAKEOVER_MARGIN: f32 = 15.0;
+const OVERVIEW_GPU_DWELL_BUSY_MARGIN: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OverviewGpuTier {
+    SuspendedIdle,
+    SuspendedIntegrated,
+    ActiveIdle,
+    SuspendedIntegratedWithProcs,
+    ActiveWithProcs,
+    Busy,
+}
+
+fn overview_gpu_tier(
+    gpu: &retch_sysinfo::GpuLiveSnapshot,
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> OverviewGpuTier {
+    if gpu.suspended {
+        if is_integrated_gpu(gpu, static_gpus) {
+            if !gpu.processes.is_empty() {
+                OverviewGpuTier::SuspendedIntegratedWithProcs
+            } else {
+                OverviewGpuTier::SuspendedIntegrated
+            }
+        } else {
+            OverviewGpuTier::SuspendedIdle
+        }
+    } else {
+        let util = effective_gpu_util_pct(gpu).unwrap_or(0.0);
+        if util >= 1.0 {
+            OverviewGpuTier::Busy
+        } else if !gpu.processes.is_empty() {
+            OverviewGpuTier::ActiveWithProcs
+        } else {
+            OverviewGpuTier::ActiveIdle
+        }
+    }
+}
+
+fn find_gpu_by_key<'a>(
+    gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+    target_key: &str,
+) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot)> {
+    gpus.iter()
+        .enumerate()
+        .find(|(idx, g)| gpu_identity_key(*idx, g.card_id.as_deref(), &g.name) == target_key)
+}
+
+fn gpu_pin_token(idx: usize, gpus: &[retch_sysinfo::GpuLiveSnapshot]) -> String {
+    if let Some(id) = gpus[idx]
+        .card_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && id.parse::<usize>().is_err()
+        && gpus
+            .iter()
+            .filter(|g| {
+                g.card_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|other| other.eq_ignore_ascii_case(id))
+            })
+            .count()
+            == 1
+    {
+        return id.to_string();
+    }
+    idx.to_string()
+}
+
+fn within_busy_deadband(
+    current: &retch_sysinfo::GpuLiveSnapshot,
+    challenger: &retch_sysinfo::GpuLiveSnapshot,
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> bool {
+    if overview_gpu_tier(current, static_gpus) != OverviewGpuTier::Busy
+        || overview_gpu_tier(challenger, static_gpus) != OverviewGpuTier::Busy
+    {
+        return false;
+    }
+    let cur_util = effective_gpu_util_pct(current).unwrap_or(0.0);
+    let chal_util = effective_gpu_util_pct(challenger).unwrap_or(0.0);
+    chal_util < cur_util + OVERVIEW_GPU_DWELL_BUSY_MARGIN
+}
+
+fn should_take_over_immediately(
+    current: &retch_sysinfo::GpuLiveSnapshot,
+    challenger: &retch_sysinfo::GpuLiveSnapshot,
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> bool {
+    let cur_tier = overview_gpu_tier(current, static_gpus);
+    let chal_tier = overview_gpu_tier(challenger, static_gpus);
+    let cur_has_no_workload = matches!(
+        cur_tier,
+        OverviewGpuTier::SuspendedIdle
+            | OverviewGpuTier::SuspendedIntegrated
+            | OverviewGpuTier::ActiveIdle
+    );
+    let chal_has_active_workload = matches!(
+        chal_tier,
+        OverviewGpuTier::ActiveWithProcs | OverviewGpuTier::Busy
+    );
+    if cur_has_no_workload && chal_has_active_workload {
+        return true;
+    }
+    if chal_tier == OverviewGpuTier::Busy {
+        let cur_util = effective_gpu_util_pct(current).unwrap_or(0.0);
+        let chal_util = effective_gpu_util_pct(challenger).unwrap_or(0.0);
+        return chal_util >= OVERVIEW_GPU_TAKEOVER_UTIL
+            && chal_util >= cur_util + OVERVIEW_GPU_TAKEOVER_MARGIN;
+    }
+    false
+}
+
+/// Sticky auto-selection and `G`-key pin-cycle state for the `1 Overview` GPU panel.
+#[derive(Debug, Default, Clone)]
+pub struct OverviewGpuState {
+    auto_key: Option<String>,
+    pending_challenger: Option<(String, Instant)>,
+    pin_cycle_start: Option<String>,
+}
+
+impl OverviewGpuState {
+    /// Clears sticky auto-selection, pending dwell state, and `G` pin-cycle tracking.
+    pub fn reset_all(&mut self) {
+        self.auto_key = None;
+        self.pending_challenger = None;
+        self.pin_cycle_start = None;
+    }
+
+    pub(crate) fn resolve<'a>(
+        &mut self,
+        gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+        static_gpus: &[retch_sysinfo::GpuInfo],
+        pin: Option<&str>,
+        paused: bool,
+        now: Instant,
+    ) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot, bool)> {
+        if let Some((idx, gpu)) = match_pinned_overview_gpu(gpus, pin) {
+            self.pending_challenger = None;
+            return Some((idx, gpu, true));
+        }
+        self.resolve_auto(gpus, static_gpus, paused, now)
+            .map(|(idx, gpu)| (idx, gpu, false))
+    }
+
+    fn resolve_auto<'a>(
+        &mut self,
+        gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+        static_gpus: &[retch_sysinfo::GpuInfo],
+        paused: bool,
+        now: Instant,
+    ) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot)> {
+        let (best_idx, best_gpu) = select_overview_gpu(gpus, static_gpus)?;
+        let best_key = gpu_identity_key(best_idx, best_gpu.card_id.as_deref(), &best_gpu.name);
+        let Some((cur_idx, cur_gpu)) = self
+            .auto_key
+            .as_deref()
+            .and_then(|key| find_gpu_by_key(gpus, key))
+        else {
+            self.auto_key = Some(best_key);
+            self.pending_challenger = None;
+            return Some((best_idx, best_gpu));
+        };
+        if paused {
+            return Some((cur_idx, cur_gpu));
+        }
+        let cur_key = gpu_identity_key(cur_idx, cur_gpu.card_id.as_deref(), &cur_gpu.name);
+        if best_key == cur_key || within_busy_deadband(cur_gpu, best_gpu, static_gpus) {
+            self.pending_challenger = None;
+            return Some((cur_idx, cur_gpu));
+        }
+        if should_take_over_immediately(cur_gpu, best_gpu, static_gpus) {
+            self.auto_key = Some(best_key);
+            self.pending_challenger = None;
+            return Some((best_idx, best_gpu));
+        }
+        match &self.pending_challenger {
+            Some((key, since)) if key == &best_key => {
+                if now.saturating_duration_since(*since) >= OVERVIEW_GPU_DWELL {
+                    self.auto_key = Some(best_key);
+                    self.pending_challenger = None;
+                    return Some((best_idx, best_gpu));
+                }
+            }
+            _ => {
+                self.pending_challenger = Some((best_key, now));
+            }
+        }
+        Some((cur_idx, cur_gpu))
+    }
+
+    fn current_displayed<'a>(
+        &self,
+        gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+        static_gpus: &[retch_sysinfo::GpuInfo],
+        pin: Option<&str>,
+    ) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot, bool)> {
+        if let Some((idx, gpu)) = match_pinned_overview_gpu(gpus, pin) {
+            return Some((idx, gpu, true));
+        }
+        if let Some((idx, gpu)) = self
+            .auto_key
+            .as_deref()
+            .and_then(|key| find_gpu_by_key(gpus, key))
+        {
+            return Some((idx, gpu, false));
+        }
+        select_overview_gpu(gpus, static_gpus).map(|(idx, gpu)| (idx, gpu, false))
+    }
+
+    pub(crate) fn cycle_pin(
+        &mut self,
+        gpus: &[retch_sysinfo::GpuLiveSnapshot],
+        static_gpus: &[retch_sysinfo::GpuInfo],
+        current_pin: Option<&str>,
+    ) -> Option<(usize, String)> {
+        if gpus.len() <= 1 {
+            return None;
+        }
+        match self.current_displayed(gpus, static_gpus, current_pin) {
+            Some((cur_idx, cur_gpu, true)) => {
+                let cur_key = gpu_identity_key(cur_idx, cur_gpu.card_id.as_deref(), &cur_gpu.name);
+                let start_valid = self
+                    .pin_cycle_start
+                    .as_deref()
+                    .is_some_and(|key| find_gpu_by_key(gpus, key).is_some());
+                if !start_valid {
+                    self.pin_cycle_start = Some(cur_key);
+                }
+                let next_idx = (cur_idx + 1) % gpus.len();
+                let next_gpu = &gpus[next_idx];
+                let next_key =
+                    gpu_identity_key(next_idx, next_gpu.card_id.as_deref(), &next_gpu.name);
+                if self.pin_cycle_start.as_deref() == Some(next_key.as_str()) {
+                    self.reset_all();
+                    None
+                } else {
+                    self.pending_challenger = None;
+                    Some((next_idx, gpu_pin_token(next_idx, gpus)))
+                }
+            }
+            Some((cur_idx, _, false)) => {
+                let next_idx = (cur_idx + 1) % gpus.len();
+                let next_gpu = &gpus[next_idx];
+                let next_key =
+                    gpu_identity_key(next_idx, next_gpu.card_id.as_deref(), &next_gpu.name);
+                self.pin_cycle_start = Some(next_key);
+                self.pending_challenger = None;
+                Some((next_idx, gpu_pin_token(next_idx, gpus)))
+            }
+            None => None,
+        }
+    }
+}
+
 /// Selects the most informative GPU to feature on `1 Overview` on multi-GPU hosts.
 ///
-/// Prefers non-suspended adapters, then actively busy adapters (`util >= 1%`, ranked by
-/// whole-percent utilization), then adapters with active GPU processes (ranked by process
-/// count), falling back to the lowest index so idle layouts stay stable.
-pub(crate) fn select_overview_gpu(
-    gpus: &[retch_sysinfo::GpuLiveSnapshot],
-) -> Option<(usize, &retch_sysinfo::GpuLiveSnapshot)> {
+/// Ranks adapters by workload tier (`Busy` >= 1%, `ActiveWithProcs`,
+/// `SuspendedIntegratedWithProcs`, `ActiveIdle`, `SuspendedIntegrated`, `SuspendedIdle`),
+/// then utilization or process count, falling back to the lowest index so idle layouts stay stable.
+pub(crate) fn select_overview_gpu<'a>(
+    gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot)> {
     gpus.iter().enumerate().max_by(|(ia, a), (ib, b)| {
         let key = |g: &retch_sysinfo::GpuLiveSnapshot| {
-            let active = !g.suspended;
-            let util = effective_gpu_util_pct(g).unwrap_or(0.0);
-            let busy = active && util >= 1.0;
-            let busy_util = if busy { util.round() as u32 } else { 0 };
-            let has_procs = active && !g.processes.is_empty();
-            let proc_count = if active { g.processes.len() } else { 0 };
-            (active, busy, busy_util, has_procs, proc_count)
+            let tier = overview_gpu_tier(g, static_gpus);
+            let primary = match tier {
+                OverviewGpuTier::Busy => effective_gpu_util_pct(g).unwrap_or(0.0).round() as u32,
+                OverviewGpuTier::ActiveWithProcs
+                | OverviewGpuTier::SuspendedIntegratedWithProcs => g.processes.len() as u32,
+                _ => 0,
+            };
+            let secondary = if tier == OverviewGpuTier::Busy {
+                g.processes.len() as u32
+            } else {
+                0
+            };
+            (tier, primary, secondary)
         };
         key(a).cmp(&key(b)).then_with(|| ib.cmp(ia))
     })
 }
 
-/// Selects the pinned GPU on `1 Overview` (by index, `card_id`, or name substring),
-/// falling back to [`select_overview_gpu`] when unpinned or unmatched.
-pub(crate) fn resolve_overview_gpu<'a>(
+fn match_pinned_overview_gpu<'a>(
     gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
     pin: Option<&str>,
-) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot, bool)> {
-    if let Some(raw) = pin.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(idx) = raw.parse::<usize>()
-            && let Some(gpu) = gpus.get(idx)
-        {
-            return Some((idx, gpu, true));
-        }
-        if let Some((idx, gpu)) = gpus.iter().enumerate().find(|(_, g)| {
-            g.card_id
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(raw))
-        }) {
-            return Some((idx, gpu, true));
-        }
-        let lower = raw.to_ascii_lowercase();
-        if let Some((idx, gpu)) = gpus
-            .iter()
-            .enumerate()
-            .find(|(_, g)| g.name.to_ascii_lowercase().contains(&lower))
-        {
-            return Some((idx, gpu, true));
-        }
+) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot)> {
+    let raw = pin.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(idx) = raw.parse::<usize>()
+        && let Some(gpu) = gpus.get(idx)
+    {
+        return Some((idx, gpu));
     }
-    select_overview_gpu(gpus).map(|(idx, gpu)| (idx, gpu, false))
+    if let Some((idx, gpu)) = gpus.iter().enumerate().find(|(_, g)| {
+        g.card_id
+            .as_deref()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case(raw))
+    }) {
+        return Some((idx, gpu));
+    }
+    let lower = raw.to_ascii_lowercase();
+    gpus.iter()
+        .enumerate()
+        .find(|(_, g)| g.name.to_ascii_lowercase().contains(&lower))
+}
+
+/// Selects the pinned GPU on `1 Overview` (by index, `card_id`, or name substring),
+/// falling back to [`select_overview_gpu`] when unpinned or unmatched.
+#[cfg(test)]
+pub(crate) fn resolve_overview_gpu<'a>(
+    gpus: &'a [retch_sysinfo::GpuLiveSnapshot],
+    static_gpus: &[retch_sysinfo::GpuInfo],
+    pin: Option<&str>,
+) -> Option<(usize, &'a retch_sysinfo::GpuLiveSnapshot, bool)> {
+    if let Some((idx, gpu)) = match_pinned_overview_gpu(gpus, pin) {
+        return Some((idx, gpu, true));
+    }
+    select_overview_gpu(gpus, static_gpus).map(|(idx, gpu)| (idx, gpu, false))
 }
 
 fn format_gpu_overview_metrics(
@@ -969,7 +1253,26 @@ pub(crate) fn render_top_procs_table(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use retch_sysinfo::{GpuLiveSnapshot, GpuProcessSnapshot};
+    use retch_sysinfo::{GpuInfo, GpuLiveSnapshot, GpuProcessSnapshot};
+
+    fn mk_static(name: &str, gpu_type: &str) -> GpuInfo {
+        let mut info = GpuInfo::default();
+        info.name = name.to_string();
+        info.gpu_type = Some(gpu_type.to_string());
+        info
+    }
+
+    fn mk_gpu_card(
+        card_id: Option<&str>,
+        name: &str,
+        suspended: bool,
+        util_pct: Option<u32>,
+        proc_count: usize,
+    ) -> GpuLiveSnapshot {
+        let mut g = mk_gpu(name, suspended, util_pct, proc_count);
+        g.card_id = card_id.map(str::to_string);
+        g
+    }
 
     fn mk_gpu(
         name: &str,
@@ -994,81 +1297,505 @@ mod tests {
     #[test]
     fn select_overview_gpu_ranks_active_busy_and_process_adapters() {
         // 1. Empty -> None; single GPU -> Some((0, ...)).
-        assert!(select_overview_gpu(&[]).is_none());
+        assert!(select_overview_gpu(&[], &[]).is_none());
         let single = [mk_gpu("Solo", false, Some(0), 0)];
-        assert_eq!(select_overview_gpu(&single).map(|(i, _)| i), Some(0));
+        assert_eq!(select_overview_gpu(&single, &[]).map(|(i, _)| i), Some(0));
 
         // 2. Suspended card0 + active card1 -> picks 1.
         let case2 = [
             mk_gpu("Card0", true, None, 0),
             mk_gpu("Card1", false, Some(0), 0),
         ];
-        assert_eq!(select_overview_gpu(&case2).map(|(i, _)| i), Some(1));
+        assert_eq!(select_overview_gpu(&case2, &[]).map(|(i, _)| i), Some(1));
 
         // 3. Active idle card0 (0 procs) + active idle card1 (with processes) -> picks 1.
         let case3 = [
             mk_gpu("Card0", false, Some(0), 0),
             mk_gpu("Card1", false, Some(0), 2),
         ];
-        assert_eq!(select_overview_gpu(&case3).map(|(i, _)| i), Some(1));
+        assert_eq!(select_overview_gpu(&case3, &[]).map(|(i, _)| i), Some(1));
 
         // 4. Active heavy card0 (82%, 1 proc) + light card1 (2%, 5 procs) -> picks 0.
         let case4 = [
             mk_gpu("Card0", false, Some(82), 1),
             mk_gpu("Card1", false, Some(2), 5),
         ];
-        assert_eq!(select_overview_gpu(&case4).map(|(i, _)| i), Some(0));
+        assert_eq!(select_overview_gpu(&case4, &[]).map(|(i, _)| i), Some(0));
 
         // 5. Active busy card0 (50%, 0 procs) + light card1 (1%, 1 proc) -> picks 0.
         let case5 = [
             mk_gpu("Card0", false, Some(50), 0),
             mk_gpu("Card1", false, Some(1), 1),
         ];
-        assert_eq!(select_overview_gpu(&case5).map(|(i, _)| i), Some(0));
+        assert_eq!(select_overview_gpu(&case5, &[]).map(|(i, _)| i), Some(0));
 
         // 6. Both active, idle < 1%, 0 procs -> picks 0.
         let case6 = [
             mk_gpu("Card0", false, Some(0), 0),
             mk_gpu("Card1", false, Some(0), 0),
         ];
-        assert_eq!(select_overview_gpu(&case6).map(|(i, _)| i), Some(0));
+        assert_eq!(select_overview_gpu(&case6, &[]).map(|(i, _)| i), Some(0));
 
-        // 7. Both suspended -> picks 0.
+        // 7. Both suspended (untyped) -> picks 0.
         let case7 = [
             mk_gpu("Card0", true, None, 0),
             mk_gpu("Card1", true, None, 0),
         ];
-        assert_eq!(select_overview_gpu(&case7).map(|(i, _)| i), Some(0));
+        assert_eq!(select_overview_gpu(&case7, &[]).map(|(i, _)| i), Some(0));
+    }
+
+    #[test]
+    fn select_overview_gpu_favors_suspended_igpu_with_clients_over_idle_dgpu() {
+        let static_gpus = [
+            mk_static("Discrete GPU", "Discrete"),
+            mk_static("Integrated GPU", "Integrated"),
+        ];
+
+        // Runtime-suspended iGPU with preserved clients beats awake idle dGPU at card0.
+        let awake_idle_dgpu = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 4),
+        ];
+        assert_eq!(
+            select_overview_gpu(&awake_idle_dgpu, &static_gpus).map(|(i, _)| i),
+            Some(1)
+        );
+
+        // Runtime-suspended iGPU with preserved clients beats D3cold dGPU at card0.
+        let d3cold_dgpu = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", true, None, 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 2),
+        ];
+        assert_eq!(
+            select_overview_gpu(&d3cold_dgpu, &static_gpus).map(|(i, _)| i),
+            Some(1)
+        );
+
+        // Suspended discrete GPU never gets preserved-client credit.
+        let suspended_dgpu_procs = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", true, None, 5),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 0),
+        ];
+        assert_eq!(
+            select_overview_gpu(&suspended_dgpu_procs, &static_gpus).map(|(i, _)| i),
+            Some(1)
+        );
+
+        // Dual-suspended hybrid with no clients prefers integrated over D3cold discrete.
+        let dual_suspended = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", true, None, 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 0),
+        ];
+        assert_eq!(
+            select_overview_gpu(&dual_suspended, &static_gpus).map(|(i, _)| i),
+            Some(1)
+        );
+
+        // Discrete GPU waking with active utilization or processes beats suspended iGPU.
+        let busy_dgpu = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(2), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 4),
+        ];
+        assert_eq!(
+            select_overview_gpu(&busy_dgpu, &static_gpus).map(|(i, _)| i),
+            Some(0)
+        );
+        let proc_dgpu = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 4),
+        ];
+        assert_eq!(
+            select_overview_gpu(&proc_dgpu, &static_gpus).map(|(i, _)| i),
+            Some(0)
+        );
     }
 
     #[test]
     fn resolve_overview_gpu_pins_by_index_card_id_or_name_and_falls_back() {
-        let mut g0 = mk_gpu("Intel Iris Xe", false, Some(25), 2);
+        let mut g0 = mk_gpu("Integrated GPU", false, Some(25), 2);
         g0.card_id = Some("card0".to_string());
-        let mut g1 = mk_gpu("NVIDIA GeForce MX550", true, None, 0);
-        g1.card_id = Some("card1".to_string());
+        let mut g1 = mk_gpu("Discrete GPU", true, None, 0);
+        g1.card_id = Some(" card1 ".to_string());
         let gpus = [g0, g1];
 
         assert_eq!(
-            resolve_overview_gpu(&gpus, None).map(|(i, _, p)| (i, p)),
+            resolve_overview_gpu(&gpus, &[], None).map(|(i, _, p)| (i, p)),
             Some((0, false))
         );
         assert_eq!(
-            resolve_overview_gpu(&gpus, Some("1")).map(|(i, _, p)| (i, p)),
+            resolve_overview_gpu(&gpus, &[], Some("1")).map(|(i, _, p)| (i, p)),
             Some((1, true))
         );
         assert_eq!(
-            resolve_overview_gpu(&gpus, Some("CARD1")).map(|(i, _, p)| (i, p)),
+            resolve_overview_gpu(&gpus, &[], Some("CARD1")).map(|(i, _, p)| (i, p)),
             Some((1, true))
         );
         assert_eq!(
-            resolve_overview_gpu(&gpus, Some("mx550")).map(|(i, _, p)| (i, p)),
+            resolve_overview_gpu(&gpus, &[], Some("discrete")).map(|(i, _, p)| (i, p)),
             Some((1, true))
         );
         assert_eq!(
-            resolve_overview_gpu(&gpus, Some("nonexistent")).map(|(i, _, p)| (i, p)),
+            resolve_overview_gpu(&gpus, &[], Some("nonexistent")).map(|(i, _, p)| (i, p)),
             Some((0, false))
         );
-        assert!(resolve_overview_gpu(&[], Some("0")).is_none());
+        assert!(resolve_overview_gpu(&[], &[], Some("0")).is_none());
+    }
+
+    #[test]
+    fn overview_gpu_state_applies_dwell_hysteresis_and_immediate_takeover() {
+        let t0 = Instant::now();
+        let static_gpus = [
+            mk_static("Discrete GPU", "Discrete"),
+            mk_static("Integrated GPU", "Integrated"),
+        ];
+        let mut state = OverviewGpuState::default();
+
+        // Start on integrated GPU at 22%.
+        let initial = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(22), 2),
+        ];
+        assert_eq!(
+            state
+                .resolve(&initial, &static_gpus, None, false, t0)
+                .map(|(i, _, p)| (i, p)),
+            Some((1, false))
+        );
+
+        // Busy-vs-busy lead inside the +10% deadband never switches even past dwell.
+        let within_deadband = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(30), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(22), 2),
+        ];
+        assert_eq!(
+            state
+                .resolve(&within_deadband, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        assert_eq!(
+            state
+                .resolve(
+                    &within_deadband,
+                    &static_gpus,
+                    None,
+                    false,
+                    t0 + OVERVIEW_GPU_DWELL + Duration::from_secs(2)
+                )
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+
+        // Moderate busy-vs-busy lead (+12%: >= 10% deadband, < 15% takeover) waits for dwell.
+        let moderate_lead = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(34), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(22), 2),
+        ];
+        assert_eq!(
+            state
+                .resolve(&moderate_lead, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        assert_eq!(
+            state
+                .resolve(
+                    &moderate_lead,
+                    &static_gpus,
+                    None,
+                    false,
+                    t0 + OVERVIEW_GPU_DWELL - Duration::from_millis(100)
+                )
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+
+        // Returning within the busy deadband resets the dwell timer.
+        assert_eq!(
+            state
+                .resolve(
+                    &within_deadband,
+                    &static_gpus,
+                    None,
+                    false,
+                    t0 + OVERVIEW_GPU_DWELL - Duration::from_millis(50)
+                )
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let t_retry = t0 + OVERVIEW_GPU_DWELL;
+        assert_eq!(
+            state
+                .resolve(&moderate_lead, &static_gpus, None, false, t_retry)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        // Paused state freezes selection even past dwell.
+        assert_eq!(
+            state
+                .resolve(
+                    &moderate_lead,
+                    &static_gpus,
+                    None,
+                    true,
+                    t_retry + OVERVIEW_GPU_DWELL + Duration::from_secs(2)
+                )
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        // Once unpaused and dwell has elapsed, switch occurs.
+        assert_eq!(
+            state
+                .resolve(
+                    &moderate_lead,
+                    &static_gpus,
+                    None,
+                    false,
+                    t_retry + OVERVIEW_GPU_DWELL
+                )
+                .map(|(i, _, _)| i),
+            Some(0)
+        );
+
+        // Immediate takeover requires >= 15% util and >= current + 15%.
+        let busy_jump = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(10), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(26), 2),
+        ];
+        assert_eq!(
+            state
+                .resolve(
+                    &busy_jump,
+                    &static_gpus,
+                    None,
+                    false,
+                    t_retry + OVERVIEW_GPU_DWELL
+                )
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+
+        // Against ActiveWithProcs (0%), a 12% challenger waits for dwell; 18% takes over immediately.
+        let mut proc_state = OverviewGpuState::default();
+        let active_procs = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 2),
+        ];
+        assert_eq!(
+            proc_state
+                .resolve(&active_procs, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let below_takeover = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(12), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 2),
+        ];
+        assert_eq!(
+            proc_state
+                .resolve(&below_takeover, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let above_takeover = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(18), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 2),
+        ];
+        assert_eq!(
+            proc_state
+                .resolve(&above_takeover, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(0)
+        );
+
+        // Immediate takeover from no-workload adapter when challenger wakes with active work.
+        let mut idle_state = OverviewGpuState::default();
+        let all_idle = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", true, None, 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 0),
+        ];
+        assert_eq!(
+            idle_state
+                .resolve(&all_idle, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let dgpu_wakes = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 0),
+        ];
+        assert_eq!(
+            idle_state
+                .resolve(&dgpu_wakes, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(0)
+        );
+
+        // Non-urgent idle challenger waits for dwell when current is suspended integrated.
+        let mut susp_state = OverviewGpuState::default();
+        let dual_susp = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", true, None, 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 0),
+        ];
+        assert_eq!(
+            susp_state
+                .resolve(&dual_susp, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let dgpu_awake_idle = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 0),
+        ];
+        assert_eq!(
+            susp_state
+                .resolve(&dgpu_awake_idle, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        assert_eq!(
+            susp_state
+                .resolve(
+                    &dgpu_awake_idle,
+                    &static_gpus,
+                    None,
+                    false,
+                    t0 + OVERVIEW_GPU_DWELL
+                )
+                .map(|(i, _, _)| i),
+            Some(0)
+        );
+
+        // Disappearing current GPU switches immediately.
+        let remaining_only = [mk_gpu_card(Some("card1"), "Integrated GPU", true, None, 0)];
+        assert_eq!(
+            susp_state
+                .resolve(&remaining_only, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(0)
+        );
+
+        // Manual pin overrides auto and clears pending challenger; reset_all restores fresh pick.
+        assert_eq!(
+            state
+                .resolve(&initial, &static_gpus, Some("card0"), false, t0)
+                .map(|(i, _, p)| (i, p)),
+            Some((0, true))
+        );
+        state.reset_all();
+        assert_eq!(
+            state
+                .resolve(&initial, &static_gpus, None, false, t0)
+                .map(|(i, _, p)| (i, p)),
+            Some((1, false))
+        );
+    }
+
+    #[test]
+    fn overview_gpu_cycle_pin_uses_card_id_starts_at_next_and_handles_edge_cases() {
+        let static_gpus = [
+            mk_static("Discrete GPU", "Discrete"),
+            mk_static("Integrated GPU", "Integrated"),
+            mk_static("External GPU", "Discrete"),
+        ];
+        let gpus2 = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(10), 2),
+        ];
+
+        // 2-GPU cycle starting from Auto on [1]: card0 -> card1 -> Auto.
+        let mut st = OverviewGpuState::default();
+        assert_eq!(
+            st.cycle_pin(&gpus2, &static_gpus, None),
+            Some((0, "card0".to_string()))
+        );
+        assert_eq!(
+            st.cycle_pin(&gpus2, &static_gpus, Some("card0")),
+            Some((1, "card1".to_string()))
+        );
+        assert_eq!(st.cycle_pin(&gpus2, &static_gpus, Some("card1")), None);
+
+        // 2-GPU cycle starting from Auto on [0]: card1 -> card0 -> Auto.
+        let gpus2_zero = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(20), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 0),
+        ];
+        let mut st0 = OverviewGpuState::default();
+        assert_eq!(
+            st0.cycle_pin(&gpus2_zero, &static_gpus, None),
+            Some((1, "card1".to_string()))
+        );
+        assert_eq!(
+            st0.cycle_pin(&gpus2_zero, &static_gpus, Some("card1")),
+            Some((0, "card0".to_string()))
+        );
+        assert_eq!(
+            st0.cycle_pin(&gpus2_zero, &static_gpus, Some("card0")),
+            None
+        );
+
+        // 3-GPU cycle starting from Auto on [1]: card2 -> card0 -> card1 -> Auto.
+        let gpus3 = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(10), 2),
+            mk_gpu_card(Some("card2"), "External GPU", false, Some(0), 0),
+        ];
+        let mut st3 = OverviewGpuState::default();
+        assert_eq!(
+            st3.cycle_pin(&gpus3, &static_gpus, None),
+            Some((2, "card2".to_string()))
+        );
+        assert_eq!(
+            st3.cycle_pin(&gpus3, &static_gpus, Some("card2")),
+            Some((0, "card0".to_string()))
+        );
+        assert_eq!(
+            st3.cycle_pin(&gpus3, &static_gpus, Some("card0")),
+            Some((1, "card1".to_string()))
+        );
+        assert_eq!(st3.cycle_pin(&gpus3, &static_gpus, Some("card1")), None);
+
+        // Config-pinned start (pin_cycle_start = None) visits other GPU then Auto.
+        let mut st_cfg = OverviewGpuState::default();
+        assert_eq!(
+            st_cfg.cycle_pin(&gpus2, &static_gpus, Some("card1")),
+            Some((0, "card0".to_string()))
+        );
+        assert_eq!(st_cfg.cycle_pin(&gpus2, &static_gpus, Some("card0")), None);
+
+        // Numeric, empty, None, and duplicate card_ids fall back to index strings.
+        let fallback_gpus = [
+            mk_gpu_card(None, "GPU A", false, Some(0), 0),
+            mk_gpu_card(Some(" "), "GPU B", false, Some(0), 0),
+            mk_gpu_card(Some("2"), "GPU C", false, Some(0), 0),
+            mk_gpu_card(Some("dup"), "GPU D", false, Some(0), 0),
+            mk_gpu_card(Some("DUP"), "GPU E", false, Some(0), 0),
+        ];
+        for i in 0..fallback_gpus.len() {
+            assert_eq!(gpu_pin_token(i, &fallback_gpus), i.to_string());
+        }
+
+        // Hot-unplug of cycle origin mid-cycle terminates cleanly.
+        let mut st_unplug = OverviewGpuState::default();
+        assert_eq!(
+            st_unplug.cycle_pin(&gpus3, &static_gpus, None),
+            Some((2, "card2".to_string()))
+        );
+        assert_eq!(
+            st_unplug.cycle_pin(&gpus3, &static_gpus, Some("card2")),
+            Some((0, "card0".to_string()))
+        );
+        assert_eq!(
+            st_unplug.cycle_pin(&gpus2, &static_gpus, Some("card0")),
+            Some((1, "card1".to_string()))
+        );
+        assert_eq!(
+            st_unplug.cycle_pin(&gpus2, &static_gpus, Some("card1")),
+            None
+        );
+
+        // Single GPU returns None.
+        let mut st_single = OverviewGpuState::default();
+        assert_eq!(st_single.cycle_pin(&gpus2[..1], &static_gpus, None), None);
     }
 }
