@@ -590,8 +590,9 @@ fn build_memory_legend(
 
 /// Dwell time a non-urgent challenger must stay ahead before `Auto` switches GPUs.
 pub(crate) const OVERVIEW_GPU_DWELL: Duration = Duration::from_secs(6);
-const OVERVIEW_GPU_TAKEOVER_UTIL: f32 = 5.0;
-const OVERVIEW_GPU_TAKEOVER_MARGIN: f32 = 5.0;
+const OVERVIEW_GPU_TAKEOVER_UTIL: f32 = 15.0;
+const OVERVIEW_GPU_TAKEOVER_MARGIN: f32 = 15.0;
+const OVERVIEW_GPU_DWELL_BUSY_MARGIN: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum OverviewGpuTier {
@@ -659,6 +660,21 @@ fn gpu_pin_token(idx: usize, gpus: &[retch_sysinfo::GpuLiveSnapshot]) -> String 
         return id.to_string();
     }
     idx.to_string()
+}
+
+fn within_busy_deadband(
+    current: &retch_sysinfo::GpuLiveSnapshot,
+    challenger: &retch_sysinfo::GpuLiveSnapshot,
+    static_gpus: &[retch_sysinfo::GpuInfo],
+) -> bool {
+    if overview_gpu_tier(current, static_gpus) != OverviewGpuTier::Busy
+        || overview_gpu_tier(challenger, static_gpus) != OverviewGpuTier::Busy
+    {
+        return false;
+    }
+    let cur_util = effective_gpu_util_pct(current).unwrap_or(0.0);
+    let chal_util = effective_gpu_util_pct(challenger).unwrap_or(0.0);
+    chal_util < cur_util + OVERVIEW_GPU_DWELL_BUSY_MARGIN
 }
 
 fn should_take_over_immediately(
@@ -744,7 +760,7 @@ impl OverviewGpuState {
             return Some((cur_idx, cur_gpu));
         }
         let cur_key = gpu_identity_key(cur_idx, cur_gpu.card_id.as_deref(), &cur_gpu.name);
-        if best_key == cur_key {
+        if best_key == cur_key || within_busy_deadband(cur_gpu, best_gpu, static_gpus) {
             self.pending_challenger = None;
             return Some((cur_idx, cur_gpu));
         }
@@ -1446,21 +1462,45 @@ mod tests {
             Some((1, false))
         );
 
-        // Narrow utilization lead (< 5% margin) holds until OVERVIEW_GPU_DWELL elapses.
-        let narrow_lead = [
-            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(24), 1),
+        // Busy-vs-busy lead inside the +10% deadband never switches even past dwell.
+        let within_deadband = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(30), 1),
             mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(22), 2),
         ];
         assert_eq!(
             state
-                .resolve(&narrow_lead, &static_gpus, None, false, t0)
+                .resolve(&within_deadband, &static_gpus, None, false, t0)
                 .map(|(i, _, _)| i),
             Some(1)
         );
         assert_eq!(
             state
                 .resolve(
-                    &narrow_lead,
+                    &within_deadband,
+                    &static_gpus,
+                    None,
+                    false,
+                    t0 + OVERVIEW_GPU_DWELL + Duration::from_secs(2)
+                )
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+
+        // Moderate busy-vs-busy lead (+12%: >= 10% deadband, < 15% takeover) waits for dwell.
+        let moderate_lead = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(34), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(22), 2),
+        ];
+        assert_eq!(
+            state
+                .resolve(&moderate_lead, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        assert_eq!(
+            state
+                .resolve(
+                    &moderate_lead,
                     &static_gpus,
                     None,
                     false,
@@ -1470,11 +1510,11 @@ mod tests {
             Some(1)
         );
 
-        // Returning to leader resets the dwell timer.
+        // Returning within the busy deadband resets the dwell timer.
         assert_eq!(
             state
                 .resolve(
-                    &initial,
+                    &within_deadband,
                     &static_gpus,
                     None,
                     false,
@@ -1486,7 +1526,7 @@ mod tests {
         let t_retry = t0 + OVERVIEW_GPU_DWELL;
         assert_eq!(
             state
-                .resolve(&narrow_lead, &static_gpus, None, false, t_retry)
+                .resolve(&moderate_lead, &static_gpus, None, false, t_retry)
                 .map(|(i, _, _)| i),
             Some(1)
         );
@@ -1494,7 +1534,7 @@ mod tests {
         assert_eq!(
             state
                 .resolve(
-                    &narrow_lead,
+                    &moderate_lead,
                     &static_gpus,
                     None,
                     true,
@@ -1507,7 +1547,7 @@ mod tests {
         assert_eq!(
             state
                 .resolve(
-                    &narrow_lead,
+                    &moderate_lead,
                     &static_gpus,
                     None,
                     false,
@@ -1517,15 +1557,15 @@ mod tests {
             Some(0)
         );
 
-        // Immediate takeover when challenger is busy at >= 5% and >= current + 5%.
-        let heavy_igpu = [
-            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(3), 1),
-            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(40), 2),
+        // Immediate takeover requires >= 15% util and >= current + 15%.
+        let busy_jump = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(10), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(26), 2),
         ];
         assert_eq!(
             state
                 .resolve(
-                    &heavy_igpu,
+                    &busy_jump,
                     &static_gpus,
                     None,
                     false,
@@ -1533,6 +1573,39 @@ mod tests {
                 )
                 .map(|(i, _, _)| i),
             Some(1)
+        );
+
+        // Against ActiveWithProcs (0%), a 12% challenger waits for dwell; 18% takes over immediately.
+        let mut proc_state = OverviewGpuState::default();
+        let active_procs = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(0), 0),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 2),
+        ];
+        assert_eq!(
+            proc_state
+                .resolve(&active_procs, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let below_takeover = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(12), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 2),
+        ];
+        assert_eq!(
+            proc_state
+                .resolve(&below_takeover, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(1)
+        );
+        let above_takeover = [
+            mk_gpu_card(Some("card0"), "Discrete GPU", false, Some(18), 1),
+            mk_gpu_card(Some("card1"), "Integrated GPU", false, Some(0), 2),
+        ];
+        assert_eq!(
+            proc_state
+                .resolve(&above_takeover, &static_gpus, None, false, t0)
+                .map(|(i, _, _)| i),
+            Some(0)
         );
 
         // Immediate takeover from no-workload adapter when challenger wakes with active work.
