@@ -415,6 +415,73 @@ pub(crate) fn gpu_tab_layout_heights(
     (gpu_cards_h, gpu_procs_h, npu_h, bat_h)
 }
 
+/// Returns balanced `(cols, rows)` for a multi-column GPU engine bar grid with no row cap.
+pub(crate) fn gpu_engine_grid_dims(width: u16, engine_count: usize) -> (usize, usize) {
+    if engine_count == 0 {
+        return (1, 0);
+    }
+    const MIN_COL_W: usize = 24;
+    let max_cols = (usize::from(width) / MIN_COL_W).clamp(1, 5);
+    let rows = engine_count.div_ceil(max_cols);
+    let cols = engine_count.div_ceil(rows);
+    (cols, rows)
+}
+
+/// Computes `(engine_h, show_divider)` for a GPU card body, dropping the divider before any
+/// engine row so engines never collapse to an inline text summary.
+pub(crate) fn gpu_card_engine_height(body_w: u16, body_h: u16, engine_count: usize) -> (u16, bool) {
+    if engine_count == 0 || body_h < 3 {
+        return (0, false);
+    }
+    let needed = gpu_engine_grid_dims(body_w, engine_count).1 as u16;
+    const MIN_TOP_BODY_H: u16 = 2;
+    if body_h >= needed.saturating_add(1).saturating_add(MIN_TOP_BODY_H) {
+        (needed + 1, true)
+    } else if body_h >= needed.saturating_add(MIN_TOP_BODY_H) {
+        (needed, false)
+    } else {
+        (body_h.saturating_sub(MIN_TOP_BODY_H), false)
+    }
+}
+
+/// Allocates vertical heights across GPU cards so each card reserves space for its full engine
+/// grid and remaining wave height is shared evenly (remainders go to denser cards first).
+pub(crate) fn gpu_card_slot_heights(total_h: u16, needed_eng_rows: &[u16]) -> Vec<u16> {
+    if needed_eng_rows.is_empty() {
+        return Vec::new();
+    }
+    let n = needed_eng_rows.len();
+    let bases: Vec<u16> = needed_eng_rows
+        .iter()
+        .map(|&r| 1u16.saturating_add(if r > 0 { r.saturating_add(1) } else { 0 }))
+        .collect();
+    let base_sum = bases.iter().copied().fold(0u16, u16::saturating_add);
+    let min_waves = (n as u16).saturating_mul(2);
+
+    let (mut heights, rem) = if total_h >= base_sum.saturating_add(min_waves) {
+        let wave_pool = total_h - base_sum;
+        let per_card = wave_pool / n as u16;
+        let rem = (wave_pool % n as u16) as usize;
+        let heights = bases.iter().map(|&b| b + per_card).collect();
+        (heights, rem)
+    } else {
+        let per_card = total_h / n as u16;
+        let rem = (total_h % n as u16) as usize;
+        (vec![per_card; n], rem)
+    };
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        needed_eng_rows[b]
+            .cmp(&needed_eng_rows[a])
+            .then_with(|| a.cmp(&b))
+    });
+    for idx in order.into_iter().take(rem) {
+        heights[idx] = heights[idx].saturating_add(1);
+    }
+    heights
+}
+
 /// Lightweight internal view row mapped from `retch_sysinfo::GpuEngineSnapshot`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EngineRow<'a> {
@@ -509,15 +576,32 @@ pub fn render(
         }
     } else {
         let count = gpus.len().min(3);
-        let slot_h = (gpu_area.height / count as u16).max(5);
-        for (i, gpu) in gpus.iter().take(count).enumerate() {
-            let y = gpu_area.y + i as u16 * slot_h;
+        let needed_eng_rows: Vec<u16> = gpus
+            .iter()
+            .take(count)
+            .enumerate()
+            .map(|(i, gpu)| {
+                let key = gpu_identity_key(i, gpu.card_id.as_deref(), &gpu.name);
+                let known = state
+                    .history
+                    .gpu_known_engines
+                    .get(&key)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let eng_count = resolve_gpu_engines(gpu, known).len();
+                gpu_engine_grid_dims(gpu_area.width, eng_count).1 as u16
+            })
+            .collect();
+        let slot_heights = gpu_card_slot_heights(gpu_area.height, &needed_eng_rows);
+        let mut y = gpu_area.y;
+        for (i, (gpu, slot_h)) in gpus.iter().take(count).zip(slot_heights).enumerate() {
             let h = slot_h.min(gpu_area.bottom().saturating_sub(y));
             if h < 4 {
                 break;
             }
             let slot = Rect::new(gpu_area.x, y, gpu_area.width, h);
             render_gpu_card(buf, slot, i, gpu, state, scroll_frac, anims, now, theme);
+            y = y.saturating_add(h);
         }
     }
 
@@ -765,25 +849,8 @@ fn render_gpu_card(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let engine_rows = resolve_gpu_engines(gpu, known);
-    let (engine_h, inline_engines) = if engine_rows.is_empty() {
-        (0u16, false)
-    } else {
-        let eng_cols = if body.width >= 108 {
-            3usize
-        } else if body.width >= 56 {
-            2usize
-        } else {
-            1usize
-        };
-        let needed_rows = engine_rows.len().div_ceil(eng_cols).min(3) as u16;
-        if body.height >= needed_rows + 5 {
-            (1 + needed_rows, false)
-        } else if body.height >= 5 {
-            (1, true)
-        } else {
-            (0, false)
-        }
-    };
+    let (engine_h, show_engine_divider) =
+        gpu_card_engine_height(body.width, body.height, engine_rows.len());
 
     let top_body = Rect::new(
         body.x,
@@ -982,24 +1049,22 @@ fn render_gpu_card(
 
     if engine_h > 0 {
         let engine_area = Rect::new(body.x, top_body.bottom(), body.width, engine_h);
-        if inline_engines {
-            render_gpu_engines_inline(buf, engine_area, &engine_rows, gpu.suspended, theme);
-        } else {
-            render_gpu_engines(
-                buf,
-                engine_area,
-                idx,
-                &engine_rows,
-                gpu.suspended,
-                anims,
-                now,
-                theme,
-            );
-        }
+        render_gpu_engines_with_divider(
+            buf,
+            engine_area,
+            idx,
+            &engine_rows,
+            gpu.suspended,
+            show_engine_divider,
+            anims,
+            now,
+            theme,
+        );
     }
 }
 
 /// Renders the multi-column animated GPU engine grid with a subtle divider row.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_gpu_engines(
     buf: &mut Buffer,
@@ -1011,25 +1076,40 @@ pub(crate) fn render_gpu_engines(
     now: Instant,
     theme: &Theme,
 ) {
-    if area.width < 12 || area.height < 2 || engines.is_empty() {
+    render_gpu_engines_with_divider(
+        buf, area, gpu_idx, engines, suspended, true, anims, now, theme,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_gpu_engines_with_divider(
+    buf: &mut Buffer,
+    area: Rect,
+    gpu_idx: usize,
+    engines: &[EngineRow<'_>],
+    suspended: bool,
+    show_divider: bool,
+    anims: &mut BarAnimations,
+    now: Instant,
+    theme: &Theme,
+) {
+    let min_h = if show_divider { 2 } else { 1 };
+    if area.width < 12 || area.height < min_h || engines.is_empty() {
         return;
     }
-    let y0 = area.y;
-    let label = " Engines ";
-    buf.set_string(area.x, y0, label, Style::default().fg(theme.fg_dim));
-    let rule_style = Style::default().fg(theme.rule);
-    for x in (area.x + label.chars().count() as u16)..area.right() {
-        buf[(x, y0)].set_char('─').set_style(rule_style);
+    if show_divider {
+        let y0 = area.y;
+        let label = " Engines ";
+        buf.set_string(area.x, y0, label, Style::default().fg(theme.fg_dim));
+        let rule_style = Style::default().fg(theme.rule);
+        for x in (area.x + label.chars().count() as u16)..area.right() {
+            buf[(x, y0)].set_char('─').set_style(rule_style);
+        }
     }
 
-    let eng_cols = if area.width >= 108 {
-        3usize
-    } else if area.width >= 56 {
-        2usize
-    } else {
-        1usize
-    };
-    let rows_avail = area.height.saturating_sub(1) as usize;
+    let (eng_cols, _) = gpu_engine_grid_dims(area.width, engines.len());
+    let bars_y = area.y + u16::from(show_divider);
+    let rows_avail = area.height.saturating_sub(u16::from(show_divider)) as usize;
     let max_engines = rows_avail.saturating_mul(eng_cols);
     let col_w = area.width / eng_cols as u16;
 
@@ -1037,7 +1117,7 @@ pub(crate) fn render_gpu_engines(
         let row = e_idx / eng_cols;
         let col = e_idx % eng_cols;
         let x = area.x + col as u16 * col_w + 1;
-        let y = area.y + 1 + row as u16;
+        let y = bars_y + row as u16;
         let w = if col + 1 == eng_cols {
             area.right().saturating_sub(x + 1)
         } else {
@@ -1048,54 +1128,13 @@ pub(crate) fn render_gpu_engines(
         }
         let ramp = engine_ramp(eng.kind, theme);
         let target = if suspended { 0.0 } else { eng.util_pct };
-        let anim_v = anims.sample(&format!("gpu.{gpu_idx}.eng.{e_idx}"), target, now);
+        let anim_v = anims.sample(
+            &format!("gpu.{gpu_idx}.eng.{:?}.{}", eng.kind, eng.name),
+            target,
+            now,
+        );
         let short = truncate_ellipsis(eng.name, 8);
         put_engine_bar_row(buf, x, y, w, &short, anim_v, ramp, suspended, theme);
-    }
-}
-
-fn render_gpu_engines_inline(
-    buf: &mut Buffer,
-    area: Rect,
-    engines: &[EngineRow<'_>],
-    suspended: bool,
-    theme: &Theme,
-) {
-    if area.width < 12 || area.height == 0 || engines.is_empty() {
-        return;
-    }
-    let y = area.y;
-    let mut x = area.x;
-    let dim = Style::default().fg(theme.fg_dim);
-    let lead = " Engines  ";
-    buf.set_string(x, y, lead, dim);
-    x = x.saturating_add(lead.chars().count() as u16);
-
-    for (i, eng) in engines.iter().enumerate() {
-        if x + 6 >= area.right() {
-            break;
-        }
-        if i > 0 {
-            buf.set_string(x, y, "  ", dim);
-            x = x.saturating_add(2);
-        }
-        let ramp = engine_ramp(eng.kind, theme);
-        let text = format!(
-            "{} {:.0}%",
-            truncate_ellipsis(eng.name, 8),
-            if suspended { 0.0 } else { eng.util_pct }
-        );
-        let avail = area.right().saturating_sub(x) as usize;
-        let clipped = truncate_ellipsis(&text, avail);
-        let style = if suspended {
-            dim
-        } else if theme.no_color {
-            Style::default()
-        } else {
-            Style::default().fg(ramp.at(0.0))
-        };
-        buf.set_string(x, y, &clipped, style);
-        x = x.saturating_add(clipped.chars().count() as u16);
     }
 }
 
@@ -1854,5 +1893,57 @@ mod tests {
         assert_eq!(ui.table_area, Rect::default());
         assert_eq!(ui.header_row, 0);
         assert_eq!(ui.visible_rows, 0);
+    }
+
+    #[test]
+    fn gpu_engine_grid_and_slot_heights_keep_all_engines_visible() {
+        // Zero engines need zero rows.
+        assert_eq!(gpu_engine_grid_dims(80, 0), (1, 0));
+        assert_eq!(gpu_engine_grid_dims(120, 0), (1, 0));
+
+        // Every engine count fits without a 3-row cap and keeps columns balanced.
+        for width in [48u16, 80, 120] {
+            for count in [3usize, 4, 5, 6, 7, 8, 10] {
+                let (cols, rows) = gpu_engine_grid_dims(width, count);
+                assert!(
+                    (1..=5).contains(&cols),
+                    "cols={cols} for w={width} n={count}"
+                );
+                assert!(rows >= 1, "rows={rows} for w={width} n={count}");
+                assert!(
+                    cols * rows >= count,
+                    "grid {cols}x{rows} too small for {count} engines at w={width}"
+                );
+                assert!(
+                    (cols - 1) * rows < count,
+                    "grid {cols}x{rows} not balanced for {count} engines at w={width}"
+                );
+            }
+        }
+        assert_eq!(gpu_engine_grid_dims(80, 10), (3, 4));
+        assert_eq!(gpu_engine_grid_dims(120, 7), (4, 2));
+        assert_eq!(gpu_engine_grid_dims(120, 10), (5, 2));
+        assert_eq!(gpu_engine_grid_dims(48, 7), (2, 4));
+
+        // Divider is dropped before engine rows when height is tight.
+        assert_eq!(gpu_card_engine_height(80, 2, 7), (0, false));
+        assert_eq!(gpu_card_engine_height(80, 6, 7), (4, true));
+        assert_eq!(gpu_card_engine_height(80, 5, 7), (3, false));
+        assert_eq!(gpu_card_engine_height(80, 4, 7), (2, false));
+        assert_eq!(gpu_card_engine_height(80, 6, 0), (0, false));
+
+        // Slot height allocation preserves total height and awards remainders to denser cards.
+        assert_eq!(gpu_card_slot_heights(20, &[]), Vec::<u16>::new());
+        let h_120 = gpu_card_slot_heights(21, &[1, 2]);
+        assert_eq!(h_120.iter().sum::<u16>(), 21);
+        assert_eq!(h_120, vec![10, 11]);
+        let h_80 = gpu_card_slot_heights(13, &[1, 3]);
+        assert_eq!(h_80.iter().sum::<u16>(), 13);
+        assert_eq!(h_80, vec![5, 8]);
+        let h_tight = gpu_card_slot_heights(9, &[1, 3]);
+        assert_eq!(h_tight.iter().sum::<u16>(), 9);
+        assert_eq!(h_tight, vec![4, 5]);
+        let h_even = gpu_card_slot_heights(10, &[2, 2]);
+        assert_eq!(h_even, vec![5, 5]);
     }
 }
