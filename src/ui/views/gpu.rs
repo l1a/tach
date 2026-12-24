@@ -444,42 +444,81 @@ pub(crate) fn gpu_card_engine_height(body_w: u16, body_h: u16, engine_count: usi
     }
 }
 
-/// Allocates vertical heights across GPU cards so each card reserves space for its full engine
-/// grid and remaining wave height is shared evenly (remainders go to denser cards first).
+/// Allocates vertical heights across GPU cards in four tiers:
+/// 1. Full engine grids with divider rows plus evenly shared wave height.
+/// 2. Full engine grids without divider rows, awarding leftover rows as dividers to denser cards.
+/// 3. Minimum 3-row cards (header + 2 top body rows), allocating leftover rows to the largest
+///    remaining engine deficits first.
+/// 4. Even split fallback when `total_h < 3 * n`, awarding remainders to denser cards first.
 pub(crate) fn gpu_card_slot_heights(total_h: u16, needed_eng_rows: &[u16]) -> Vec<u16> {
     if needed_eng_rows.is_empty() {
         return Vec::new();
     }
     let n = needed_eng_rows.len();
-    let bases: Vec<u16> = needed_eng_rows
-        .iter()
-        .map(|&r| 1u16.saturating_add(if r > 0 { r.saturating_add(1) } else { 0 }))
-        .collect();
-    let base_sum = bases.iter().copied().fold(0u16, u16::saturating_add);
-    let min_waves = (n as u16).saturating_mul(2);
-
-    let (mut heights, rem) = if total_h >= base_sum.saturating_add(min_waves) {
-        let wave_pool = total_h - base_sum;
-        let per_card = wave_pool / n as u16;
-        let rem = (wave_pool % n as u16) as usize;
-        let heights = bases.iter().map(|&b| b + per_card).collect();
-        (heights, rem)
-    } else {
-        let per_card = total_h / n as u16;
-        let rem = (total_h % n as u16) as usize;
-        (vec![per_card; n], rem)
-    };
-
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
+    let total = usize::from(total_h);
+    let mut dense_order: Vec<usize> = (0..n).collect();
+    dense_order.sort_by(|&a, &b| {
         needed_eng_rows[b]
             .cmp(&needed_eng_rows[a])
             .then_with(|| a.cmp(&b))
     });
-    for idx in order.into_iter().take(rem) {
-        heights[idx] = heights[idx].saturating_add(1);
-    }
-    heights
+
+    let full_no_div: Vec<usize> = needed_eng_rows
+        .iter()
+        .map(|&r| 3 + usize::from(r))
+        .collect();
+    let full_with_div: Vec<usize> = needed_eng_rows
+        .iter()
+        .map(|&r| 3 + if r > 0 { usize::from(r) + 1 } else { 0 })
+        .collect();
+    let sum_no_div: usize = full_no_div.iter().sum();
+    let sum_with_div: usize = full_with_div.iter().sum();
+
+    let heights: Vec<usize> = if total >= sum_with_div {
+        let wave_pool = total - sum_with_div;
+        let per_card = wave_pool / n;
+        let rem = wave_pool % n;
+        let mut h: Vec<usize> = full_with_div.iter().map(|&b| b + per_card).collect();
+        for idx in dense_order.into_iter().take(rem) {
+            h[idx] += 1;
+        }
+        h
+    } else if total >= sum_no_div {
+        let leftover = total - sum_no_div;
+        let mut h = full_no_div;
+        for idx in dense_order
+            .into_iter()
+            .filter(|&i| needed_eng_rows[i] > 0)
+            .take(leftover)
+        {
+            h[idx] += 1;
+        }
+        h
+    } else if total >= 3 * n {
+        let mut leftover = total - 3 * n;
+        let mut h = vec![3usize; n];
+        let mut deficits: Vec<usize> = needed_eng_rows.iter().map(|&r| usize::from(r)).collect();
+        while leftover > 0 {
+            let Some(idx) =
+                (0..n).max_by(|&a, &b| deficits[a].cmp(&deficits[b]).then_with(|| b.cmp(&a)))
+            else {
+                break;
+            };
+            h[idx] += 1;
+            deficits[idx] = deficits[idx].saturating_sub(1);
+            leftover -= 1;
+        }
+        h
+    } else {
+        let per_card = total / n;
+        let rem = total % n;
+        let mut h = vec![per_card; n];
+        for idx in dense_order.into_iter().take(rem) {
+            h[idx] += 1;
+        }
+        h
+    };
+    heights.into_iter().map(|h| h as u16).collect()
 }
 
 /// Lightweight internal view row mapped from `retch_sysinfo::GpuEngineSnapshot`.
@@ -596,7 +635,7 @@ pub fn render(
         let mut y = gpu_area.y;
         for (i, (gpu, slot_h)) in gpus.iter().take(count).zip(slot_heights).enumerate() {
             let h = slot_h.min(gpu_area.bottom().saturating_sub(y));
-            if h < 4 {
+            if h == 0 {
                 break;
             }
             let slot = Rect::new(gpu_area.x, y, gpu_area.width, h);
@@ -1945,5 +1984,93 @@ mod tests {
         assert_eq!(h_tight, vec![4, 5]);
         let h_even = gpu_card_slot_heights(10, &[2, 2]);
         assert_eq!(h_even, vec![5, 5]);
+        assert_eq!(gpu_card_slot_heights(10, &[0, 4]), vec![3, 7]);
+        assert_eq!(gpu_card_slot_heights(11, &[1, 3]), vec![4, 7]);
+        assert_eq!(gpu_card_slot_heights(10, &[0, 3]), vec![3, 7]);
+        assert_eq!(gpu_card_slot_heights(5, &[0, 4]), vec![2, 3]);
+    }
+
+    #[test]
+    fn gpu_render_short_zero_engine_slot_does_not_hide_later_gpu() {
+        use crate::ui::theme::ThemeId;
+        let mk_eng = |name: &str, kind: GpuEngineKind, util_pct: f32| {
+            let mut e = retch_sysinfo::GpuEngineSnapshot::default();
+            e.name = name.to_string();
+            e.kind = kind;
+            e.util_pct = util_pct;
+            e
+        };
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let g0 = mk_gpu_with_procs(0, vec![]);
+        let mut g1 = mk_gpu_with_procs(1, vec![]);
+        g1.engines = vec![
+            mk_eng("GFX", GpuEngineKind::Graphics, 25.0),
+            mk_eng("Compute", GpuEngineKind::Compute, 12.0),
+            mk_eng("Copy", GpuEngineKind::Copy, 4.0),
+            mk_eng("Decode", GpuEngineKind::VideoDecode, 0.0),
+            mk_eng("Encode", GpuEngineKind::VideoEncode, 0.0),
+            mk_eng("JPEG", GpuEngineKind::Jpeg, 0.0),
+            mk_eng("VPE", GpuEngineKind::VideoEnhance, 0.0),
+        ];
+        let mut snap = retch_sysinfo::LiveSnapshot::default();
+        snap.gpus = Some(vec![g0, g1]);
+        let state = TelemetryState {
+            static_hw: std::sync::Arc::new(retch_sysinfo::StaticHardware::default()),
+            snapshot: snap,
+            history: crate::history::TelemetryHistory::new(30),
+            scroll: crate::history::GraphScroll::new(std::time::Duration::from_secs(1)),
+            last_sample_at: Instant::now(),
+            sample_interval: std::time::Duration::from_secs(1),
+            sample_count: 1,
+            paused: false,
+            inspected_target: None,
+            inspected_detail: None,
+            inspected_history: crate::collector::InspectedHistory::new(),
+            inspected_env_target: None,
+            inspected_env: crate::collector::InspectedEnv::Closed,
+        };
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buf = Buffer::empty(area);
+        let mut ui = GpuUiState::default();
+        let mut anims = BarAnimations::default();
+        render(
+            &mut buf,
+            area,
+            &state,
+            0.0,
+            false,
+            &mut ui,
+            &mut anims,
+            Instant::now(),
+            &theme,
+        );
+        let rendered = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("GPU 0:"),
+            "missing GPU 0 header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("GPU 1:"),
+            "short GPU 0 slot hid GPU 1:\n{rendered}"
+        );
+        for label in ["GFX", "Compute", "Copy", "Decode", "Encode", "JPEG", "VPE"] {
+            let needle = format!("{label:<8} ");
+            let count: usize = rendered
+                .lines()
+                .filter(|l| l.contains('▃'))
+                .map(|l| l.matches(&needle).count())
+                .sum();
+            assert_eq!(
+                count, 1,
+                "expected bar row for {label:?} on GPU 1 in 80x10 area:\n{rendered}"
+            );
+        }
     }
 }
