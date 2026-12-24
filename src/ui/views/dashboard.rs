@@ -20,6 +20,7 @@ use crate::format::{
 use crate::history::{effective_gpu_util_pct, gpu_identity_key};
 use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
+use crate::ui::views::cpu::format_cpu_section_title;
 use crate::ui::views::gpu::{
     EngineRow, engine_ramp, gpu_suspended_badge, is_integrated_gpu, resolve_gpu_engines,
 };
@@ -112,7 +113,13 @@ fn render_cpu_band(
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
 
     let Some(ref cpu) = state.snapshot.cpu else {
-        draw_section_header(buf, header_area, "CPU", "waiting…", theme.cpu, theme);
+        let cpu_title = format_cpu_section_title(
+            &state.static_hw.cpu_brand,
+            header_area.width,
+            "waiting…".chars().count(),
+            0,
+        );
+        draw_section_header(buf, header_area, &cpu_title, "waiting…", theme.cpu, theme);
         return;
     };
 
@@ -173,10 +180,18 @@ fn render_cpu_band(
         }
         None => Vec::new(),
     };
+    let metrics_w: usize = cpu_spans.iter().map(|(s, _)| s.chars().count()).sum();
+    let right_w: usize = cpu_right.iter().map(|(s, _)| s.chars().count()).sum();
+    let cpu_title = format_cpu_section_title(
+        &state.static_hw.cpu_brand,
+        header_area.width,
+        metrics_w,
+        right_w,
+    );
     draw_section_header_full(
         buf,
         header_area,
-        "CPU",
+        &cpu_title,
         &cpu_spans,
         &cpu_right,
         theme.cpu,
