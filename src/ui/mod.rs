@@ -1019,6 +1019,167 @@ mod tests {
     }
 
     #[test]
+    fn cpu_header_shows_model_on_overview_and_cpu_tab_without_clipping_metrics() {
+        let mut state = sample_state();
+        Arc::make_mut(&mut state.static_hw).cpu_brand =
+            "13th Gen Intel(R) Core(TM) i7-1360P".to_string();
+        state.snapshot.load_avg = Some([1.23, 0.98, 0.76]);
+        state.snapshot.uptime_secs = 90_061;
+        if let Some(ref mut cpu) = state.snapshot.cpu {
+            cpu.avg_freq_mhz = Some(3800);
+            cpu.total = retch_sysinfo::CpuUsage::default();
+            cpu.total.total_pct = 45.0;
+            cpu.total.user_pct = Some(20.0);
+            cpu.total.nice_pct = Some(5.0);
+            cpu.total.system_pct = Some(10.0);
+            cpu.total.iowait_pct = Some(4.0);
+            cpu.total.irq_pct = Some(2.0);
+            cpu.total.softirq_pct = Some(3.0);
+            cpu.total.steal_pct = Some(1.0);
+            cpu.total.idle_pct = 55.0;
+        }
+        let mut psi = retch_sysinfo::PressureSnapshot::default();
+        let mut cpu_psi = retch_sysinfo::PsiResource::default();
+        cpu_psi.some.avg10 = 0.4;
+        psi.cpu = Some(cpu_psi);
+        state.snapshot.pressure = Some(psi);
+
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let render = |st: &TelemetryState, tab: usize, w: u16, h: u16| -> String {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ui = UiState {
+                active_tab: tab,
+                mirrored: true,
+                ..Default::default()
+            };
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    st,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| term.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1 Overview at 120x36: full brand, all metrics, and PSI with no ellipsis.
+        let ov_120 = render(&state, 0, 120, 36);
+        let ov_120_hdr = ov_120
+            .lines()
+            .find(|l| l.contains("▎ CPU "))
+            .expect("Overview 120 CPU header missing");
+        for needle in [
+            "▎ CPU 13th Gen Intel(R) Core(TM) i7-1360P",
+            "usr 25%",
+            "sys 10%",
+            "io 4%",
+            "load 1.23 0.98 0.76",
+            "psi 0.4%",
+        ] {
+            assert!(
+                ov_120_hdr.contains(needle),
+                "missing {needle:?} in Overview 120 CPU header: {ov_120_hdr:?}"
+            );
+        }
+        assert!(
+            !ov_120_hdr.contains('…'),
+            "unexpected ellipsis in Overview 120 CPU header: {ov_120_hdr:?}"
+        );
+
+        // 1 Overview at 80x24: omits long brand so metrics and PSI stay unclipped.
+        let ov_80 = render(&state, 0, 80, 24);
+        let ov_80_hdr = ov_80
+            .lines()
+            .find(|l| l.contains("▎ CPU "))
+            .expect("Overview 80 CPU header missing");
+        assert!(
+            ov_80_hdr.starts_with("▎ CPU  "),
+            "expected long brand omitted at 80 cols: {ov_80_hdr:?}"
+        );
+        for needle in [
+            "usr 25%",
+            "sys 10%",
+            "io 4%",
+            "load 1.23 0.98 0.76",
+            "psi 0.4%",
+        ] {
+            assert!(
+                ov_80_hdr.contains(needle),
+                "missing {needle:?} in Overview 80 CPU header: {ov_80_hdr:?}"
+            );
+        }
+        assert!(
+            !ov_80_hdr.contains('…'),
+            "unexpected ellipsis in Overview 80 CPU header: {ov_80_hdr:?}"
+        );
+
+        // 2 CPU at 120x36: full brand in top CPU header, Cores shows logical count only.
+        let cpu_120 = render(&state, 1, 120, 36);
+        let cpu_120_hdr = cpu_120
+            .lines()
+            .find(|l| l.contains("▎ CPU "))
+            .expect("2 CPU 120 header missing");
+        let cores_120_hdr = cpu_120
+            .lines()
+            .find(|l| l.contains("▎ Cores"))
+            .expect("2 CPU 120 Cores header missing");
+        assert!(
+            cpu_120_hdr.contains("▎ CPU 13th Gen Intel(R) Core(TM) i7-1360P"),
+            "expected full brand in 2 CPU 120 header: {cpu_120_hdr:?}"
+        );
+        assert!(
+            cores_120_hdr.contains("logical") && !cores_120_hdr.contains("i7-1360P"),
+            "expected logical count without brand in Cores header: {cores_120_hdr:?}"
+        );
+
+        // 2 CPU at 80x24: truncated brand keeps uptime unclipped; Cores omits brand.
+        let cpu_80 = render(&state, 1, 80, 24);
+        let cpu_80_hdr = cpu_80
+            .lines()
+            .find(|l| l.contains("▎ CPU "))
+            .expect("2 CPU 80 header missing");
+        let cores_80_hdr = cpu_80
+            .lines()
+            .find(|l| l.contains("▎ Cores"))
+            .expect("2 CPU 80 Cores header missing");
+        assert!(
+            cpu_80_hdr.contains("▎ CPU 13th Gen") && cpu_80_hdr.contains("up "),
+            "expected truncated brand with unclipped uptime at 80 cols: {cpu_80_hdr:?}"
+        );
+        assert!(
+            !cores_80_hdr.contains("i7-1360P"),
+            "unexpected brand in 2 CPU 80 Cores header: {cores_80_hdr:?}"
+        );
+
+        // Empty cpu_brand renders bare "▎ CPU  " without stray spaces.
+        let mut empty_brand_state = state;
+        Arc::make_mut(&mut empty_brand_state.static_hw)
+            .cpu_brand
+            .clear();
+        let empty_hdr = render(&empty_brand_state, 0, 120, 36)
+            .lines()
+            .find(|l| l.contains("▎ CPU "))
+            .expect("empty brand header missing")
+            .to_string();
+        assert!(
+            empty_hdr.starts_with("▎ CPU  45.0%"),
+            "unexpected spacing for empty cpu_brand: {empty_hdr:?}"
+        );
+    }
+
+    #[test]
     fn headless_json_omits_unsupported_os_memory_and_cpu_fields() {
         let mut mac_mem = retch_sysinfo::MemorySnapshot::default();
         mac_mem.total_bytes = 18;

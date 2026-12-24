@@ -13,7 +13,7 @@ use ratatui::widgets::Widget;
 use crate::collector::TelemetryState;
 use crate::format::{
     format_duration, format_freq_mhz, format_pct, format_psi_short, format_psi_triplet,
-    format_watts,
+    format_watts, truncate_ellipsis,
 };
 use crate::ui::psi_severity_color;
 use crate::ui::theme::Theme;
@@ -216,6 +216,33 @@ fn cpu_breakdown_columns(
     }
 }
 
+/// Builds the `CPU` section header title (`"CPU"` or `"CPU <brand>"`), dynamically truncating
+/// or omitting the processor model name so live metrics and right-aligned PSI never clip.
+pub(crate) fn format_cpu_section_title(
+    brand: &str,
+    area_width: u16,
+    metrics_w: usize,
+    right_w: usize,
+) -> String {
+    let brand = brand.trim();
+    if brand.is_empty() {
+        return "CPU".to_string();
+    }
+    const MIN_BRAND_CHARS: usize = 8;
+    const BASE_PREFIX_W: usize = 5; // "▎ CPU"
+    const RULE_RESERVE: usize = 2; // " ─"
+    let metrics_gap = if metrics_w > 0 { 2 } else { 0 };
+    let right_reserve = if right_w > 0 { right_w + 1 } else { 0 };
+    let fixed = BASE_PREFIX_W + metrics_gap + metrics_w + right_reserve + RULE_RESERVE;
+    // Reserve 1 column for the space between "CPU" and the brand name.
+    let budget = usize::from(area_width).saturating_sub(fixed + 1);
+    let brand_len = brand.chars().count();
+    if budget == 0 || (brand_len > budget && budget < MIN_BRAND_CHARS) {
+        return "CPU".to_string();
+    }
+    format!("CPU {}", truncate_ellipsis(brand, budget))
+}
+
 /// Renders the `2 CPU` deep-dive view.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -253,7 +280,13 @@ pub fn render(
         .split(area);
 
     let Some(ref cpu) = state.snapshot.cpu else {
-        draw_section_header(buf, chunks[0], "CPU", "waiting…", theme.cpu, theme);
+        let title = format_cpu_section_title(
+            &state.static_hw.cpu_brand,
+            chunks[0].width,
+            "waiting…".chars().count(),
+            0,
+        );
+        draw_section_header(buf, chunks[0], &title, "waiting…", theme.cpu, theme);
         return;
     };
 
@@ -274,7 +307,13 @@ pub fn render(
             format_duration(state.snapshot.uptime_secs)
         ),
     };
-    draw_section_header(buf, chunks[0], "CPU", &metric, theme.cpu, theme);
+    let cpu_title = format_cpu_section_title(
+        &state.static_hw.cpu_brand,
+        chunks[0].width,
+        metric.chars().count(),
+        0,
+    );
+    draw_section_header(buf, chunks[0], &cpu_title, &metric, theme.cpu, theme);
 
     let cpu_samples = state.history.cpu_total.to_vec();
     let horizon = Some(crate::format::graph_horizon_secs(
@@ -378,12 +417,12 @@ pub fn render(
     draw_breakdown_col(buf, cols[0], &left_items, anims, now, theme);
     draw_breakdown_col(buf, cols[1], &right_items, anims, now, theme);
 
-    let model = if state.static_hw.cpu_brand.is_empty() {
-        "Logical Cores"
+    let cores_metric = if cpu.cores.is_empty() {
+        String::new()
     } else {
-        state.static_hw.cpu_brand.as_str()
+        format!("{} logical", cpu.cores.len())
     };
-    draw_section_header(buf, chunks[4], "Cores", model, theme.cpu, theme);
+    draw_section_header(buf, chunks[4], "Cores", &cores_metric, theme.cpu, theme);
     let (cores_h, procs_h) =
         cpu_cores_and_procs_heights(chunks[5].height, chunks[5].width, cpu.cores.len());
     let cores_area = Rect::new(chunks[5].x, chunks[5].y, chunks[5].width, cores_h);
@@ -472,5 +511,44 @@ mod tests {
         // Zero cores still needs gap + 5 rows.
         assert_eq!(cpu_cores_and_procs_heights(5, 100, 0), (5, 0));
         assert_eq!(cpu_cores_and_procs_heights(6, 100, 0), (0, 5));
+    }
+
+    #[test]
+    fn format_cpu_section_title_adapts_to_width_metrics_and_psi() {
+        let intel = "13th Gen Intel(R) Core(TM) i7-1360P";
+        // Empty or whitespace-only brand falls back to bare "CPU".
+        assert_eq!(format_cpu_section_title("", 120, 59, 8), "CPU");
+        assert_eq!(format_cpu_section_title("   ", 120, 59, 8), "CPU");
+
+        // 120-col Overview with Linux metrics (59) + PSI (8): budget = 42 -> full 35-char brand.
+        assert_eq!(
+            format_cpu_section_title(intel, 120, 59, 8),
+            "CPU 13th Gen Intel(R) Core(TM) i7-1360P"
+        );
+
+        // 120-col Overview with 45-char brand truncates cleanly to 42 chars with ellipsis.
+        let long_brand = "AMD Ryzen AI Max+ PRO 395 w/ Radeon 8060S GPU";
+        assert_eq!(long_brand.chars().count(), 45);
+        let trunc_120 = format_cpu_section_title(long_brand, 120, 59, 8);
+        assert!(trunc_120.ends_with('…'), "{trunc_120:?}");
+        assert_eq!(trunc_120.chars().count(), 4 + 42, "{trunc_120:?}");
+
+        // 80-col Overview with Linux metrics (59) + PSI (8): budget = 2 -> omits long brand.
+        assert_eq!(format_cpu_section_title(intel, 80, 59, 8), "CPU");
+
+        // 80-col Overview with very short brand fitting tight budget keeps it.
+        assert_eq!(format_cpu_section_title("M4", 80, 59, 8), "CPU M4");
+
+        // 80-col Overview on macOS (no PSI, metrics_w = 53): budget = 17 -> full "Apple M4 Max".
+        assert_eq!(
+            format_cpu_section_title("Apple M4 Max", 80, 53, 0),
+            "CPU Apple M4 Max"
+        );
+
+        // 80-col 2 CPU (metrics_w = 37, no PSI): budget = 33 -> truncates cleanly with ellipsis.
+        let trunc_80 = format_cpu_section_title(intel, 80, 37, 0);
+        assert!(trunc_80.starts_with("CPU 13th Gen"), "{trunc_80:?}");
+        assert!(trunc_80.ends_with('…'), "{trunc_80:?}");
+        assert_eq!(trunc_80.chars().count(), 4 + 33, "{trunc_80:?}");
     }
 }
