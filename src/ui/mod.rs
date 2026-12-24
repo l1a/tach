@@ -1646,6 +1646,175 @@ mod tests {
     }
 
     #[test]
+    fn gpu_tab_renders_all_engines_as_bars_without_inline_summary_collapse() {
+        let mk_eng = |name: &str, kind: retch_sysinfo::GpuEngineKind, util_pct: f32| {
+            let mut e = retch_sysinfo::GpuEngineSnapshot::default();
+            e.name = name.to_string();
+            e.kind = kind;
+            e.util_pct = util_pct;
+            e
+        };
+        let mk_gpu = |id: &str, name: &str, engines: Vec<retch_sysinfo::GpuEngineSnapshot>| {
+            let mut g = retch_sysinfo::GpuLiveSnapshot::default();
+            g.card_id = Some(id.to_string());
+            g.name = name.to_string();
+            g.util_pct = Some(15);
+            g.engines = engines;
+            g
+        };
+        let render_gpu_tab = |state: &TelemetryState, w: u16, h: u16| -> String {
+            let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ui = UiState {
+                active_tab: 2,
+                ..Default::default()
+            };
+            term.draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| term.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 2-GPU fixture with active GPU process and battery.
+        let mut state = sample_state();
+        Arc::make_mut(&mut state.static_hw).gpus.clear();
+        Arc::make_mut(&mut state.static_hw).npus.clear();
+        state.snapshot.npus = Some(Vec::new());
+        state.history.gpu_util.clear();
+        state.history.gpu_vram_pct.clear();
+        state.history.gpu_has_vram_pct.clear();
+        state.history.gpu_known_engines.clear();
+
+        let g0 = mk_gpu(
+            "card0",
+            "Alpha GPU",
+            vec![
+                mk_eng("GFX", retch_sysinfo::GpuEngineKind::Graphics, 30.0),
+                mk_eng("Decode", retch_sysinfo::GpuEngineKind::VideoDecode, 10.0),
+                mk_eng("Encode", retch_sysinfo::GpuEngineKind::VideoEncode, 5.0),
+            ],
+        );
+        let mut g1 = mk_gpu(
+            "card1",
+            "Beta GPU",
+            vec![
+                mk_eng("GFX", retch_sysinfo::GpuEngineKind::Graphics, 25.0),
+                mk_eng("Compute", retch_sysinfo::GpuEngineKind::Compute, 12.0),
+                mk_eng("Copy", retch_sysinfo::GpuEngineKind::Copy, 4.0),
+                mk_eng("Decode", retch_sysinfo::GpuEngineKind::VideoDecode, 0.0),
+                mk_eng("Encode", retch_sysinfo::GpuEngineKind::VideoEncode, 0.0),
+                mk_eng("JPEG", retch_sysinfo::GpuEngineKind::Jpeg, 0.0),
+                mk_eng("VPE", retch_sysinfo::GpuEngineKind::VideoEnhance, 0.0),
+            ],
+        );
+        let mut gp = retch_sysinfo::GpuProcessSnapshot::default();
+        gp.pid = 4242;
+        gp.kind = retch_sysinfo::GpuProcessKind::Graphics;
+        gp.util_pct = Some(15.0);
+        g1.processes = vec![gp];
+        state.snapshot.gpus = Some(vec![g0, g1]);
+        state.snapshot.battery = Some({
+            let mut b = retch_sysinfo::BatteryLiveSnapshot::default();
+            b.percentage = 80.0;
+            b
+        });
+        state
+            .history
+            .push_gpus(state.snapshot.gpus.as_deref().unwrap());
+
+        for (w, h) in [(120u16, 36u16), (80, 24)] {
+            let rendered = render_gpu_tab(&state, w, h);
+            assert!(
+                !rendered.contains(" Engines  "),
+                "unexpected inline engine summary collapse at {w}x{h}:\n{rendered}"
+            );
+            for (label, expected) in [
+                ("GFX", 2usize),
+                ("Decode", 2),
+                ("Encode", 2),
+                ("Compute", 1),
+                ("Copy", 1),
+                ("JPEG", 1),
+                ("VPE", 1),
+            ] {
+                let needle = format!("{label:<8} ");
+                let count: usize = rendered
+                    .lines()
+                    .filter(|l| l.contains('▃'))
+                    .map(|l| l.matches(&needle).count())
+                    .sum();
+                assert_eq!(
+                    count, expected,
+                    "expected {expected} bar rows for {label:?} at {w}x{h}, got {count}:\n{rendered}"
+                );
+            }
+        }
+
+        // Single 8-engine GPU at 80x28 renders all 8 engines as bars.
+        let mut single_state = sample_state();
+        Arc::make_mut(&mut single_state.static_hw).gpus.clear();
+        Arc::make_mut(&mut single_state.static_hw).npus.clear();
+        single_state.snapshot.npus = Some(Vec::new());
+        single_state.snapshot.battery = None;
+        single_state.history.gpu_util.clear();
+        single_state.history.gpu_vram_pct.clear();
+        single_state.history.gpu_has_vram_pct.clear();
+        single_state.history.gpu_known_engines.clear();
+        single_state.snapshot.gpus = Some(vec![mk_gpu(
+            "card0",
+            "Wide GPU",
+            vec![
+                mk_eng("GFX", retch_sysinfo::GpuEngineKind::Graphics, 40.0),
+                mk_eng("Compute", retch_sysinfo::GpuEngineKind::Compute, 15.0),
+                mk_eng("Copy", retch_sysinfo::GpuEngineKind::Copy, 5.0),
+                mk_eng("Decode", retch_sysinfo::GpuEngineKind::VideoDecode, 10.0),
+                mk_eng("Encode", retch_sysinfo::GpuEngineKind::VideoEncode, 8.0),
+                mk_eng("Media", retch_sysinfo::GpuEngineKind::Video, 3.0),
+                mk_eng("VPE", retch_sysinfo::GpuEngineKind::VideoEnhance, 1.0),
+                mk_eng("JPEG", retch_sysinfo::GpuEngineKind::Jpeg, 0.0),
+            ],
+        )]);
+        single_state
+            .history
+            .push_gpus(single_state.snapshot.gpus.as_deref().unwrap());
+        let single_rendered = render_gpu_tab(&single_state, 80, 28);
+        assert!(
+            !single_rendered.contains(" Engines  "),
+            "unexpected inline engine summary collapse for 8-engine GPU:\n{single_rendered}"
+        );
+        for label in [
+            "GFX", "Compute", "Copy", "Decode", "Encode", "Media", "VPE", "JPEG",
+        ] {
+            let needle = format!("{label:<8} ");
+            let count: usize = single_rendered
+                .lines()
+                .filter(|l| l.contains('▃'))
+                .map(|l| l.matches(&needle).count())
+                .sum();
+            assert_eq!(
+                count, 1,
+                "expected bar row for {label:?} on 8-engine GPU at 80x28:\n{single_rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn overview_gpu_engines_renders_compact_inline_readout_with_engine_colors() {
         let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
         let engines = [

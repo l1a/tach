@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/1eedf2dd-28bf-45a8-a03b-b0014a4a8ca3
 
 ## Status
 
-Current `v0.3.18` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.4.2`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.18` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.4.3`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
