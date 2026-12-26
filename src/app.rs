@@ -16,7 +16,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
@@ -40,6 +40,10 @@ use crate::ui::{UiState, render_frame};
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
+const TERMINAL_TITLE: &str = "tach";
+
+/// Tracks whether [`PushTerminalTitle`] was emitted so exit/panic pops the stack at most once.
+static TITLE_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Staging `Write` sink that captures bytes emitted by `CrosstermBackend` until an atomic flush.
 #[derive(Clone)]
@@ -164,30 +168,167 @@ impl<W: Write> Backend for SyncCrosstermBackend<W> {
     }
 }
 
-/// RAII guard restoring raw mode, mouse capture, cursor, and alternate screen unconditionally.
+/// Xterm `CSI 22;0t` command pushing the current icon and window title onto the terminal stack.
+struct PushTerminalTitle;
+
+impl crossterm::Command for PushTerminalTitle {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[22;0t")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Xterm `CSI 23;0t` command popping the saved icon and window title from the terminal stack.
+struct PopTerminalTitle;
+
+impl crossterm::Command for PopTerminalTitle {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[23;0t")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Formats the terminal window title for `active_tab` (`"tach:<Tab>"`, falling back to `"tach"`).
+fn format_terminal_title(active_tab: usize) -> String {
+    match crate::ui::widgets::chrome::TAB_TITLES.get(active_tab) {
+        Some(tab) => format!("{TERMINAL_TITLE}:{tab}"),
+        None => TERMINAL_TITLE.to_string(),
+    }
+}
+
+fn write_terminal_title(writer: &mut impl Write, title: &str) -> io::Result<()> {
+    execute!(writer, SetTitle(title))
+}
+
+#[cfg(windows)]
+static WIN_SAVED_TITLE: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn read_win_console_title() -> Option<Vec<u16>> {
+    // Win32 console titles are capped at 64 KiB (65,536 UTF-16 code units).
+    const MAX_LEN: usize = 65_536;
+    let mut cap = 1024usize;
+    let mut last_partial: Option<Vec<u16>> = None;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: clears calling thread's last-error slot so `len == 0` distinguishes empty title vs error.
+        unsafe {
+            win_input::SetLastError(0);
+        }
+        // SAFETY: `buf` provides valid writable storage of `buf.len()` UTF-16 code units.
+        let len = unsafe { win_input::GetConsoleTitleW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            // SAFETY: reads calling thread's last-error slot set by `GetConsoleTitleW`.
+            if unsafe { win_input::GetLastError() } == 0 {
+                return Some(vec![0u16]);
+            }
+            return last_partial;
+        }
+        let n = len as usize;
+        let keep = n.min(buf.len() - 1);
+        buf.truncate(keep);
+        buf.push(0);
+        if n + 1 >= cap && cap < MAX_LEN {
+            last_partial = Some(buf);
+            cap = (cap * 2).min(MAX_LEN);
+            continue;
+        }
+        return Some(buf);
+    }
+}
+
+#[cfg(windows)]
+fn save_win_console_title() {
+    let title = read_win_console_title();
+    let mut slot = WIN_SAVED_TITLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = title;
+}
+
+#[cfg(windows)]
+fn restore_win_console_title(apply: bool) {
+    let saved = WIN_SAVED_TITLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if apply && let Some(title) = saved {
+        // SAFETY: `title` is a valid NUL-terminated UTF-16 buffer for `SetConsoleTitleW`.
+        unsafe {
+            let _ = win_input::SetConsoleTitleW(title.as_ptr());
+        }
+    }
+}
+
+fn write_enter_terminal(
+    writer: &mut impl Write,
+    title: &str,
+    title_pushed: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    execute!(writer, EnterAlternateScreen)?;
+    title_pushed.store(true, std::sync::atomic::Ordering::Release);
+    execute!(writer, PushTerminalTitle, SetTitle(title))
+}
+
+fn write_restore_terminal(writer: &mut impl Write, pop_title: bool) -> io::Result<()> {
+    let _ = writer.write_all(SYNC_END);
+    if pop_title {
+        execute!(
+            writer,
+            event::DisableMouseCapture,
+            PopTerminalTitle,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        )?;
+    } else {
+        execute!(
+            writer,
+            event::DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        )?;
+    }
+    writer.flush()
+}
+
+fn restore_terminal() {
+    let mut stdout = io::stdout();
+    let pop_title = TITLE_PUSHED.swap(false, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(windows)]
+    restore_win_console_title(pop_title);
+    let _ = write_restore_terminal(&mut stdout, pop_title);
+    let _ = disable_raw_mode();
+}
+
+/// RAII guard restoring raw mode, mouse capture, title, cursor, and alternate screen unconditionally.
 struct TerminalGuard;
 
 impl TerminalGuard {
-    fn enter_raw() -> Result<Self> {
+    fn enter_raw(title: &str) -> Result<Self> {
         enable_raw_mode()?;
+        // Construct the guard before emitting setup sequences so any mid-entry failure
+        // unwinds through `Drop` (`restore_terminal`), leaving raw mode, alternate screen,
+        // and terminal title clean.
+        let guard = Self;
+        #[cfg(windows)]
+        save_win_console_title();
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        Ok(Self)
+        write_enter_terminal(&mut stdout, title, &TITLE_PUSHED)?;
+        Ok(guard)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(SYNC_END);
-        let _ = execute!(
-            stdout,
-            event::DisableMouseCapture,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
-        let _ = disable_raw_mode();
-        let _ = stdout.flush();
+        restore_terminal();
     }
 }
 
@@ -645,6 +786,10 @@ mod win_input {
             dw_milliseconds: u32,
         ) -> u32;
         pub(super) fn CloseHandle(h_object: *mut c_void) -> i32;
+        pub(super) fn GetConsoleTitleW(lp_console_title: *mut u16, n_size: u32) -> u32;
+        pub(super) fn SetConsoleTitleW(lp_console_title: *const u16) -> i32;
+        pub(super) fn SetLastError(dw_err_code: u32);
+        pub(super) fn GetLastError() -> u32;
     }
 
     pub(super) struct OwnedHandle {
@@ -1020,20 +1165,15 @@ pub(crate) fn compute_wait_timeout(
 pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(SYNC_END);
-        let _ = execute!(
-            stdout,
-            event::DisableMouseCapture,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
-        let _ = disable_raw_mode();
-        let _ = stdout.flush();
+        restore_terminal();
         prev_hook(info);
     }));
 
-    let _guard = TerminalGuard::enter_raw()?;
+    let initial_tab = cfg
+        .initial_tab
+        .min(crate::ui::widgets::chrome::TAB_TITLES.len() - 1);
+    let initial_title = format_terminal_title(initial_tab);
+    let _guard = TerminalGuard::enter_raw(&initial_title)?;
     // Probe the terminal palette before enabling mouse capture or crossterm event polling so
     // OSC 4/10/11 replies never race with input handling. Only skip probing for CLI/env
     // NO_COLOR so toggling config `no_color = false` live restores the probed `none` palette.
@@ -1069,7 +1209,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         })
         .flatten();
     let mut ui = UiState {
-        active_tab: cfg.initial_tab.min(5),
+        active_tab: initial_tab,
         mirrored: cfg.mirrored,
         irix_mode: cfg.irix_mode,
         overview_gpu_pin: cfg.overview_gpu,
@@ -1110,6 +1250,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let mut needs_redraw = true;
     let mut last_draw = Instant::now();
     let mut had_active_toast = false;
+    let mut last_title_tab = ui.active_tab;
 
     'main: loop {
         let now = Instant::now();
@@ -1180,6 +1321,12 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         };
         if anim_interval.is_some_and(|d| last_draw.elapsed() >= d) {
             needs_redraw = true;
+        }
+
+        if ui.active_tab != last_title_tab {
+            let title = format_terminal_title(ui.active_tab);
+            let _ = write_terminal_title(&mut io::stdout(), &title);
+            last_title_tab = ui.active_tab;
         }
 
         if needs_redraw {
@@ -3312,6 +3459,115 @@ mod tests {
         // SAFETY: closes the owned event handle created above.
         unsafe {
             let _ = win_input::CloseHandle(ev);
+        }
+    }
+
+    #[test]
+    fn terminal_title_push_set_and_restore_sequences() {
+        use crossterm::Command;
+
+        assert_eq!(format_terminal_title(0), "tach:Overview");
+        assert_eq!(format_terminal_title(1), "tach:CPU");
+        assert_eq!(format_terminal_title(2), "tach:GPU/NPU");
+        assert_eq!(format_terminal_title(3), "tach:Net/Disk");
+        assert_eq!(format_terminal_title(4), "tach:Processes");
+        assert_eq!(format_terminal_title(5), "tach:Sensors");
+        assert_eq!(format_terminal_title(99), "tach");
+
+        let mut push_ansi = String::new();
+        PushTerminalTitle.write_ansi(&mut push_ansi).unwrap();
+        assert_eq!(push_ansi, "\x1b[22;0t");
+
+        let initial_title = format_terminal_title(0);
+        let mut set_ansi = String::new();
+        SetTitle(&initial_title).write_ansi(&mut set_ansi).unwrap();
+        assert_eq!(set_ansi, "\x1b]0;tach:Overview\x07");
+
+        let mut pop_ansi = String::new();
+        PopTerminalTitle.write_ansi(&mut pop_ansi).unwrap();
+        assert_eq!(pop_ansi, "\x1b[23;0t");
+
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let mut enter_buf = Vec::new();
+            let pushed = AtomicBool::new(false);
+            write_enter_terminal(&mut enter_buf, "tach:Overview", &pushed).unwrap();
+            assert!(pushed.load(Ordering::Acquire));
+            assert_eq!(enter_buf, b"\x1b[?1049h\x1b[22;0t\x1b]0;tach:Overview\x07");
+
+            struct FailOnWrite {
+                fail_on: usize,
+                writes: usize,
+            }
+
+            impl Write for FailOnWrite {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.writes += 1;
+                    if self.writes == self.fail_on {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fail"));
+                    }
+                    Ok(buf.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let pushed_first_fail = AtomicBool::new(false);
+            let mut fail_first = FailOnWrite {
+                fail_on: 1,
+                writes: 0,
+            };
+            assert!(
+                write_enter_terminal(&mut fail_first, "tach:Overview", &pushed_first_fail).is_err()
+            );
+            assert!(!pushed_first_fail.load(Ordering::Acquire));
+
+            let pushed_second_fail = AtomicBool::new(false);
+            let mut fail_second = FailOnWrite {
+                fail_on: 2,
+                writes: 0,
+            };
+            assert!(
+                write_enter_terminal(&mut fail_second, "tach:Overview", &pushed_second_fail)
+                    .is_err()
+            );
+            assert!(pushed_second_fail.load(Ordering::Acquire));
+
+            let mut switch_buf = Vec::new();
+            write_terminal_title(&mut switch_buf, "tach:Processes").unwrap();
+            assert_eq!(switch_buf, b"\x1b]0;tach:Processes\x07");
+
+            let mut restore_with_pop = Vec::new();
+            write_restore_terminal(&mut restore_with_pop, true).unwrap();
+            let restore_with_pop = String::from_utf8(restore_with_pop).unwrap();
+            assert!(restore_with_pop.contains(std::str::from_utf8(SYNC_END).unwrap()));
+            let pop_idx = restore_with_pop
+                .find("\x1b[23;0t")
+                .expect("expected pop-title sequence");
+            let leave_idx = restore_with_pop
+                .find("\x1b[?1049l")
+                .expect("expected leave-alt-screen sequence");
+            assert!(pop_idx < leave_idx);
+            assert!(restore_with_pop.contains("\x1b[?25h"));
+
+            let mut restore_without_pop = Vec::new();
+            write_restore_terminal(&mut restore_without_pop, false).unwrap();
+            let restore_without_pop = String::from_utf8(restore_without_pop).unwrap();
+            assert!(restore_without_pop.contains(std::str::from_utf8(SYNC_END).unwrap()));
+            assert!(!restore_without_pop.contains("\x1b[23;0t"));
+            assert!(restore_without_pop.contains("\x1b[?1049l"));
+            assert!(restore_without_pop.contains("\x1b[?25h"));
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(buf) = read_win_console_title() {
+                assert_eq!(buf.last(), Some(&0));
+            }
         }
     }
 }
