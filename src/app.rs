@@ -216,6 +216,7 @@ fn read_win_console_title() -> Option<Vec<u16>> {
     // Win32 console titles are capped at 64 KiB (65,536 UTF-16 code units).
     const MAX_LEN: usize = 65_536;
     let mut cap = 1024usize;
+    let mut last_partial: Option<Vec<u16>> = None;
     loop {
         let mut buf = vec![0u16; cap];
         // SAFETY: clears calling thread's last-error slot so `len == 0` distinguishes empty title vs error.
@@ -226,16 +227,20 @@ fn read_win_console_title() -> Option<Vec<u16>> {
         let len = unsafe { win_input::GetConsoleTitleW(buf.as_mut_ptr(), buf.len() as u32) };
         if len == 0 {
             // SAFETY: reads calling thread's last-error slot set by `GetConsoleTitleW`.
-            return (unsafe { win_input::GetLastError() } == 0).then(|| vec![0u16]);
+            if unsafe { win_input::GetLastError() } == 0 {
+                return Some(vec![0u16]);
+            }
+            return last_partial;
         }
         let n = len as usize;
-        if n + 1 >= cap && cap < MAX_LEN {
-            cap = (cap * 2).min(MAX_LEN);
-            continue;
-        }
         let keep = n.min(buf.len() - 1);
         buf.truncate(keep);
         buf.push(0);
+        if n + 1 >= cap && cap < MAX_LEN {
+            last_partial = Some(buf);
+            cap = (cap * 2).min(MAX_LEN);
+            continue;
+        }
         return Some(buf);
     }
 }
