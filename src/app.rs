@@ -213,21 +213,31 @@ static WIN_SAVED_TITLE: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::n
 
 #[cfg(windows)]
 fn read_win_console_title() -> Option<Vec<u16>> {
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: clears calling thread's last-error slot so `len == 0` distinguishes empty title vs error.
-    unsafe {
-        win_input::SetLastError(0);
+    // Win32 console titles are capped at 64 KiB (65,536 UTF-16 code units).
+    const MAX_LEN: usize = 65_536;
+    let mut cap = 1024usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: clears calling thread's last-error slot so `len == 0` distinguishes empty title vs error.
+        unsafe {
+            win_input::SetLastError(0);
+        }
+        // SAFETY: `buf` provides valid writable storage of `buf.len()` UTF-16 code units.
+        let len = unsafe { win_input::GetConsoleTitleW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            // SAFETY: reads calling thread's last-error slot set by `GetConsoleTitleW`.
+            return (unsafe { win_input::GetLastError() } == 0).then(|| vec![0u16]);
+        }
+        let n = len as usize;
+        if n + 1 >= cap && cap < MAX_LEN {
+            cap = (cap * 2).min(MAX_LEN);
+            continue;
+        }
+        let keep = n.min(buf.len() - 1);
+        buf.truncate(keep);
+        buf.push(0);
+        return Some(buf);
     }
-    // SAFETY: `buf` provides valid writable storage of `buf.len()` UTF-16 code units.
-    let len = unsafe { win_input::GetConsoleTitleW(buf.as_mut_ptr(), buf.len() as u32) };
-    if len == 0 {
-        // SAFETY: reads calling thread's last-error slot set by `GetConsoleTitleW`.
-        return (unsafe { win_input::GetLastError() } == 0).then(|| vec![0u16]);
-    }
-    let n = (len as usize).min(buf.len() - 1);
-    buf.truncate(n);
-    buf.push(0);
-    Some(buf)
 }
 
 #[cfg(windows)]
