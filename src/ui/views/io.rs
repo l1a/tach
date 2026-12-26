@@ -13,10 +13,9 @@ use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_bit_rate, format_bytes, format_pct, format_psi_short, format_psi_triplet, format_rate,
-    format_rate_compact, truncate_ellipsis,
+    format_bit_rate, format_bytes, format_pct, format_rate, format_rate_compact, truncate_ellipsis,
 };
-use crate::ui::psi_severity_color;
+use crate::ui::build_psi_header_spans;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::braille_wave::{DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{
@@ -423,20 +422,35 @@ fn render_disk_side(
     };
     let r_full = format!("R {}", format_rate(disk_series.upper_now));
     let w_full = format!("W {}", format_rate(disk_series.lower_now));
-    let io_psi = state
+    let disk_right_owned = state
         .snapshot
         .pressure
         .as_ref()
         .and_then(|p| p.io.as_ref())
         .map(|p| {
-            let text = if chunks[0].width >= 44 {
-                format_psi_triplet(&p.some)
+            let triplet_spans = build_psi_header_spans(&p.some, true, theme);
+            let triplet_w: usize = triplet_spans.iter().map(|(s, _)| s.chars().count()).sum();
+            let fits_triplet = 2
+                + disk_title.chars().count()
+                + 2
+                + r_full.chars().count()
+                + 2
+                + w_full.chars().count()
+                + 2
+                + triplet_w
+                <= usize::from(chunks[0].width);
+            if fits_triplet {
+                triplet_spans
             } else {
-                format_psi_short(&p.some)
-            };
-            (text, p.some.avg10)
-        });
-    let (r_str, w_str, sep) = if let Some((ref psi_text, _)) = io_psi {
+                build_psi_header_spans(&p.some, false, theme)
+            }
+        })
+        .unwrap_or_default();
+    let psi_w: usize = disk_right_owned
+        .iter()
+        .map(|(s, _)| s.chars().count())
+        .sum();
+    let (r_str, w_str, sep) = if psi_w > 0 {
         let full_w = 2
             + disk_title.chars().count()
             + 2
@@ -444,7 +458,7 @@ fn render_disk_side(
             + 2
             + w_full.chars().count()
             + 2
-            + (4 + psi_text.chars().count());
+            + psi_w;
         if full_w <= usize::from(chunks[0].width) {
             (r_full, w_full, "  ")
         } else {
@@ -462,15 +476,10 @@ fn render_disk_side(
         (sep, theme.fg_muted),
         (w_str.as_str(), theme.disk_w),
     ];
-    let disk_right: Vec<(&str, ratatui::style::Color)> = match io_psi {
-        Some((ref psi_text, avg10)) => {
-            vec![
-                ("psi ", theme.fg),
-                (psi_text.as_str(), psi_severity_color(avg10, theme)),
-            ]
-        }
-        None => Vec::new(),
-    };
+    let disk_right: Vec<(&str, ratatui::style::Color)> = disk_right_owned
+        .iter()
+        .map(|(s, c)| (s.as_str(), *c))
+        .collect();
     draw_section_header_full(
         buf,
         chunks[0],
