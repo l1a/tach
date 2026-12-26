@@ -43,22 +43,31 @@ pub(crate) fn build_psi_header_spans(
     theme: &Theme,
 ) -> Vec<(String, Color)> {
     let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-    let a10 = clean(avg.avg10);
     if !triplet {
         return vec![
             ("psi(10s) ".to_string(), theme.fg),
-            (format!("{a10:.1}%"), psi_severity_color(a10, theme)),
+            (
+                format!("{:.1}%", clean(avg.avg10)),
+                psi_severity_color(avg.avg10, theme),
+            ),
         ];
     }
-    let a60 = clean(avg.avg60);
-    let a300 = clean(avg.avg300);
     vec![
         ("psi(10/60/300s) ".to_string(), theme.fg),
-        (format!("{a10:.1}"), psi_severity_color(a10, theme)),
+        (
+            format!("{:.1}", clean(avg.avg10)),
+            psi_severity_color(avg.avg10, theme),
+        ),
         ("/".to_string(), theme.fg),
-        (format!("{a60:.1}"), psi_severity_color(a60, theme)),
+        (
+            format!("{:.1}", clean(avg.avg60)),
+            psi_severity_color(avg.avg60, theme),
+        ),
         ("/".to_string(), theme.fg),
-        (format!("{a300:.1}%"), psi_severity_color(a300, theme)),
+        (
+            format!("{:.1}%", clean(avg.avg300)),
+            psi_severity_color(avg.avg300, theme),
+        ),
     ]
 }
 
@@ -4783,6 +4792,17 @@ mod tests {
         assert_eq!(psi_severity_color(24.9, &theme), theme.warn);
         assert_eq!(psi_severity_color(25.0, &theme), theme.crit);
         assert_eq!(psi_severity_color(f32::NAN, &theme), theme.fg_muted);
+
+        let mut invalid = retch_sysinfo::PsiAverages::default();
+        invalid.avg10 = f32::NAN;
+        invalid.avg60 = f32::INFINITY;
+        invalid.avg300 = 12.0;
+        let short = build_psi_header_spans(&invalid, false, &theme);
+        assert_eq!(short[1], ("0.0%".to_string(), theme.fg_muted));
+        let triplet = build_psi_header_spans(&invalid, true, &theme);
+        assert_eq!(triplet[1], ("0.0".to_string(), theme.fg_muted));
+        assert_eq!(triplet[3], ("0.0".to_string(), theme.fg_muted));
+        assert_eq!(triplet[5], ("12.0%".to_string(), theme.warn));
     }
 
     #[test]
