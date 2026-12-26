@@ -208,13 +208,59 @@ fn write_terminal_title(writer: &mut impl Write, title: &str) -> io::Result<()> 
     execute!(writer, SetTitle(title))
 }
 
-fn write_enter_terminal(writer: &mut impl Write, title: &str) -> io::Result<()> {
-    execute!(
-        writer,
-        EnterAlternateScreen,
-        PushTerminalTitle,
-        SetTitle(title)
-    )
+#[cfg(windows)]
+static WIN_SAVED_TITLE: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn read_win_console_title() -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: clears calling thread's last-error slot so `len == 0` distinguishes empty title vs error.
+    unsafe {
+        win_input::SetLastError(0);
+    }
+    // SAFETY: `buf` provides valid writable storage of `buf.len()` UTF-16 code units.
+    let len = unsafe { win_input::GetConsoleTitleW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        // SAFETY: reads calling thread's last-error slot set by `GetConsoleTitleW`.
+        return (unsafe { win_input::GetLastError() } == 0).then(|| vec![0u16]);
+    }
+    let n = (len as usize).min(buf.len() - 1);
+    buf.truncate(n);
+    buf.push(0);
+    Some(buf)
+}
+
+#[cfg(windows)]
+fn save_win_console_title() {
+    let title = read_win_console_title();
+    let mut slot = WIN_SAVED_TITLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = title;
+}
+
+#[cfg(windows)]
+fn restore_win_console_title(apply: bool) {
+    let saved = WIN_SAVED_TITLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if apply && let Some(title) = saved {
+        // SAFETY: `title` is a valid NUL-terminated UTF-16 buffer for `SetConsoleTitleW`.
+        unsafe {
+            let _ = win_input::SetConsoleTitleW(title.as_ptr());
+        }
+    }
+}
+
+fn write_enter_terminal(
+    writer: &mut impl Write,
+    title: &str,
+    title_pushed: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    execute!(writer, EnterAlternateScreen)?;
+    title_pushed.store(true, std::sync::atomic::Ordering::Release);
+    execute!(writer, PushTerminalTitle, SetTitle(title))
 }
 
 fn write_restore_terminal(writer: &mut impl Write, pop_title: bool) -> io::Result<()> {
@@ -241,6 +287,8 @@ fn write_restore_terminal(writer: &mut impl Write, pop_title: bool) -> io::Resul
 fn restore_terminal() {
     let mut stdout = io::stdout();
     let pop_title = TITLE_PUSHED.swap(false, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(windows)]
+    restore_win_console_title(pop_title);
     let _ = write_restore_terminal(&mut stdout, pop_title);
     let _ = disable_raw_mode();
 }
@@ -251,13 +299,15 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter_raw(title: &str) -> Result<Self> {
         enable_raw_mode()?;
+        // Construct the guard before emitting setup sequences so any mid-entry failure
+        // unwinds through `Drop` (`restore_terminal`), leaving raw mode, alternate screen,
+        // and terminal title clean.
+        let guard = Self;
+        #[cfg(windows)]
+        save_win_console_title();
         let mut stdout = io::stdout();
-        if let Err(err) = write_enter_terminal(&mut stdout, title) {
-            let _ = disable_raw_mode();
-            return Err(err.into());
-        }
-        TITLE_PUSHED.store(true, std::sync::atomic::Ordering::Release);
-        Ok(Self)
+        write_enter_terminal(&mut stdout, title, &TITLE_PUSHED)?;
+        Ok(guard)
     }
 }
 
@@ -721,6 +771,10 @@ mod win_input {
             dw_milliseconds: u32,
         ) -> u32;
         pub(super) fn CloseHandle(h_object: *mut c_void) -> i32;
+        pub(super) fn GetConsoleTitleW(lp_console_title: *mut u16, n_size: u32) -> u32;
+        pub(super) fn SetConsoleTitleW(lp_console_title: *const u16) -> i32;
+        pub(super) fn SetLastError(dw_err_code: u32);
+        pub(super) fn GetLastError() -> u32;
     }
 
     pub(super) struct OwnedHandle {
@@ -3420,9 +3474,53 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
             let mut enter_buf = Vec::new();
-            write_enter_terminal(&mut enter_buf, "tach:Overview").unwrap();
+            let pushed = AtomicBool::new(false);
+            write_enter_terminal(&mut enter_buf, "tach:Overview", &pushed).unwrap();
+            assert!(pushed.load(Ordering::Acquire));
             assert_eq!(enter_buf, b"\x1b[?1049h\x1b[22;0t\x1b]0;tach:Overview\x07");
+
+            struct FailOnWrite {
+                fail_on: usize,
+                writes: usize,
+            }
+
+            impl Write for FailOnWrite {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.writes += 1;
+                    if self.writes == self.fail_on {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fail"));
+                    }
+                    Ok(buf.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let pushed_first_fail = AtomicBool::new(false);
+            let mut fail_first = FailOnWrite {
+                fail_on: 1,
+                writes: 0,
+            };
+            assert!(
+                write_enter_terminal(&mut fail_first, "tach:Overview", &pushed_first_fail).is_err()
+            );
+            assert!(!pushed_first_fail.load(Ordering::Acquire));
+
+            let pushed_second_fail = AtomicBool::new(false);
+            let mut fail_second = FailOnWrite {
+                fail_on: 2,
+                writes: 0,
+            };
+            assert!(
+                write_enter_terminal(&mut fail_second, "tach:Overview", &pushed_second_fail)
+                    .is_err()
+            );
+            assert!(pushed_second_fail.load(Ordering::Acquire));
 
             let mut switch_buf = Vec::new();
             write_terminal_title(&mut switch_buf, "tach:Processes").unwrap();
@@ -3448,6 +3546,13 @@ mod tests {
             assert!(!restore_without_pop.contains("\x1b[23;0t"));
             assert!(restore_without_pop.contains("\x1b[?1049l"));
             assert!(restore_without_pop.contains("\x1b[?25h"));
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(buf) = read_win_console_title() {
+                assert_eq!(buf.last(), Some(&0));
+            }
         }
     }
 }
