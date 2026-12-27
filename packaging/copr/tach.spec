@@ -35,8 +35,8 @@ Requires:       hicolor-icon-theme
 %description
 tach is a pure-Rust terminal system monitor combining btop-class system depth
 with smooth-scrolling 2x4 braille area waves, mirrored dual-horizon disk and
-network I/O charts, animated 1/8th-block glow bars, and borderless chrome. It
-uses retch-sysinfo for live telemetry across CPU, memory, GPU, storage,
+network I/O charts, animated 3/8-height slim glow bars, and borderless chrome.
+It uses retch-sysinfo for live telemetry across CPU, memory, GPU/NPU, storage,
 network, sensors, battery, and PID-reuse-safe process signaling.
 
 %prep
