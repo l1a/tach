@@ -1945,15 +1945,16 @@ mod tests {
                 })
                 .collect();
         }
-        if let Some(ref mut mem) = state.snapshot.memory {
-            mem.total_bytes = 16 * 1024 * 1024 * 1024;
-            mem.used_bytes = 4 * 1024 * 1024 * 1024;
-            mem.buffers_bytes = Some(1024 * 1024);
-            mem.cached_bytes = Some(4 * 1024 * 1024 * 1024);
-            mem.slab_reclaimable_bytes = Some(1024 * 1024 * 1024);
-            mem.swap_total_bytes = 8 * 1024 * 1024 * 1024;
-            mem.swap_used_bytes = 512 * 1024 * 1024;
-        }
+        // Build a fresh fixture so host OS memory fields (e.g. macOS VM stats) cannot bleed in.
+        let mut mem = retch_sysinfo::MemorySnapshot::default();
+        mem.total_bytes = 16 * 1024 * 1024 * 1024;
+        mem.used_bytes = 4 * 1024 * 1024 * 1024;
+        mem.buffers_bytes = Some(1024 * 1024);
+        mem.cached_bytes = Some(4 * 1024 * 1024 * 1024);
+        mem.slab_reclaimable_bytes = Some(1024 * 1024 * 1024);
+        mem.swap_total_bytes = 8 * 1024 * 1024 * 1024;
+        mem.swap_used_bytes = 512 * 1024 * 1024;
+        state.snapshot.memory = Some(mem);
         let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
         gpu.card_id = Some("card1".to_string());
         gpu.name = "Integrated GPU".to_string();
@@ -2123,6 +2124,69 @@ mod tests {
             .filter(|&y| (8..42).any(|x| pbuf[(x, y)].symbol() == "■"))
             .count();
         assert_eq!(legend_rows_used, 2, "expected 2-row wrapped legend");
+
+        // macOS VM 4-segment fixture also keeps the Memory rail at x = 7 and wraps
+        // into a 2x2 aligned grid with full labels (`app`/`wired`/`comp`/`cache`).
+        let mut mac_mem = retch_sysinfo::MemorySnapshot::default();
+        mac_mem.total_bytes = 16 * 1024 * 1024 * 1024;
+        mac_mem.used_bytes = 8 * 1024 * 1024 * 1024;
+        mac_mem.app_bytes = Some(4 * 1024 * 1024 * 1024);
+        mac_mem.wired_bytes = Some(1024 * 1024 * 1024);
+        mac_mem.compressed_bytes = Some(512 * 1024 * 1024);
+        mac_mem.cached_bytes = Some(2 * 1024 * 1024 * 1024);
+        mac_mem.swap_total_bytes = 8 * 1024 * 1024 * 1024;
+        mac_mem.swap_used_bytes = 512 * 1024 * 1024;
+        state.snapshot.memory = Some(mac_mem);
+        portrait_term
+            .draw(|frame| {
+                let area = frame.area();
+                render_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &state,
+                    &mut ui,
+                    &theme,
+                    Instant::now(),
+                );
+            })
+            .unwrap();
+        let mbuf = portrait_term.backend().buffer();
+        let mrow = |y: u16| -> String { (0..84).map(|x| mbuf[(x, y)].symbol()).collect() };
+        let m_mem_hdr = (0..40)
+            .find(|&y| mrow(y).contains("▎ Memory "))
+            .expect("macOS portrait Memory header missing");
+        let m_net_hdr = (0..40)
+            .find(|&y| mrow(y).contains("▎ Net "))
+            .expect("macOS portrait Net header missing");
+        let m_swap_y = (m_mem_hdr + 1..m_net_hdr)
+            .find(|&y| mrow(y).contains("Swap"))
+            .expect("macOS portrait Swap row missing");
+        for y in (m_mem_hdr + 1)..=m_swap_y {
+            assert_eq!(
+                mbuf[(7, y)].symbol(),
+                "│",
+                "expected macOS portrait Memory rail at (7,{y}), got {:?}",
+                mbuf[(7, y)].symbol()
+            );
+        }
+        let m_legend: String = (m_mem_hdr + 2..m_swap_y)
+            .map(|y| (8..42).map(|x| mbuf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for full_lbl in ["app ", "wired ", "comp ", "cache "] {
+            assert!(
+                m_legend.contains(full_lbl),
+                "expected full macOS legend label {full_lbl:?} in:\n{m_legend}"
+            );
+        }
+        assert!(
+            !m_legend.contains("wir ") && !m_legend.contains("cmp ") && !m_legend.contains("cch "),
+            "unexpected abbreviated macOS labels in wrapped portrait legend:\n{m_legend}"
+        );
+        let mac_legend_rows = (m_mem_hdr + 2..m_swap_y)
+            .filter(|&y| (8..42).any(|x| mbuf[(x, y)].symbol() == "■"))
+            .count();
+        assert_eq!(mac_legend_rows, 2, "expected 2-row wrapped macOS legend");
 
         // Narrow railed GPU panel (23 cols at width 48) falls back to VRAM text when bw < 4.
         let mut narrow_gpu = retch_sysinfo::GpuLiveSnapshot::default();
