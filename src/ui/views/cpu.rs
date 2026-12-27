@@ -12,10 +12,9 @@ use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_duration, format_freq_mhz, format_pct, format_psi_short, format_psi_triplet,
-    format_watts, truncate_ellipsis,
+    format_duration, format_freq_mhz, format_pct, format_watts, truncate_ellipsis,
 };
-use crate::ui::psi_severity_color;
+use crate::ui::build_psi_header_spans;
 use crate::ui::theme::Theme;
 use crate::ui::views::dashboard::render_top_procs_table;
 use crate::ui::widgets::braille_wave::BrailleWavePanel;
@@ -376,28 +375,17 @@ pub fn render(
     } else {
         vec![(bd_header.as_str(), theme.accent)]
     };
-    let cpu_psi = state
+    let bd_right_owned = state
         .snapshot
         .pressure
         .as_ref()
         .and_then(|p| p.cpu.as_ref())
-        .map(|p| {
-            let text = if chunks[2].width >= 52 {
-                format_psi_triplet(&p.some)
-            } else {
-                format_psi_short(&p.some)
-            };
-            (text, p.some.avg10)
-        });
-    let bd_right: Vec<(&str, ratatui::style::Color)> = match cpu_psi {
-        Some((ref psi_text, avg10)) => {
-            vec![
-                ("psi ", theme.fg),
-                (psi_text.as_str(), psi_severity_color(avg10, theme)),
-            ]
-        }
-        None => Vec::new(),
-    };
+        .map(|p| build_psi_header_spans(&p.some, chunks[2].width >= 64, theme))
+        .unwrap_or_default();
+    let bd_right: Vec<(&str, ratatui::style::Color)> = bd_right_owned
+        .iter()
+        .map(|(s, c)| (s.as_str(), *c))
+        .collect();
     draw_section_header_full(
         buf,
         chunks[2],

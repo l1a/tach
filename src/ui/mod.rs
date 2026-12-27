@@ -21,7 +21,7 @@ use crate::ui::views::processes::ProcessUiState;
 use crate::ui::widgets::chrome::{StatusHints, TabHitbox, render_status_bar, render_tab_bar};
 use crate::ui::widgets::glow_bar::BarAnimations;
 
-/// Returns a theme-aware severity color for a 10-second PSI stall percentage.
+/// Returns a theme-aware severity color for a PSI stall percentage.
 pub(crate) fn psi_severity_color(avg10: f32, theme: &Theme) -> Color {
     if !avg10.is_finite() {
         return theme.fg_muted;
@@ -33,6 +33,42 @@ pub(crate) fn psi_severity_color(avg10: f32, theme: &Theme) -> Color {
     } else {
         theme.good
     }
+}
+
+/// Builds right-aligned header spans for a PSI readout (`psi(10s) 1.2%` or
+/// `psi(10/60/300s) 1.2/0.5/0.2%`), coloring each window independently by severity.
+pub(crate) fn build_psi_header_spans(
+    avg: &retch_sysinfo::PsiAverages,
+    triplet: bool,
+    theme: &Theme,
+) -> Vec<(String, Color)> {
+    let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    if !triplet {
+        return vec![
+            ("psi(10s) ".to_string(), theme.fg),
+            (
+                format!("{:.1}%", clean(avg.avg10)),
+                psi_severity_color(avg.avg10, theme),
+            ),
+        ];
+    }
+    vec![
+        ("psi(10/60/300s) ".to_string(), theme.fg),
+        (
+            format!("{:.1}", clean(avg.avg10)),
+            psi_severity_color(avg.avg10, theme),
+        ),
+        ("/".to_string(), theme.fg),
+        (
+            format!("{:.1}", clean(avg.avg60)),
+            psi_severity_color(avg.avg60, theme),
+        ),
+        ("/".to_string(), theme.fg),
+        (
+            format!("{:.1}%", clean(avg.avg300)),
+            psi_severity_color(avg.avg300, theme),
+        ),
+    ]
 }
 
 /// Mutable view state held by the UI thread across frames.
@@ -1086,7 +1122,7 @@ mod tests {
             "sys 10%",
             "io 4%",
             "load 1.23 0.98 0.76",
-            "psi 0.4%",
+            "psi(10s) 0.4%",
         ] {
             assert!(
                 ov_120_hdr.contains(needle),
@@ -1113,7 +1149,7 @@ mod tests {
             "sys 10%",
             "io 4%",
             "load 1.23 0.98 0.76",
-            "psi 0.4%",
+            "psi(10s) 0.4%",
         ] {
             assert!(
                 ov_80_hdr.contains(needle),
@@ -4626,7 +4662,7 @@ mod tests {
                     .collect::<String>()
             };
 
-        // 1. Pressure omitted -> no `psi ` marker on Overview, CPU, or Net/Disk.
+        // 1. Pressure omitted -> no `psi(` or `psi ` marker on Overview, CPU, or Net/Disk.
         state.snapshot.pressure = None;
         for tab in [0usize, 1, 3] {
             let mut ui = UiState {
@@ -4636,7 +4672,7 @@ mod tests {
             };
             let txt = render_with(&mut terminal, &state, &mut ui);
             assert!(
-                !txt.contains("psi "),
+                !txt.contains("psi(") && !txt.contains("psi "),
                 "unexpected psi readout when pressure is None on tab {tab}"
             );
         }
@@ -4665,9 +4701,9 @@ mod tests {
         };
         let ov_psi = render_with(&mut terminal, &state, &mut ov_ui);
         assert!(
-            ov_psi.contains("psi 1.2%")
-                && ov_psi.contains("psi 6.4%")
-                && ov_psi.contains("psi 28.0%"),
+            ov_psi.contains("psi(10s) 1.2%")
+                && ov_psi.contains("psi(10s) 6.4%")
+                && ov_psi.contains("psi(10s) 28.0%"),
             "expected CPU/Mem/IO short PSI on Overview: {ov_psi}"
         );
 
@@ -4678,7 +4714,7 @@ mod tests {
         };
         let cpu_txt = render_with(&mut terminal, &state, &mut cpu_ui);
         assert!(
-            cpu_txt.contains("psi 1.2/0.5/0.2%"),
+            cpu_txt.contains("psi(10/60/300s) 1.2/0.5/0.2%"),
             "expected CPU PSI triplet on CPU tab: {cpu_txt}"
         );
 
@@ -4733,9 +4769,17 @@ mod tests {
         assert!(
             io_pinned.contains("Network [eth0]")
                 && io_pinned.contains("Disk I/O [nvme0n1]")
-                && io_pinned.contains("psi 28.0/12.3/4.5%")
+                && io_pinned.contains("psi(10s) 28.0%")
                 && io_pinned.matches('★').count() >= 2,
-            "expected pinned Net/Disk headers, PSI triplet, and ★ markers: {io_pinned}"
+            "expected pinned Net/Disk headers, short PSI, and ★ markers at 120 cols: {io_pinned}"
+        );
+
+        let mut wide_terminal = Terminal::new(TestBackend::new(164, 36)).unwrap();
+        let io_wide = render_with(&mut wide_terminal, &state, &mut pinned_ui);
+        assert!(
+            io_wide.contains("Disk I/O [nvme0n1]")
+                && io_wide.contains("psi(10/60/300s) 28.0/12.3/4.5%"),
+            "expected pinned Disk I/O PSI triplet at 164 cols: {io_wide}"
         );
     }
 
@@ -4748,6 +4792,17 @@ mod tests {
         assert_eq!(psi_severity_color(24.9, &theme), theme.warn);
         assert_eq!(psi_severity_color(25.0, &theme), theme.crit);
         assert_eq!(psi_severity_color(f32::NAN, &theme), theme.fg_muted);
+
+        let mut invalid = retch_sysinfo::PsiAverages::default();
+        invalid.avg10 = f32::NAN;
+        invalid.avg60 = f32::INFINITY;
+        invalid.avg300 = 12.0;
+        let short = build_psi_header_spans(&invalid, false, &theme);
+        assert_eq!(short[1], ("0.0%".to_string(), theme.fg_muted));
+        let triplet = build_psi_header_spans(&invalid, true, &theme);
+        assert_eq!(triplet[1], ("0.0".to_string(), theme.fg_muted));
+        assert_eq!(triplet[3], ("0.0".to_string(), theme.fg_muted));
+        assert_eq!(triplet[5], ("12.0%".to_string(), theme.warn));
     }
 
     #[test]
@@ -4777,8 +4832,8 @@ mod tests {
         let mut pressure = retch_sysinfo::PressureSnapshot::default();
         let mut cpu_psi = retch_sysinfo::PsiResource::default();
         cpu_psi.some.avg10 = 1.2;
-        cpu_psi.some.avg60 = 0.5;
-        cpu_psi.some.avg300 = 0.2;
+        cpu_psi.some.avg60 = 6.5;
+        cpu_psi.some.avg300 = 28.0;
         let mut mem_psi = retch_sysinfo::PsiResource::default();
         mem_psi.some.avg10 = 6.4;
         let mut io_psi = retch_sysinfo::PsiResource::default();
@@ -4794,14 +4849,16 @@ mod tests {
         let assert_psi_on_row =
             |buf: &ratatui::buffer::Buffer,
              label: &str,
-             expected_text: &str,
-             expected_fg: ratatui::style::Color| {
+             prefix: &str,
+             expected_segments: &[(&str, ratatui::style::Color)]| {
                 let mut found = false;
                 let section = format!("▎ {label}");
+                let value_text: String = expected_segments.iter().map(|(s, _)| *s).collect();
+                let needle = format!("{prefix}{value_text}");
+                let prefix_len = prefix.chars().count() as u16;
                 for y in 0..buf.area.height {
                     let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
                     if row.contains(&section) {
-                        let needle = format!("psi {expected_text}");
                         let pos = row.find(&needle).unwrap_or_else(|| {
                             panic!("missing {needle:?} on {section:?} row at 80 cols: {row:?}")
                         });
@@ -4812,16 +4869,22 @@ mod tests {
                             ratatui::style::Color::DarkGray,
                             "psi label should not be DarkGray on {section}"
                         );
-                        assert_eq!(
-                            buf[(col + 4, y)].fg,
-                            expected_fg,
-                            "psi value fg mismatch on {section}"
-                        );
-                        assert_ne!(
-                            buf[(col + 4, y)].fg,
-                            ratatui::style::Color::DarkGray,
-                            "psi value should not be DarkGray on {section}"
-                        );
+                        let mut vx = col + prefix_len;
+                        for &(seg, expected_fg) in expected_segments {
+                            for _ in seg.chars() {
+                                assert_eq!(
+                                    buf[(vx, y)].fg,
+                                    expected_fg,
+                                    "psi segment {seg:?} fg mismatch on {section}"
+                                );
+                                assert_ne!(
+                                    buf[(vx, y)].fg,
+                                    ratatui::style::Color::DarkGray,
+                                    "psi segment {seg:?} should not be DarkGray on {section}"
+                                );
+                                vx += 1;
+                            }
+                        }
                         found = true;
                         break;
                     }
@@ -4848,11 +4911,26 @@ mod tests {
                 );
             })
             .unwrap();
-        assert_psi_on_row(terminal.backend().buffer(), "CPU", "1.2%", theme.good);
-        assert_psi_on_row(terminal.backend().buffer(), "Memory", "6.4%", theme.warn);
-        assert_psi_on_row(terminal.backend().buffer(), "Disk", "28.0%", theme.crit);
+        assert_psi_on_row(
+            terminal.backend().buffer(),
+            "CPU",
+            "psi(10s) ",
+            &[("1.2%", theme.good)],
+        );
+        assert_psi_on_row(
+            terminal.backend().buffer(),
+            "Memory",
+            "psi(10s) ",
+            &[("6.4%", theme.warn)],
+        );
+        assert_psi_on_row(
+            terminal.backend().buffer(),
+            "Disk",
+            "psi(10s) ",
+            &[("28.0%", theme.crit)],
+        );
 
-        // 2 CPU
+        // 2 CPU (triplet with independent per-window severity colors)
         let mut cpu_ui = UiState {
             active_tab: 1,
             mirrored: true,
@@ -4874,8 +4952,14 @@ mod tests {
         assert_psi_on_row(
             terminal.backend().buffer(),
             "Breakdown",
-            "1.2/0.5/0.2%",
-            theme.good,
+            "psi(10/60/300s) ",
+            &[
+                ("1.2", theme.good),
+                ("/", theme.fg),
+                ("6.5", theme.warn),
+                ("/", theme.fg),
+                ("28.0%", theme.crit),
+            ],
         );
 
         // 4 Net/Disk (half width 39 cols -> short PSI)
@@ -4897,7 +4981,12 @@ mod tests {
                 );
             })
             .unwrap();
-        assert_psi_on_row(terminal.backend().buffer(), "Disk I/O", "28.0%", theme.crit);
+        assert_psi_on_row(
+            terminal.backend().buffer(),
+            "Disk I/O",
+            "psi(10s) ",
+            &[("28.0%", theme.crit)],
+        );
     }
 
     #[test]
