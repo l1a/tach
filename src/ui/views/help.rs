@@ -190,6 +190,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
     }
     global_entries.extend([
         ("I", "Toggle process CPU% scale (total vs per-core Irix)"),
+        ("E", "Toggle eco mode (redraw only on refresh interval)"),
         ("T", "Cycle color theme preset"),
         ("? / h / Esc", "Toggle or close this help overlay"),
         ("q / Ctrl-C", "Quit tach cleanly"),
@@ -385,6 +386,7 @@ mod tests {
         );
         assert!(all_keys(&ov_single).contains(&"m"));
         assert!(all_keys(&ov_single).contains(&"I"));
+        assert!(all_keys(&ov_single).contains(&"E"));
         assert!(all_keys(&ov_single).contains(&"Enter"));
         assert!(all_keys(&ov_single).contains(&"r"));
         assert!(!all_keys(&ov_single).contains(&"G / Esc"));

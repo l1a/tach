@@ -196,6 +196,26 @@ impl crossterm::Command for PopTerminalTitle {
     }
 }
 
+/// Enables SGR button-and-wheel mouse tracking (`?1000h` + `?1006h`) without drag (`?1002h`)
+/// or all-motion hover (`?1003h`) reporting, avoiding hover traffic and wakeups over SSH/PTY.
+struct EnableButtonMouseCapture;
+
+impl crossterm::Command for EnableButtonMouseCapture {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        event::EnableMouseCapture.execute_winapi()
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        false
+    }
+}
+
 /// Formats the terminal window title for `active_tab` (`"tach:<Tab>"`, falling back to `"tach"`).
 fn format_terminal_title(active_tab: usize) -> String {
     match crate::ui::widgets::chrome::TAB_TITLES.get(active_tab) {
@@ -1161,6 +1181,35 @@ pub(crate) fn compute_wait_timeout(
         .min()
 }
 
+/// Returns active animation schedules `(bar_animating, wave_interval)`, suppressing all
+/// inter-sample timers when eco mode or the help modal is active.
+pub(crate) fn active_animation_schedule(
+    ui: &UiState,
+    state: &TelemetryState,
+    term_cols: u16,
+    interval_ms: u64,
+    now: Instant,
+) -> (bool, Option<Duration>) {
+    if ui.eco_mode || ui.show_help {
+        return (false, None);
+    }
+    let scale_transitioning = !state.paused
+        && matches!(ui.active_tab, 0 | 3)
+        && state.history.is_scale_transitioning(now);
+    let wave_scrolling = matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now);
+    let wave_interval = (wave_scrolling || scale_transitioning).then(|| {
+        wave_redraw_interval(
+            ui.active_tab,
+            term_cols,
+            state.history.capacity(),
+            interval_ms,
+            scale_transitioning,
+        )
+    });
+    let bar_animating = ui.bar_anims.has_active(now);
+    (bar_animating, wave_interval)
+}
+
 /// Launches the interactive TUI with dirty-driven animation-aware rendering and atomic DEC 2026 sync.
 pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let prev_hook = std::panic::take_hook();
@@ -1180,7 +1229,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let terminal_palette = (!(cfg.theme_reload.cli_no_color || cfg.theme_reload.env_no_color))
         .then(probe_terminal_palette)
         .flatten();
-    execute!(io::stdout(), event::EnableMouseCapture)?;
+    execute!(io::stdout(), EnableButtonMouseCapture)?;
     let backend = SyncCrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     // Clear via the backend directly instead of `Terminal::clear()` so ratatui 0.30
@@ -1212,6 +1261,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         active_tab: initial_tab,
         mirrored: cfg.mirrored,
         irix_mode: cfg.irix_mode,
+        eco_mode: cfg.eco_mode,
         overview_gpu_pin: cfg.overview_gpu,
         io_ui: crate::ui::views::io::IoUiState {
             pinned_net: cfg.net_interface,
@@ -1227,6 +1277,7 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         },
         ..UiState::default()
     };
+    ui.bar_anims.set_instant(ui.eco_mode);
 
     let collector_tx = event_tx.clone();
     let collector = CollectorHandle::spawn_with_wakeup(
@@ -1300,20 +1351,8 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
             needs_redraw = true;
         }
 
-        let scale_transitioning = !state.paused
-            && matches!(ui.active_tab, 0 | 3)
-            && state.history.is_scale_transitioning(now);
-        let wave_scrolling = matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now);
-        let wave_interval = (!ui.show_help && (wave_scrolling || scale_transitioning)).then(|| {
-            wave_redraw_interval(
-                ui.active_tab,
-                term_cols,
-                state.history.capacity(),
-                interval_ms,
-                scale_transitioning,
-            )
-        });
-        let bar_animating = !ui.show_help && ui.bar_anims.has_active(now);
+        let (bar_animating, wave_interval) =
+            active_animation_schedule(&ui, &state, term_cols, interval_ms, now);
         let anim_interval = if bar_animating {
             Some(Duration::from_millis(33))
         } else {
@@ -1342,20 +1381,8 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
         }
 
         let now_after = Instant::now();
-        let next_scale = !state.paused
-            && matches!(ui.active_tab, 0 | 3)
-            && state.history.is_scale_transitioning(now_after);
-        let next_scroll = matches!(ui.active_tab, 0..=3) && state.scroll.is_scrolling(now_after);
-        let next_wave_interval = (!ui.show_help && (next_scroll || next_scale)).then(|| {
-            wave_redraw_interval(
-                ui.active_tab,
-                term_cols,
-                state.history.capacity(),
-                interval_ms,
-                next_scale,
-            )
-        });
-        let next_bar = !ui.show_help && ui.bar_anims.has_active(now_after);
+        let (next_bar, next_wave_interval) =
+            active_animation_schedule(&ui, &state, term_cols, interval_ms, now_after);
         let toast_until = ui.toast.as_ref().map(|(_, until)| *until);
         let theme_deadline = theme_watcher.as_ref().and_then(ThemeWatcher::next_deadline);
         let wait = compute_wait_timeout(
@@ -1616,6 +1643,16 @@ fn handle_key(
                 format!("CPU% scale: per-core Irix (max {}%)", cores * 100)
             } else {
                 "CPU% scale: total CPU (0–100%)".to_string()
+            };
+            ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+        }
+        KeyCode::Char('E') => {
+            ui.eco_mode = !ui.eco_mode;
+            ui.bar_anims.set_instant(ui.eco_mode);
+            let msg = if ui.eco_mode {
+                format!("Eco mode: on ({interval_ms} ms updates)")
+            } else {
+                "Eco mode: off (smooth animations)".to_string()
             };
             ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
         }
@@ -3420,6 +3457,124 @@ mod tests {
             ui.toast.as_ref().map(|(m, _)| m.as_str()),
             Some("CPU% scale: total CPU (0–100%)")
         );
+    }
+
+    #[test]
+    fn enable_button_mouse_capture_omits_hover_motion_tracking() {
+        use crossterm::Command;
+
+        let mut seq = String::new();
+        EnableButtonMouseCapture.write_ansi(&mut seq).unwrap();
+        assert_eq!(seq, "\x1b[?1000h\x1b[?1006h");
+        assert!(!seq.contains("1002"));
+        assert!(!seq.contains("1003"));
+        #[cfg(windows)]
+        assert!(!EnableButtonMouseCapture.is_ansi_code_supported());
+    }
+
+    #[test]
+    fn eco_mode_disables_all_inter_sample_animation_timers() {
+        let mut state = test_state_with_procs(Vec::new());
+        let t0 = Instant::now();
+        state.scroll.record_sample(t0, Duration::from_secs(1));
+        state
+            .scroll
+            .record_sample(t0 + Duration::from_millis(500), Duration::from_secs(1));
+        state.history.net_tx_ceil.update_peak_at(5_000.0, t0);
+
+        let now = t0 + Duration::from_millis(600);
+        let mut ui = UiState {
+            active_tab: 0,
+            eco_mode: false,
+            ..Default::default()
+        };
+        let _ = ui.bar_anims.sample("cpu.total", 10.0, t0);
+        let _ = ui.bar_anims.sample("cpu.total", 90.0, now);
+
+        let (bar_on, wave_on) = active_animation_schedule(&ui, &state, 120, 1000, now);
+        assert!(bar_on);
+        assert!(wave_on.is_some());
+        assert!(
+            compute_wait_timeout(now, now, bar_on, wave_on, None, None).is_some(),
+            "smooth mode must schedule animation timers"
+        );
+
+        ui.eco_mode = true;
+        let (bar_eco, wave_eco) = active_animation_schedule(&ui, &state, 120, 1000, now);
+        assert!(!bar_eco);
+        assert_eq!(wave_eco, None);
+        assert_eq!(
+            compute_wait_timeout(now, now, bar_eco, wave_eco, None, None),
+            None,
+            "eco mode must block indefinitely between samples"
+        );
+    }
+
+    #[test]
+    fn eco_key_toggles_eco_mode_settles_bars_and_respects_filter_input() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let state = test_state_with_procs(vec![mk_proc_fixture(10, "worker", 50.0)]);
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+
+        let mut send = |ui: &mut UiState, code: KeyCode, mods: KeyModifiers| {
+            handle_key(
+                key_event(code, mods),
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+            );
+        };
+
+        let t0 = Instant::now();
+        let _ = ui.bar_anims.sample("cpu.total", 10.0, t0);
+        let _ = ui
+            .bar_anims
+            .sample("cpu.total", 90.0, t0 + Duration::from_millis(50));
+        assert!(ui.bar_anims.has_active(t0 + Duration::from_millis(50)));
+
+        assert!(!ui.eco_mode);
+        send(&mut ui, KeyCode::Char('E'), KeyModifiers::SHIFT);
+        assert!(ui.eco_mode);
+        assert!(!ui.bar_anims.has_active(t0 + Duration::from_millis(50)));
+        let msg_on = ui.toast.as_ref().map(|(m, _)| m.as_str()).unwrap();
+        assert_eq!(msg_on, "Eco mode: on (1000 ms updates)");
+        assert!(msg_on.chars().count() <= 40);
+
+        // Typing 'E' while table or inspector filter input is active appends 'E' instead of toggling.
+        ui.proc_ui.filter_active = true;
+        send(&mut ui, KeyCode::Char('E'), KeyModifiers::SHIFT);
+        assert!(ui.eco_mode);
+        assert_eq!(ui.proc_ui.filter, "E");
+        ui.proc_ui.filter_active = false;
+
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.inspector_filter_active = true;
+        send(&mut ui, KeyCode::Char('E'), KeyModifiers::SHIFT);
+        assert!(ui.eco_mode);
+        assert_eq!(ui.proc_ui.inspector_filter, "E");
+        ui.proc_ui.inspector_filter_active = false;
+        ui.proc_ui.show_inspector = false;
+
+        send(&mut ui, KeyCode::Char('E'), KeyModifiers::SHIFT);
+        assert!(!ui.eco_mode);
+        let msg_off = ui.toast.as_ref().map(|(m, _)| m.as_str()).unwrap();
+        assert_eq!(msg_off, "Eco mode: off (smooth animations)");
+        assert!(msg_off.chars().count() <= 40);
     }
 
     #[cfg(unix)]

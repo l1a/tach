@@ -129,6 +129,17 @@ impl GraphScale {
         self.ceiling_at(now).max(peak).max(self.minimum as f64)
     }
 
+    /// Returns the snapped power-of-two target ceiling without easing, clamped so visible
+    /// `window_peak` values are never clipped (preserving the 5 s downward hold hysteresis).
+    pub fn snapped_ceiling_with_peak(&self, window_peak: f64) -> f64 {
+        let peak = if window_peak.is_finite() {
+            window_peak.max(0.0)
+        } else {
+            0.0
+        };
+        (self.target as f64).max(peak).max(self.minimum as f64)
+    }
+
     /// Updates the target scale from `window_peak` at instant `now`.
     pub fn update_peak_at(&mut self, window_peak: f64, now: Instant) {
         let peak = if window_peak.is_finite() && window_peak > 0.0 {
@@ -485,8 +496,11 @@ impl TelemetryHistory {
             .update_peak(self.disk_write_total.max());
     }
 
-    /// Resolves network TX (upper) and RX (lower) series for a pinned interface or aggregate.
-    pub fn net_series(&self, pinned: Option<&str>, now: Instant) -> DualIoSeries {
+    fn net_series_inner(&self, pinned: Option<&str>, now: Option<Instant>) -> DualIoSeries {
+        let eval = |c: &GraphScale, peak: f64| match now {
+            Some(t) => c.ceiling_with_peak_at(peak, t),
+            None => c.snapped_ceiling_with_peak(peak),
+        };
         if let Some(name) = pinned
             && let (Some(tx), Some(rx)) = (self.net_iface_tx.get(name), self.net_iface_rx.get(name))
         {
@@ -498,15 +512,11 @@ impl TelemetryHistory {
                 upper_max: self
                     .net_iface_tx_ceil
                     .get(name)
-                    .map_or(tx_peak.max(1024.0), |c| {
-                        c.ceiling_with_peak_at(tx_peak, now)
-                    }),
+                    .map_or(tx_peak.max(1024.0), |c| eval(c, tx_peak)),
                 lower_max: self
                     .net_iface_rx_ceil
                     .get(name)
-                    .map_or(rx_peak.max(1024.0), |c| {
-                        c.ceiling_with_peak_at(rx_peak, now)
-                    }),
+                    .map_or(rx_peak.max(1024.0), |c| eval(c, rx_peak)),
                 upper_now: tx.latest().unwrap_or(0.0),
                 lower_now: rx.latest().unwrap_or(0.0),
                 pinned_name: Some(name.to_string()),
@@ -515,20 +525,29 @@ impl TelemetryHistory {
         DualIoSeries {
             upper: self.net_tx_total.to_vec(),
             lower: self.net_rx_total.to_vec(),
-            upper_max: self
-                .net_tx_ceil
-                .ceiling_with_peak_at(self.net_tx_total.max(), now),
-            lower_max: self
-                .net_rx_ceil
-                .ceiling_with_peak_at(self.net_rx_total.max(), now),
+            upper_max: eval(&self.net_tx_ceil, self.net_tx_total.max()),
+            lower_max: eval(&self.net_rx_ceil, self.net_rx_total.max()),
             upper_now: self.net_tx_total.latest().unwrap_or(0.0),
             lower_now: self.net_rx_total.latest().unwrap_or(0.0),
             pinned_name: None,
         }
     }
 
-    /// Resolves disk read (upper) and write (lower) series for a pinned device or aggregate.
-    pub fn disk_series(&self, pinned: Option<&str>, now: Instant) -> DualIoSeries {
+    /// Resolves network TX (upper) and RX (lower) series for a pinned interface or aggregate.
+    pub fn net_series(&self, pinned: Option<&str>, now: Instant) -> DualIoSeries {
+        self.net_series_inner(pinned, Some(now))
+    }
+
+    /// Resolves network TX (upper) and RX (lower) series with snapped power-of-two ceilings.
+    pub fn net_series_snapped(&self, pinned: Option<&str>) -> DualIoSeries {
+        self.net_series_inner(pinned, None)
+    }
+
+    fn disk_series_inner(&self, pinned: Option<&str>, now: Option<Instant>) -> DualIoSeries {
+        let eval = |c: &GraphScale, peak: f64| match now {
+            Some(t) => c.ceiling_with_peak_at(peak, t),
+            None => c.snapped_ceiling_with_peak(peak),
+        };
         if let Some(name) = pinned
             && let (Some(read), Some(write)) =
                 (self.disk_dev_read.get(name), self.disk_dev_write.get(name))
@@ -541,11 +560,11 @@ impl TelemetryHistory {
                 upper_max: self
                     .disk_dev_read_ceil
                     .get(name)
-                    .map_or(r_peak.max(4096.0), |c| c.ceiling_with_peak_at(r_peak, now)),
+                    .map_or(r_peak.max(4096.0), |c| eval(c, r_peak)),
                 lower_max: self
                     .disk_dev_write_ceil
                     .get(name)
-                    .map_or(w_peak.max(4096.0), |c| c.ceiling_with_peak_at(w_peak, now)),
+                    .map_or(w_peak.max(4096.0), |c| eval(c, w_peak)),
                 upper_now: read.latest().unwrap_or(0.0),
                 lower_now: write.latest().unwrap_or(0.0),
                 pinned_name: Some(name.to_string()),
@@ -554,16 +573,22 @@ impl TelemetryHistory {
         DualIoSeries {
             upper: self.disk_read_total.to_vec(),
             lower: self.disk_write_total.to_vec(),
-            upper_max: self
-                .disk_read_ceil
-                .ceiling_with_peak_at(self.disk_read_total.max(), now),
-            lower_max: self
-                .disk_write_ceil
-                .ceiling_with_peak_at(self.disk_write_total.max(), now),
+            upper_max: eval(&self.disk_read_ceil, self.disk_read_total.max()),
+            lower_max: eval(&self.disk_write_ceil, self.disk_write_total.max()),
             upper_now: self.disk_read_total.latest().unwrap_or(0.0),
             lower_now: self.disk_write_total.latest().unwrap_or(0.0),
             pinned_name: None,
         }
+    }
+
+    /// Resolves disk read (upper) and write (lower) series for a pinned device or aggregate.
+    pub fn disk_series(&self, pinned: Option<&str>, now: Instant) -> DualIoSeries {
+        self.disk_series_inner(pinned, Some(now))
+    }
+
+    /// Resolves disk read (upper) and write (lower) series with snapped power-of-two ceilings.
+    pub fn disk_series_snapped(&self, pinned: Option<&str>) -> DualIoSeries {
+        self.disk_series_inner(pinned, None)
     }
 
     /// Returns `true` when any auto-scaled I/O ceiling is mid-transition at `now`.
@@ -749,6 +774,51 @@ mod tests {
         let settled_down = start_down + Duration::from_secs(6);
         assert_eq!(s.ceiling_at(settled_down), 128.0);
         assert!(!s.is_transitioning(settled_down));
+    }
+
+    #[test]
+    fn graph_scale_snapped_ceiling_jumps_to_target_and_keeps_hold() {
+        let t0 = Instant::now();
+        let mut s = GraphScale::new(100);
+        s.update_peak_at(500.0, t0);
+        // Immediately returns target 512.0 without waiting for 1.2 s ease-up.
+        assert_eq!(s.snapped_ceiling_with_peak(500.0), 512.0);
+        assert_eq!(s.snapped_ceiling_with_peak(0.0), 512.0);
+
+        // Downward hold for 5 s stays at 512.0, then snaps straight to 128.0.
+        let t1 = t0 + Duration::from_millis(1300);
+        s.update_peak_at(0.0, t1);
+        s.update_peak_at(0.0, t1 + Duration::from_secs(4));
+        assert_eq!(s.snapped_ceiling_with_peak(0.0), 512.0);
+
+        s.update_peak_at(0.0, t1 + Duration::from_secs(5));
+        assert_eq!(s.snapped_ceiling_with_peak(0.0), 128.0);
+
+        let mut hist = TelemetryHistory::new(10);
+        let mut net = retch_sysinfo::NetIoSnapshot::default();
+        net.interface = "eth0".to_string();
+        net.tx_bytes_per_sec = 5_000.0;
+        net.rx_bytes_per_sec = 9_000.0;
+        hist.push_net(&[net]);
+        let mut disk = retch_sysinfo::DiskIoSnapshot::default();
+        disk.device = "nvme0n1".to_string();
+        disk.read_bytes_per_sec = 20_000.0;
+        disk.write_bytes_per_sec = 50_000.0;
+        hist.push_disk(&[disk]);
+
+        let net_agg = hist.net_series_snapped(None);
+        assert_eq!(net_agg.upper_max, 8192.0);
+        assert_eq!(net_agg.lower_max, 16384.0);
+        let net_pin = hist.net_series_snapped(Some("eth0"));
+        assert_eq!(net_pin.upper_max, 8192.0);
+        assert_eq!(net_pin.lower_max, 16384.0);
+
+        let disk_agg = hist.disk_series_snapped(None);
+        assert_eq!(disk_agg.upper_max, 32768.0);
+        assert_eq!(disk_agg.lower_max, 65536.0);
+        let disk_pin = hist.disk_series_snapped(Some("nvme0n1"));
+        assert_eq!(disk_pin.upper_max, 32768.0);
+        assert_eq!(disk_pin.lower_max, 65536.0);
     }
 
     #[test]

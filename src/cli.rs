@@ -90,6 +90,14 @@ pub struct Cli {
     #[arg(long)]
     pub mirrored: bool,
 
+    /// Enable eco mode: redraw only on each refresh interval (no smooth animations) to minimize CPU and remote terminal traffic.
+    #[arg(long)]
+    pub eco: bool,
+
+    /// Disable eco mode (overrides `eco_mode = true` in config.toml).
+    #[arg(long, conflicts_with = "eco")]
+    pub no_eco: bool,
+
     /// Include `fuse.*` filesystems in disk usage telemetry.
     #[arg(long)]
     pub include_fuse: bool,
@@ -280,5 +288,22 @@ mod tests {
                 "expected conflict error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn eco_flags_parse_and_enforce_conflict() {
+        let default_cli = Cli::try_parse_from(["tach"]).unwrap();
+        assert!(!default_cli.eco);
+        assert!(!default_cli.no_eco);
+
+        let eco_cli = Cli::try_parse_from(["tach", "--eco"]).unwrap();
+        assert!(eco_cli.eco);
+        assert!(!eco_cli.no_eco);
+
+        let no_eco_cli = Cli::try_parse_from(["tach", "--no-eco"]).unwrap();
+        assert!(!no_eco_cli.eco);
+        assert!(no_eco_cli.no_eco);
+
+        assert!(Cli::try_parse_from(["tach", "--eco", "--no-eco"]).is_err());
     }
 }

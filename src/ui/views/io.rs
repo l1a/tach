@@ -213,6 +213,7 @@ pub fn render(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    eco_mode: bool,
     io_ui: &mut IoUiState,
     anims: &mut BarAnimations,
     now: Instant,
@@ -319,6 +320,7 @@ pub fn render(
         state,
         scroll_frac,
         mirrored,
+        eco_mode,
         io_ui,
         multi_overflow,
         now,
@@ -334,6 +336,7 @@ pub fn render(
         state,
         scroll_frac,
         mirrored,
+        eco_mode,
         io_ui,
         multi_overflow,
         anims,
@@ -409,13 +412,20 @@ fn render_disk_side(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    eco_mode: bool,
     io_ui: &IoUiState,
     multi_overflow: bool,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
 ) {
-    let disk_series = state.history.disk_series(io_ui.pinned_disk.as_deref(), now);
+    let disk_series = if eco_mode {
+        state
+            .history
+            .disk_series_snapped(io_ui.pinned_disk.as_deref())
+    } else {
+        state.history.disk_series(io_ui.pinned_disk.as_deref(), now)
+    };
     let disk_title = match disk_series.pinned_name {
         Some(ref name) => format!("Disk I/O [{}]", truncate_ellipsis(name, 12)),
         None => "Disk I/O".to_string(),
@@ -705,6 +715,7 @@ fn render_net_side(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    eco_mode: bool,
     io_ui: &IoUiState,
     multi_overflow: bool,
     now: Instant,
@@ -714,7 +725,13 @@ fn render_net_side(
         state.history.capacity(),
         state.sample_interval,
     ));
-    let net_series = state.history.net_series(io_ui.pinned_net.as_deref(), now);
+    let net_series = if eco_mode {
+        state
+            .history
+            .net_series_snapped(io_ui.pinned_net.as_deref())
+    } else {
+        state.history.net_series(io_ui.pinned_net.as_deref(), now)
+    };
     let tx_str = format!("↑ {}", format_bit_rate(net_series.upper_now));
     let rx_str = format!("↓ {}", format_bit_rate(net_series.lower_now));
     let net_title = match net_series.pinned_name {
