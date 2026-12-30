@@ -43,6 +43,7 @@ pub fn render(
     scroll_frac: f64,
     mirrored: bool,
     irix_mode: bool,
+    eco_mode: bool,
     overview_gpu_pin: Option<&str>,
     overview_gpu: &mut OverviewGpuState,
     pinned_net: Option<&str>,
@@ -89,6 +90,7 @@ pub fn render(
         state,
         scroll_frac,
         mirrored,
+        eco_mode,
         pinned_net,
         pinned_disk,
         now,
@@ -1194,6 +1196,7 @@ fn render_io_band(
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
+    eco_mode: bool,
     pinned_net: Option<&str>,
     pinned_disk: Option<&str>,
     now: Instant,
@@ -1208,7 +1211,11 @@ fn render_io_band(
         state.history.capacity(),
         state.sample_interval,
     ));
-    let net_series = state.history.net_series(pinned_net, now);
+    let net_series = if eco_mode {
+        state.history.net_series_snapped(pinned_net)
+    } else {
+        state.history.net_series(pinned_net, now)
+    };
     let tx_str = format!("↑ {}", format_bit_rate(net_series.upper_now));
     let rx_str = format!("↓ {}", format_bit_rate(net_series.lower_now));
     let net_title = match net_series.pinned_name {
@@ -1258,7 +1265,11 @@ fn render_io_band(
         cols[1].width.saturating_sub(1),
         cols[1].height,
     );
-    let disk_series = state.history.disk_series(pinned_disk, now);
+    let disk_series = if eco_mode {
+        state.history.disk_series_snapped(pinned_disk)
+    } else {
+        state.history.disk_series(pinned_disk, now)
+    };
     let disk_title = match disk_series.pinned_name {
         Some(ref name) => format!("Disk [{}]", truncate_ellipsis(name, 10)),
         None => "Disk".to_string(),

@@ -77,6 +77,7 @@ pub struct UiState {
     pub active_tab: usize,
     pub mirrored: bool,
     pub irix_mode: bool,
+    pub eco_mode: bool,
     pub overview_gpu_pin: Option<String>,
     pub overview_gpu: views::dashboard::OverviewGpuState,
     pub show_help: bool,
@@ -123,7 +124,12 @@ pub fn render_frame(
     let pill = build_right_pill(state, theme, area.width);
     ui.tab_hitboxes = render_tab_bar(buf, chunks[0], ui.active_tab, &pill, theme);
 
-    let frac = state.scroll.fraction_at(now);
+    ui.bar_anims.set_instant(ui.eco_mode);
+    let frac = if ui.eco_mode {
+        0.0
+    } else {
+        state.scroll.fraction_at(now)
+    };
     let content = chunks[1];
 
     match ui.active_tab {
@@ -134,6 +140,7 @@ pub fn render_frame(
             frac,
             ui.mirrored,
             ui.irix_mode,
+            ui.eco_mode,
             ui.overview_gpu_pin.as_deref(),
             &mut ui.overview_gpu,
             ui.io_ui.pinned_net.as_deref(),
@@ -169,6 +176,7 @@ pub fn render_frame(
             state,
             frac,
             ui.mirrored,
+            ui.eco_mode,
             &mut ui.io_ui,
             &mut ui.bar_anims,
             now,
@@ -277,6 +285,7 @@ pub fn render_frame(
                     ("r", "Refresh"),
                     ("T", "Theme"),
                     ("Enter", "Procs"),
+                    ("E", "Eco"),
                 ],
                 tail: COMMON_TAIL,
             },
@@ -287,7 +296,12 @@ pub fn render_frame(
                     ("Space", "Pause"),
                     ("+/-", "Rate"),
                 ],
-                extra: &[("r", "Refresh"), ("T", "Theme"), ("Enter", "Procs")],
+                extra: &[
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                    ("Enter", "Procs"),
+                    ("E", "Eco"),
+                ],
                 tail: COMMON_TAIL,
             },
             1 => StatusHints {
@@ -297,7 +311,7 @@ pub fn render_frame(
                     ("Space", "Pause"),
                     ("r", "Refresh"),
                 ],
-                extra: &[("+/-", "Rate"), ("T", "Theme")],
+                extra: &[("+/-", "Rate"), ("T", "Theme"), ("E", "Eco")],
                 tail: COMMON_TAIL,
             },
             2 if ui.gpu_ui.has_processes() => StatusHints {
@@ -312,6 +326,7 @@ pub fn render_frame(
                     ("+/-", "Rate"),
                     ("r", "Refresh"),
                     ("T", "Theme"),
+                    ("E", "Eco"),
                 ],
                 tail: COMMON_TAIL,
             },
@@ -322,7 +337,7 @@ pub fn render_frame(
                     ("r", "Refresh"),
                     ("T", "Theme"),
                 ],
-                extra: &[("I", "CPU%")],
+                extra: &[("I", "CPU%"), ("E", "Eco")],
                 tail: COMMON_TAIL,
             },
             3 if ui.io_ui.overflow_count() >= 2 => StatusHints {
@@ -337,6 +352,7 @@ pub fn render_frame(
                     ("+/-", "Rate"),
                     ("r", "Refresh"),
                     ("T", "Theme"),
+                    ("E", "Eco"),
                 ],
                 tail: COMMON_TAIL,
             },
@@ -347,7 +363,12 @@ pub fn render_frame(
                     ("m", "Mirror"),
                     ("Space", "Pause"),
                 ],
-                extra: &[("+/-", "Rate"), ("r", "Refresh"), ("T", "Theme")],
+                extra: &[
+                    ("+/-", "Rate"),
+                    ("r", "Refresh"),
+                    ("T", "Theme"),
+                    ("E", "Eco"),
+                ],
                 tail: COMMON_TAIL,
             },
             3 => StatusHints {
@@ -357,7 +378,7 @@ pub fn render_frame(
                     ("Space", "Pause"),
                     ("+/-", "Rate"),
                 ],
-                extra: &[("r", "Refresh"), ("T", "Theme")],
+                extra: &[("r", "Refresh"), ("T", "Theme"), ("E", "Eco")],
                 tail: COMMON_TAIL,
             },
             4 if ui.proc_ui.show_inspector && ui.proc_ui.show_env => StatusHints {
@@ -401,6 +422,7 @@ pub fn render_frame(
                     ("Space", "Pause"),
                     ("+/-", "Rate"),
                     ("T", "Theme"),
+                    ("E", "Eco"),
                 ],
                 tail: COMMON_TAIL,
             },
@@ -413,7 +435,12 @@ pub fn render_frame(
                     ("i", "Info"),
                     ("K", "Sig"),
                 ],
-                extra: &[("Space", "Pause"), ("+/-", "Rate"), ("T", "Theme")],
+                extra: &[
+                    ("Space", "Pause"),
+                    ("+/-", "Rate"),
+                    ("T", "Theme"),
+                    ("E", "Eco"),
+                ],
                 tail: COMMON_TAIL,
             },
             5 => StatusHints {
@@ -423,7 +450,7 @@ pub fn render_frame(
                     ("+/-", "Rate"),
                     ("r", "Refresh"),
                 ],
-                extra: &[("T", "Theme")],
+                extra: &[("T", "Theme"), ("E", "Eco")],
                 tail: COMMON_TAIL,
             },
             _ => StatusHints {
@@ -447,6 +474,7 @@ pub fn render_frame(
     });
     let chips = [
         ("PAUSED", state.paused),
+        ("ECO", ui.eco_mode),
         (
             "IRIX",
             ui.irix_mode && matches!(ui.active_tab, 0 | 1 | 2 | 4),
@@ -5655,5 +5683,144 @@ mod tests {
             .cpu_topology
             .logical_cores = 16;
         assert_eq!(state.logical_cores(), 12);
+    }
+
+    #[test]
+    fn eco_mode_renders_chip_across_tabs_settles_bars_and_freezes_inter_sample_frames() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mut state = sample_state();
+        let t0 = Instant::now();
+        // Seed scroll and scale transitions so smooth mode would move between samples.
+        state.scroll.record_sample(t0, Duration::from_secs(1));
+        state
+            .scroll
+            .record_sample(t0 + Duration::from_millis(500), Duration::from_secs(1));
+        state.history.net_tx_ceil.update_peak_at(5_000.0, t0);
+        let mut net = retch_sysinfo::NetIoSnapshot::default();
+        net.interface = "eth0".to_string();
+        net.tx_bytes_per_sec = 5_000.0;
+        net.rx_bytes_per_sec = 9_000.0;
+        state.snapshot.net_io = Some(vec![net.clone()]);
+        state.history.push_net(&[net]);
+
+        // [ECO] chip shows on all 6 tabs and Process Inspector when eco_mode is true, and never when false.
+        for tab in 0..=5 {
+            let mut ui_off = UiState {
+                active_tab: tab,
+                eco_mode: false,
+                ..Default::default()
+            };
+            let mut term_off = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            term_off
+                .draw(|f| {
+                    let area = f.area();
+                    render_frame(f.buffer_mut(), area, &state, &mut ui_off, &theme, t0);
+                })
+                .unwrap();
+            let s_off: String = (0..120)
+                .map(|x| term_off.backend().buffer()[(x, 35)].symbol())
+                .collect();
+            assert!(!s_off.contains("[ECO]"), "unexpected [ECO] on tab {tab}");
+
+            let mut ui_on = UiState {
+                active_tab: tab,
+                eco_mode: true,
+                ..Default::default()
+            };
+            let mut term_on = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            term_on
+                .draw(|f| {
+                    let area = f.area();
+                    render_frame(f.buffer_mut(), area, &state, &mut ui_on, &theme, t0);
+                })
+                .unwrap();
+            let s_on: String = (0..120)
+                .map(|x| term_on.backend().buffer()[(x, 35)].symbol())
+                .collect();
+            assert!(
+                s_on.contains("[ECO]"),
+                "missing [ECO] on tab {tab}: {s_on:?}"
+            );
+        }
+
+        // At 80x24 with [ECO], [IRIX], and [STACKED] all active, Help and Quit remain unclipped and separated.
+        let mut narrow_ui = UiState {
+            active_tab: 0,
+            eco_mode: true,
+            irix_mode: true,
+            mirrored: false,
+            ..Default::default()
+        };
+        let mut narrow_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow_term
+            .draw(|f| {
+                let area = f.area();
+                render_frame(f.buffer_mut(), area, &state, &mut narrow_ui, &theme, t0);
+            })
+            .unwrap();
+        let narrow_status: String = (0..80)
+            .map(|x| narrow_term.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(
+            narrow_status.contains("Help")
+                && narrow_status.contains("Quit")
+                && narrow_status.contains("[ECO]")
+                && narrow_status.contains("[IRIX]")
+                && narrow_status.contains("[STACKED]"),
+            "narrow status collision at 80x24: {narrow_status:?}"
+        );
+        let quit_pos = narrow_status.find("Quit").unwrap();
+        let eco_pos = narrow_status.find("[ECO]").unwrap();
+        assert!(
+            eco_pos > quit_pos + "Quit".len(),
+            "Quit collided with [ECO] at 80x24: {narrow_status:?}"
+        );
+
+        // Process Inspector also shows [ECO].
+        let mut insp_ui = UiState {
+            active_tab: 4,
+            eco_mode: true,
+            ..Default::default()
+        };
+        insp_ui.proc_ui.show_inspector = true;
+        let mut insp_term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        insp_term
+            .draw(|f| {
+                let area = f.area();
+                render_frame(f.buffer_mut(), area, &state, &mut insp_ui, &theme, t0);
+            })
+            .unwrap();
+        let insp_status: String = (0..120)
+            .map(|x| insp_term.backend().buffer()[(x, 35)].symbol())
+            .collect();
+        assert!(insp_status.contains("[ECO]"), "missing [ECO] in Inspector");
+
+        // Between telemetry samples, eco_mode settles BarAnimations and yields identical buffers across timestamps.
+        let mut eco_ui = UiState {
+            active_tab: 0,
+            eco_mode: true,
+            ..Default::default()
+        };
+        let _ = eco_ui.bar_anims.sample("cpu.total", 10.0, t0);
+        let _ = eco_ui.bar_anims.sample("cpu.total", 90.0, t0);
+        let render_at = |ui: &mut UiState, ts: Instant| -> Vec<String> {
+            let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                render_frame(f.buffer_mut(), area, &state, ui, &theme, ts);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            (0..36)
+                .map(|y| (0..120).map(|x| buf[(x, y)].symbol().to_string()).collect())
+                .collect()
+        };
+        let frame_a = render_at(&mut eco_ui, t0 + Duration::from_millis(550));
+        assert!(!eco_ui.bar_anims.has_active(t0 + Duration::from_millis(550)));
+        let frame_b = render_at(&mut eco_ui, t0 + Duration::from_millis(900));
+        assert_eq!(
+            frame_a, frame_b,
+            "eco_mode should produce identical inter-sample frames"
+        );
     }
 }

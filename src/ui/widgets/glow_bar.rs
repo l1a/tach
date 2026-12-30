@@ -35,7 +35,8 @@ impl AnimatedValue {
     }
 
     fn is_done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started_at) >= ANIM_DURATION
+        (self.target - self.from).abs() <= 0.05
+            || now.saturating_duration_since(self.started_at) >= ANIM_DURATION
     }
 }
 
@@ -43,12 +44,26 @@ impl AnimatedValue {
 #[derive(Debug, Default)]
 pub struct BarAnimations {
     entries: HashMap<String, AnimatedValue>,
+    instant: bool,
 }
 
 impl BarAnimations {
     /// Creates an empty animation registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables instant snapping (used by eco mode to eliminate 30 FPS bar transitions).
+    ///
+    /// Enabling instant mode settles all in-flight bars immediately so toggling back to smooth
+    /// mode never resumes stale animations.
+    pub fn set_instant(&mut self, instant: bool) {
+        self.instant = instant;
+        if instant {
+            for v in self.entries.values_mut() {
+                v.from = v.target;
+            }
+        }
     }
 
     /// Updates the target percentage (`0.0..=100.0`) for `key` and returns the interpolated value.
@@ -58,6 +73,19 @@ impl BarAnimations {
         } else {
             0.0
         };
+        if self.instant {
+            let val = AnimatedValue {
+                from: target,
+                target,
+                started_at: now,
+            };
+            if let Some(entry) = self.entries.get_mut(key) {
+                *entry = val;
+            } else {
+                self.entries.insert(key.to_string(), val);
+            }
+            return target;
+        }
         if let Some(entry) = self.entries.get_mut(key) {
             if (entry.target - target).abs() > 0.05 {
                 let current = entry.value_at(now);
@@ -83,7 +111,7 @@ impl BarAnimations {
 
     /// Returns `true` when at least one bar is mid-transition and needs another animation frame.
     pub fn has_active(&self, now: Instant) -> bool {
-        self.entries.values().any(|v| !v.is_done(now))
+        !self.instant && self.entries.values().any(|v| !v.is_done(now))
     }
 }
 
@@ -191,6 +219,30 @@ mod tests {
         let end = anim.sample("cpu", 100.0, t0 + Duration::from_millis(300));
         assert_eq!(end, 100.0);
         assert!(!anim.has_active(t0 + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn bar_animations_instant_mode_snaps_and_suppresses_active_frames() {
+        let mut anim = BarAnimations::new();
+        let t0 = Instant::now();
+        anim.set_instant(true);
+        assert_eq!(anim.sample("cpu", 0.0, t0), 0.0);
+        assert_eq!(anim.sample("cpu", 100.0, t0), 100.0);
+        assert!(!anim.has_active(t0));
+        assert!(!anim.has_active(t0 + Duration::from_millis(50)));
+
+        // Turning off instant mode later must not trigger a stale transition for settled keys.
+        anim.set_instant(false);
+        assert!(!anim.has_active(t0 + Duration::from_millis(50)));
+
+        // Mid-transition enablement settles in-flight bars cleanly.
+        let t1 = t0 + Duration::from_millis(100);
+        let _ = anim.sample("cpu", 20.0, t1);
+        assert!(anim.has_active(t1 + Duration::from_millis(20)));
+        anim.set_instant(true);
+        assert!(!anim.has_active(t1 + Duration::from_millis(20)));
+        anim.set_instant(false);
+        assert!(!anim.has_active(t1 + Duration::from_millis(20)));
     }
 
     #[test]

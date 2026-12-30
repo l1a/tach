@@ -124,6 +124,12 @@ const TOP_LEVEL_KEY_BLOCKS: &[(&str, &str)] = &[
 # irix_mode = false"#,
     ),
     (
+        "eco_mode",
+        r#"# Minimize CPU and remote terminal traffic by redrawing only on each refresh
+# interval (disables smooth wave scrolling, bar transitions, and scale easing).
+# eco_mode = false"#,
+    ),
+    (
         "overview_gpu",
         r#"# Featured GPU on Overview ("auto", adapter index, card ID, or name substring).
 # overview_gpu = "auto""#,
@@ -189,6 +195,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "process_sort_desc",
     "process_tree",
     "irix_mode",
+    "eco_mode",
     "overview_gpu",
     "net_interface",
     "disk_device",
@@ -245,6 +252,7 @@ pub struct FileConfig {
     pub process_sort_desc: Option<bool>,
     pub process_tree: Option<bool>,
     pub irix_mode: Option<bool>,
+    pub eco_mode: Option<bool>,
     pub overview_gpu: Option<String>,
     pub net_interface: Option<String>,
     pub disk_device: Option<String>,
@@ -279,6 +287,7 @@ pub struct AppConfig {
     pub process_sort_desc: bool,
     pub process_tree: bool,
     pub irix_mode: bool,
+    pub eco_mode: bool,
     pub overview_gpu: Option<String>,
     pub net_interface: Option<String>,
     pub disk_device: Option<String>,
@@ -302,6 +311,7 @@ impl Default for AppConfig {
             process_sort_desc: true,
             process_tree: false,
             irix_mode: false,
+            eco_mode: false,
             overview_gpu: None,
             net_interface: None,
             disk_device: None,
@@ -347,6 +357,7 @@ pub struct EffectiveConfig {
     pub process_sort_desc: bool,
     pub process_tree: bool,
     pub irix_mode: bool,
+    pub eco_mode: bool,
     pub overview_gpu: Option<String>,
     pub net_interface: Option<String>,
     pub disk_device: Option<String>,
@@ -920,6 +931,7 @@ pub fn build_config_report(cli: &Cli, env_no_color: bool) -> Result<ConfigReport
         process_sort_desc: merged.process_sort_desc,
         process_tree: merged.process_tree,
         irix_mode: merged.irix_mode,
+        eco_mode: merged.eco_mode,
         overview_gpu: merged.overview_gpu,
         net_interface: merged.net_interface,
         disk_device: merged.disk_device,
@@ -1000,6 +1012,7 @@ pub fn format_config_report_text(report: &ConfigReport) -> String {
     let _ = writeln!(out, "  process_sort_desc: {}", eff.process_sort_desc);
     let _ = writeln!(out, "  process_tree:      {}", eff.process_tree);
     let _ = writeln!(out, "  irix_mode:         {}", eff.irix_mode);
+    let _ = writeln!(out, "  eco_mode:          {}", eff.eco_mode);
     let _ = writeln!(
         out,
         "  overview_gpu:      {}",
@@ -1301,6 +1314,9 @@ fn merge_config_inner(
     if let Some(irix) = file.irix_mode {
         cfg.irix_mode = irix;
     }
+    if let Some(eco) = file.eco_mode {
+        cfg.eco_mode = eco;
+    }
     cfg.overview_gpu = normalize_pin_setting(file.overview_gpu.clone(), "auto");
     cfg.net_interface = normalize_pin_setting(file.net_interface.clone(), "all");
     cfg.disk_device = normalize_pin_setting(file.disk_device.clone(), "all");
@@ -1315,6 +1331,11 @@ fn merge_config_inner(
         cfg.mirrored = false;
     } else if cli.mirrored {
         cfg.mirrored = true;
+    }
+    if cli.eco {
+        cfg.eco_mode = true;
+    } else if cli.no_eco {
+        cfg.eco_mode = false;
     }
     if cli.no_color || env_no_color {
         cfg.no_color = true;
@@ -1975,6 +1996,7 @@ mod tests {
             process_sort: Some("pid".to_string()),
             process_tree: Some(true),
             irix_mode: Some(true),
+            eco_mode: Some(true),
             overview_gpu: Some("auto".to_string()),
             net_interface: Some("all".to_string()),
             disk_device: Some("all".to_string()),
@@ -1985,6 +2007,7 @@ mod tests {
         assert!(!pid_cfg.process_sort_desc);
         assert!(pid_cfg.process_tree);
         assert!(pid_cfg.irix_mode);
+        assert!(pid_cfg.eco_mode);
         assert_eq!(pid_cfg.overview_gpu, None);
         assert_eq!(pid_cfg.net_interface, None);
         assert_eq!(pid_cfg.disk_device, None);
@@ -2010,7 +2033,7 @@ mod tests {
         let cfg_path = dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "process_sort = \"bogus\"\nirix_mode = true\noverview_gpu = \"card1\"\nnet_interface = \"wlan0\"\ndisk_device = \"sda\"\n",
+            "process_sort = \"bogus\"\nirix_mode = true\neco_mode = true\noverview_gpu = \"card1\"\nnet_interface = \"wlan0\"\ndisk_device = \"sda\"\n",
         )
         .unwrap();
         let report_cli = Cli::parse_from(["tach", "--config", cfg_path.to_str().unwrap()]);
@@ -2018,8 +2041,32 @@ mod tests {
         assert_eq!(report.effective.process_sort, "cpu");
         assert!(report.effective.process_sort_desc);
         assert!(report.effective.irix_mode);
+        assert!(report.effective.eco_mode);
         let report_text = format_config_report_text(&report);
         assert!(report_text.contains("irix_mode:         true"));
+        assert!(report_text.contains("eco_mode:          true"));
+
+        // CLI --eco / --no-eco override file config.
+        let cli_eco = Cli::parse_from(["tach", "--eco"]);
+        assert!(
+            merge_config(FileConfig::default(), &cli_eco, false, &[])
+                .unwrap()
+                .eco_mode
+        );
+        let cli_no_eco = Cli::parse_from(["tach", "--no-eco"]);
+        assert!(
+            !merge_config(
+                FileConfig {
+                    eco_mode: Some(true),
+                    ..Default::default()
+                },
+                &cli_no_eco,
+                false,
+                &[],
+            )
+            .unwrap()
+            .eco_mode
+        );
         assert_eq!(report.effective.overview_gpu.as_deref(), Some("card1"));
         assert_eq!(report.effective.net_interface.as_deref(), Some("wlan0"));
         assert_eq!(report.effective.disk_device.as_deref(), Some("sda"));
@@ -2039,6 +2086,7 @@ mod tests {
             "process_sort_desc",
             "process_tree",
             "irix_mode",
+            "eco_mode",
             "overview_gpu",
             "net_interface",
             "disk_device",

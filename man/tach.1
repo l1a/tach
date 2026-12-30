@@ -53,6 +53,14 @@ Render Network and Disk I/O waves stacked rather than mirrored dual\-horizon\. C
 .RS
 Render Network and Disk I/O waves as mirrored dual\-horizon panels (default)\.
 .RE
+\fB`\f[CR]\-\-eco\fP`\fP
+.RS
+Enable eco mode: redraw only on each refresh interval (disabling smooth braille wave scrolling, bar transitions, and Y\-axis scale easing) to minimize CPU and remote terminal traffic\.
+.RE
+\fB`\f[CR]\-\-no\-eco\fP`\fP
+.RS
+Disable eco mode (overrides `\f[CR]eco_mode = true\fP` in `\f[CR]config\.toml\fP`)\.
+.RE
 \fB`\f[CR]\-\-include\-fuse\fP`\fP
 .RS
 Include `\f[CR]fuse\.*\fP` filesystems in disk usage telemetry\.
@@ -116,6 +124,10 @@ Decrease or increase sampling interval by 200 ms (clamped to `\f[CR]200\.\.=1000
 \fB`\f[CR]I\fP`\fP
 .RS
 Toggle process `\f[CR]CPU%\fP` scaling between total\-CPU mode (`\f[CR]0\-100%\fP` of all logical cores, default Solaris mode) and per\-core Irix mode (`\f[CR]0\.\.=Nx100%\fP`, showing an `\f[CR]IRIX\fP` status\-bar chip on views displaying process CPU%)\.
+.RE
+\fB`\f[CR]E\fP`\fP
+.RS
+Toggle eco mode (`\f[CR][ECO]\fP` status\-bar chip), redrawing only at the refresh interval instead of running inter\-sample animations\.
 .RE
 \fB`\f[CR]T\fP`\fP
 .RS
@@ -259,6 +271,8 @@ By default \fBtach\fP reads `\f[CR]$XDG_CONFIG_HOME/tach/config\.toml\fP` (typic
 .IP \(bu 4
 `\f[CR]irix_mode\fP` \-\- boolean showing per\-core process `\f[CR]CPU%\fP` (`\f[CR]0\.\.=Nx100%\fP`) instead of total CPU (`\f[CR]0\-100%\fP`, default `\f[CR]false\fP`)
 .IP \(bu 4
+`\f[CR]eco_mode\fP` \-\- boolean redrawing only on each refresh interval without inter\-sample animations (`\f[CR]false\fP` default)
+.IP \(bu 4
 `\f[CR]overview_gpu\fP` \-\- featured GPU on `\f[CR]Overview\fP` (`\f[CR]auto\fP`, adapter index, card ID, or name substring)
 .IP \(bu 4
 `\f[CR]net_interface\fP` \-\- pin Network waves to one interface name (`\f[CR]all\fP` for aggregate)
@@ -285,6 +299,14 @@ Launch with the Tokyo Night theme at a 500 ms interval:
 .PP
 .nf
 tach \-\-theme tokyo\-night \-\-interval 500
+.fi
+.RE
+.PP
+Run in eco mode over SSH with 2\-second updates:
+.RS
+.PP
+.nf
+tach \-\-eco \-\-interval 2000
 .fi
 .RE
 .PP

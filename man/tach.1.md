@@ -43,6 +43,12 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `--mirrored`
 : Render Network and Disk I/O waves as mirrored dual-horizon panels (default).
 
+`--eco`
+: Enable eco mode: redraw only on each refresh interval (disabling smooth braille wave scrolling, bar transitions, and Y-axis scale easing) to minimize CPU and remote terminal traffic.
+
+`--no-eco`
+: Disable eco mode (overrides `eco_mode = true` in `config.toml`).
+
 `--include-fuse`
 : Include `fuse.*` filesystems in disk usage telemetry.
 
@@ -91,6 +97,9 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 
 `I`
 : Toggle process `CPU%` scaling between total-CPU mode (`0–100%` of all logical cores, default Solaris mode) and per-core Irix mode (`0..=N×100%`, showing an `IRIX` status-bar chip on views displaying process CPU%).
+
+`E`
+: Toggle eco mode (`[ECO]` status-bar chip), redrawing only at the refresh interval instead of running inter-sample animations.
 
 `T`
 : Cycle through built-in color theme presets (and back to any active custom or external theme).
@@ -192,6 +201,7 @@ By default **tach** reads `$XDG_CONFIG_HOME/tach/config.toml` (typically `~/.con
 - `process_sort_desc` — boolean overriding the default sort direction for `process_sort`
 - `process_tree` — boolean starting the `Processes` tab in tree view
 - `irix_mode` — boolean showing per-core process `CPU%` (`0..=N×100%`) instead of total CPU (`0–100%`, default `false`)
+- `eco_mode` — boolean redrawing only on each refresh interval without inter-sample animations (`false` default)
 - `overview_gpu` — featured GPU on `Overview` (`auto`, adapter index, card ID, or name substring)
 - `net_interface` — pin Network waves to one interface name (`all` for aggregate)
 - `disk_device` — pin Disk I/O waves to one device name (`all` for aggregate)
@@ -211,6 +221,10 @@ CLI flags override configuration file values.
 Launch with the Tokyo Night theme at a 500 ms interval:
 
     tach --theme tokyo-night --interval 500
+
+Run in eco mode over SSH with 2-second updates:
+
+    tach --eco --interval 2000
 
 Inherit the terminal's default background and foreground colors:
 

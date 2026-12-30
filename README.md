@@ -33,7 +33,7 @@ Current `v0.3.22` release of [tach](https://github.com/l1a/tach), built on publi
 - **Headless modes**: `--json` (single warmed snapshot) and `--jsonl` (streaming NDJSON).
 - **Shell completions, desktop integration & man page**: `--completions <bash|elvish|fish|power-shell|zsh|nushell>` (`powershell` alias accepted), Linux `.desktop` entry (`Terminal=true`) with scalable SVG and 256×256 PNG icons packaged across RPM/DEB/AUR/tarballs, and `man tach` (`man/tach.1`).
 - **Config management CLI**: `--generate-config`, `--write-config [PATH]`, `--merge-config`, `--print-config` (supports `--json`), and `--check-config` (exits non-zero on errors or warnings, supports `--json`), including persistent defaults for `process_sort`, `process_sort_desc`, `process_tree`, `irix_mode`, `overview_gpu`, `net_interface`, and `disk_device`.
-- **Tab-adaptive polling & terminal lifecycle**: Skips `PROCESSES` and `GPU_PROCESSES` scans on tabs that do not display them (while keeping core wave series live and immediately refreshing on tab switch), sleeps event-driven when idle, and sets dynamic `tach:<Tab>` terminal window titles saved and restored cleanly on exit.
+- **Tab-adaptive polling, eco mode & terminal lifecycle**: Skips `PROCESSES` and `GPU_PROCESSES` scans on tabs that do not display them (while keeping core wave series live and immediately refreshing on tab switch), sleeps event-driven when idle, captures only mouse button/wheel events (no hover-motion traffic), supports `--eco` / `--no-eco` / `eco_mode` (`E` live toggle, `[ECO]` chip) to disable all inter-sample animations and redraw strictly at the refresh interval, and sets dynamic `tach:<Tab>` terminal window titles saved and restored cleanly on exit.
 - **Themes**: `none` (default — inherits terminal default background/foreground and automatically upgrades accents/glow ramps/sub-cell `GlowBar` tips to 24-bit RGB with light/dark ramp adaptation via OSC 4/10/11 palette probing on truecolor Unix and Windows Terminal/ConPTY terminals, falling back cleanly to 16-color ANSI), `catppuccin-mocha`, `tokyo-night`, `nord`, `gruvbox`, `rose-pine`, `everforest`, `ansi` (strict 16-color), external TOML theme files (`tach/themes/<name>.toml` or path), `include`/`include_optional`, `[colors]` overrides, OS-native live theme hot-reloading (`inotify` / `FSEvents` / `ReadDirectoryChangesW` via `notify`), and `NO_COLOR` / `--no-color`.
 
 ## Build & Run
@@ -80,6 +80,7 @@ tach --check-config                    # validate config (non-zero exit on error
 - `Space`: Pause / resume sampling
 - `+` / `-`: Faster / slower sampling interval (`200 ms`–`10 s`)
 - `I`: Toggle process `CPU%` scale (total CPU `0–100%` vs per-core Irix `0..=N×100%`)
+- `E`: Toggle eco mode (redraw only at the refresh interval; `[ECO]` chip)
 - `T`: Cycle theme
 - `m`: Toggle mirrored dual-horizon / stacked I/O wave layout
 - `G`: Cycle / pin featured GPU on `Overview` (`Esc` resets to Auto)
