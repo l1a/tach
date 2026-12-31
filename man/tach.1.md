@@ -108,7 +108,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Toggle between mirrored dual-horizon and stacked I/O wave layouts (Overview and Net/Disk tabs).
 
 `G`
-: Cycle or pin the featured GPU on `Overview` (when multiple GPUs exist; `Esc` resets to Auto).
+: Cycle or pin the featured GPU on `Overview` (when multiple GPUs exist; click the GPU panel on `Overview` to cycle, `Esc` or right-click resets to Auto).
 
 `r`
 : Force an immediate refresh (outside the `Processes` tab).
@@ -119,6 +119,17 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `q`, `Ctrl-C`
 : Quit **tach**.
 
+## Overview (1) & CPU (2)
+
+Click GPU panel (Overview, multi-GPU)
+: Cycle or pin the featured GPU (right-click or `Esc` resets to Auto).
+
+Click `Top Processes` row / header
+: Clicking a `Top Processes` row on `Overview` or `CPU` jumps to `Processes` and opens the Process Inspector for that PID (clearing any blocking filter); clicking the header jumps to `Processes`.
+
+Right-click `Net` / `Disk` wave header (Overview)
+: Unpin an active network interface or disk device wave back to aggregate view.
+
 ## GPU/NPU Tab (3)
 
 `j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
@@ -128,7 +139,7 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Cycle or reverse the `GPU Processes` sort column (`GPU%`, `VRAM`, `CPU%`, `PID`, `COMMAND`). Click any sortable column header directly.
 
 `Enter`, `i`
-: Jump to `Processes` and open the Process Inspector for the selected GPU process (clearing any active process filter if it hides that PID).
+: Jump to `Processes` and open the Process Inspector for the selected GPU process (double-clicking a row also inspects it; clears any active process filter if it hides that PID).
 
 ## Net/Disk Tab (4)
 
@@ -138,22 +149,22 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 `Left` / `Right`, `[` / `]`, or click
 : Switch scroll focus between `Interfaces`, `Devices`, and `Filesystems`. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`●`).
 
-`n` / `d` / click row / `Esc`
-: Cycle or toggle pinning of a specific network interface (`n`) or disk device (`d`) to drive the `Network`/`Disk I/O` (and `Overview`) wave panels. Click an interface or device row to toggle its pin, or press `Esc` to reset both to aggregate view.
+`n` / `d` / click row or wave header / right-click / `Esc`
+: Cycle or toggle pinning of a specific network interface (`n` or click the `Network` wave header) or disk device (`d` or click the `Disk I/O` wave header) to drive the wave panels (and `Overview`). Click an interface or device row to toggle its pin, right-click the wave header or pane to unpin back to aggregate view, or press `Esc` to reset both.
 
 ## Processes Tab (5)
 
 `j` / `Down`, `k` / `Up`, `PgUp` / `PgDn`, `Ctrl-U` / `Ctrl-D`, `Home` / `End`
-: Move row selection down, up, by half-page/page, or to top/bottom in the table (mouse click and scroll wheel are also supported). When the Process Inspector is open, these keys scroll the inspector data pane directly (`Left`/`Right`, `[`/`]`, or clicking/wheeling the 3-row continuity strip switch processes).
+: Move row selection down, up, by half-page/page, or to top/bottom in the table (mouse click selects, double-click opens the Inspector, and scroll wheel scrolls). When the Process Inspector is open, these keys scroll the inspector data pane directly (`Left`/`Right`, `[`/`]`, or clicking/wheeling the 3-row continuity strip switch processes; clicking `[Esc/i]` or right-clicking closes the Inspector, clearing any active inspector filter first).
 
 `/`
-: Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits). In the process table, supports whitespace-separated AND tokens, `!` negation, and field prefixes `user:`/`u:`, `pid:`, `state:`/`s:`, and `cmd:`/`name:` (unrecognized `:` tokens match literal text). Inside the Process Inspector, filters `Network & Sockets` rows and `Environment` variables (masked secret values are never matched until revealed with `v`).
+: Enter live filter mode (`Enter` keeps filter, `Esc` clears and exits; clicking a kept filter bar clears it). In the process table, supports whitespace-separated AND tokens, `!` negation, and field prefixes `user:`/`u:`, `pid:`, `state:`/`s:`, and `cmd:`/`name:` (unrecognized `:` tokens match literal text). Inside the Process Inspector, filters `Network & Sockets` rows and `Environment` variables (masked secret values are never matched until revealed with `v`).
 
 `t`
 : Toggle between process tree view and flat table view.
 
 `z`, `Z`
-: In unfiltered process tree view, `z` collapses or expands the selected parent row's subtree (showing `▸ ... [+N]`), and `Z` toggles collapsing or expanding all parent subtrees.
+: In unfiltered process tree view, `z` (or right-clicking a parent row) collapses or expands the selected parent row's subtree (showing `▸ ... [+N]`), and `Z` toggles collapsing or expanding all parent subtrees.
 
 `s` / `>` (`S` / `<`), `Left` / `Right`
 : Cycle sort column forward or backward across all table columns (`PID`, `USER`, `S`, `CPU%`, `GPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND`). `GPU%` appears automatically at terminal widths `>= 96` when GPU processes are reported (or when selected with `g`). Click any column header to sort directly; `s`/`S`/`<`/`>` also work while the Process Inspector is open.
@@ -168,13 +179,17 @@ All live system telemetry and PID-reuse-safe process signaling are provided by `
 : Toggle the full-tab process detail inspector (`Esc`, `i`, or `Enter` closes it; `Enter` on `Overview` or `CPU` jumps to `Processes`). Displays identity (including Linux `Unit` and `Container` badges when present), scheduling/CPU, memory/faults/OOM, disk I/O and open FDs/handles, live per-process `Trend` sparklines for CPU/RSS/I/O, conditional `GPU` and `Network & Sockets` cards (active TCP/UDP sockets, live per-process TCP TX/RX rate/trend/totals/RTT/retransmits/queues on Linux, inline width-adaptive per-socket stats, deduplicated named Unix domain sockets with server/peer paths and `(×N)` multiplicity on Linux/macOS, collapsed unnamed Unix socket count, and explicit `(restricted)` / `(0 open)` / `(unavailable)` states with an above-the-fold header `net` summary), lineage, paths/command line, and a collapsed `Environment` prompt.
 
 `e`, `v`
-: Inside the Process Inspector, `e` toggles the on-demand environment viewer (fetched once per open via PID-reuse-safe `inspect_process_env`, never polled automatically or emitted in `--json`/`--jsonl`, and automatically cleared on close, tab switch, or process switch). Sensitive values are masked by default; `v` toggles revealing or re-masking them.
+: Inside the Process Inspector, `e` (or clicking the `Environment` heading) toggles the on-demand environment viewer (fetched once per open via PID-reuse-safe `inspect_process_env`, never polled automatically or emitted in `--json`/`--jsonl`, and automatically cleared on close, tab switch, or process switch). Sensitive values are masked by default; `v` (or clicking `v reveal` / `v mask` on the heading) toggles revealing or re-masking them.
 
 `y`, `Y`
 : Inside the Process Inspector, copy the command line (`y`) or a compact metadata summary (`Y`: PID, name, user, optional unit/container/cwd, and command line; never environment variables) to the system clipboard via an OSC 52 terminal escape sequence.
 
 `K`, `x`
-: Open the PID-reuse-safe signal confirmation modal (`j`/`k` or `Up`/`Down` to choose signal, `Enter` to send, `Esc`/`q` to cancel).
+: Open the PID-reuse-safe signal confirmation modal (`j`/`k`, `Up`/`Down`, scroll wheel, or click to choose signal; `Enter` to send; `Esc`/`q`, right-click, or click outside to cancel).
+
+## Mouse Shortcuts
+
+The top 2-row tab bar supports clicking either row to switch tabs and scrolling the wheel to cycle tabs. Status bar hints and active mode chips (`[PAUSED]`, `[ECO]`, `[IRIX]`, `[STACKED]`) are clickable where unambiguous. Clicking or right-clicking the Help overlay dismisses it, and mouse events are swallowed while Help or Signal modals are open.
 
 ## Sensors Tab (6)
 

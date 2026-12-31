@@ -18,7 +18,9 @@ use crate::collector::TelemetryState;
 use crate::format::{format_temp, format_watts};
 use crate::ui::theme::Theme;
 use crate::ui::views::processes::ProcessUiState;
-use crate::ui::widgets::chrome::{StatusHints, TabHitbox, render_status_bar, render_tab_bar};
+use crate::ui::widgets::chrome::{
+    StatusBarHitbox, StatusHints, TabHitbox, render_status_bar, render_tab_bar,
+};
 use crate::ui::widgets::glow_bar::BarAnimations;
 
 /// Returns a theme-aware severity color for a PSI stall percentage.
@@ -80,6 +82,8 @@ pub struct UiState {
     pub eco_mode: bool,
     pub overview_gpu_pin: Option<String>,
     pub overview_gpu: views::dashboard::OverviewGpuState,
+    pub overview_ui: views::dashboard::OverviewUiState,
+    pub cpu_ui: views::cpu::CpuUiState,
     pub show_help: bool,
     pub sensors_scroll: usize,
     pub gpu_ui: views::gpu::GpuUiState,
@@ -87,6 +91,8 @@ pub struct UiState {
     pub proc_ui: ProcessUiState,
     pub bar_anims: BarAnimations,
     pub tab_hitboxes: Vec<TabHitbox>,
+    pub status_hitboxes: Vec<StatusBarHitbox>,
+    pub last_row_click: Option<(usize, usize, Instant)>,
     pub toast: Option<(String, Instant)>,
     pub pending_osc52: Option<String>,
 }
@@ -143,6 +149,7 @@ pub fn render_frame(
             ui.eco_mode,
             ui.overview_gpu_pin.as_deref(),
             &mut ui.overview_gpu,
+            &mut ui.overview_ui,
             ui.io_ui.pinned_net.as_deref(),
             ui.io_ui.pinned_disk.as_deref(),
             &mut ui.bar_anims,
@@ -155,6 +162,7 @@ pub fn render_frame(
             state,
             frac,
             ui.irix_mode,
+            &mut ui.cpu_ui,
             &mut ui.bar_anims,
             now,
             theme,
@@ -482,7 +490,7 @@ pub fn render_frame(
         ("STACKED", !ui.mirrored && matches!(ui.active_tab, 0 | 3)),
         ("NO-COLOR", theme.no_color),
     ];
-    render_status_bar(buf, chunks[2], &hints, &chips, active_toast, theme);
+    ui.status_hitboxes = render_status_bar(buf, chunks[2], &hints, &chips, active_toast, theme);
 }
 
 fn build_right_pill(state: &TelemetryState, theme: &Theme, width: u16) -> String {
@@ -5275,7 +5283,7 @@ mod tests {
             make_gpu("card1", "GPU B", false),
         ]);
         let ov_multi = render_help(&state, &mut ui);
-        assert!(ov_multi.contains("Cycle / pin featured GPU"), "{ov_multi}");
+        assert!(ov_multi.contains("Cycle / pin GPU"), "{ov_multi}");
 
         // Tab 1: CPU.
         ui.active_tab = 1;
@@ -5337,7 +5345,10 @@ mod tests {
         assert!(proc_flat.contains("Processes Controls"), "{proc_flat}");
         assert!(proc_flat.contains("Toggle process tree"), "{proc_flat}");
         assert!(proc_flat.contains("Reverse sort direction"), "{proc_flat}");
-        assert!(!proc_flat.contains("Collapse / expand"), "{proc_flat}");
+        assert!(
+            !proc_flat.contains("Fold selected / all subtrees"),
+            "{proc_flat}"
+        );
         for absent in [
             "Force immediate telemetry refresh",
             "Toggle mirrored",
@@ -5353,7 +5364,10 @@ mod tests {
         ui.proc_ui.tree_view = true;
         ui.proc_ui.filter.clear();
         let proc_tree = render_help(&state, &mut ui);
-        assert!(proc_tree.contains("Collapse / expand"), "{proc_tree}");
+        assert!(
+            proc_tree.contains("Fold selected / all subtrees"),
+            "{proc_tree}"
+        );
 
         // Tab 4: Process Inspector (env closed vs env open).
         ui.proc_ui.show_inspector = true;
@@ -5366,7 +5380,7 @@ mod tests {
         assert!(!insp.contains("Reveal / mask"), "{insp}");
         for absent in [
             "Toggle process tree",
-            "Collapse / expand",
+            "Fold selected / all subtrees",
             "Force immediate telemetry refresh",
         ] {
             assert!(

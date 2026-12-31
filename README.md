@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/1eedf2dd-28bf-45a8-a03b-b0014a4a8ca3
 
 ## Status
 
-Current `v0.3.22` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.4.5`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
+Current `v0.3.23` release of [tach](https://github.com/l1a/tach), built on published [`retch-sysinfo` `0.4.5`](https://crates.io/crates/retch-sysinfo) (`default-features = false, features = ["live"]`).
 
 ## Features
 
@@ -83,8 +83,9 @@ tach --check-config                    # validate config (non-zero exit on error
 - `E`: Toggle eco mode (redraw only at the refresh interval; `[ECO]` chip)
 - `T`: Cycle theme
 - `m`: Toggle mirrored dual-horizon / stacked I/O wave layout
-- `G`: Cycle / pin featured GPU on `Overview` (`Esc` resets to Auto)
-- `n` / `d` / Click: Pin Network interface or Disk device wave on `Net/Disk` (`Esc` resets)
+- `G` / Click: Cycle / pin featured GPU on `Overview` (`Esc` or right-click resets to Auto)
+- `n` / `d` / Click: Pin Network interface or Disk device wave on `Net/Disk` (right-click or `Esc` resets)
+- Mouse: Click/wheel the tab bar or status bar hints/chips; click `Top Processes` rows/headers (`Overview`/`CPU`), double-click `GPU/NPU` or `Processes` rows to inspect, right-click to fold tree rows, and click Inspector `[Esc/i]` / `Environment` / `v reveal`
 - `?` / `h`: Toggle tab-aware help overlay
 - `q` / `Ctrl-C`: Quit
 
