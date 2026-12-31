@@ -2658,11 +2658,25 @@ fn handle_mouse(
                     let rows = build_display_rows(procs, gpus, &ui.proc_ui);
                     let clicked =
                         ui.proc_ui.scroll + (mouse.row - ui.proc_ui.table_area.y) as usize;
-                    if clicked >= rows.len() || !rows[clicked].has_children {
+                    if clicked >= rows.len() {
                         return redraw(false);
                     }
-                    ui.proc_ui.selected = clicked;
-                    ui.proc_ui.selected_pid = Some(rows[clicked].proc.pid);
+                    let target_idx = if rows[clicked].has_children {
+                        Some(clicked)
+                    } else {
+                        let ppid = rows[clicked].proc.ppid;
+                        if ppid != 0 && ppid != rows[clicked].proc.pid {
+                            rows.iter()
+                                .position(|r| r.proc.pid == ppid && r.has_children)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(target_idx) = target_idx else {
+                        return redraw(false);
+                    };
+                    ui.proc_ui.selected = target_idx;
+                    ui.proc_ui.selected_pid = Some(rows[target_idx].proc.pid);
                     if let Some((pid, collapsed)) =
                         toggle_collapse_selected(procs, gpus, &mut ui.proc_ui)
                     {
@@ -4592,12 +4606,15 @@ mod tests {
                 )
             };
 
-        // Right-clicking a leaf row does not mutate selection or request a redraw.
-        ui.proc_ui.selected = 0;
-        ui.proc_ui.selected_pid = Some(100);
-        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 6, t0).redraw);
+        // Right-clicking a child leaf folds its visible parent branch (100), then expands back.
+        ui.proc_ui.selected = 1;
+        ui.proc_ui.selected_pid = Some(101);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 6, t0).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
         assert_eq!(ui.proc_ui.selected, 0);
         assert_eq!(ui.proc_ui.selected_pid, Some(100));
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 5, t0).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
 
         // Right-click collapses and expands parent row in tree view.
         assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 5, t0).redraw);
@@ -4850,5 +4867,98 @@ mod tests {
         assert!(ui.proc_ui.inspector_filter.is_empty());
         assert!(!ui.proc_ui.inspector_filter_active);
         assert!(paused);
+    }
+
+    #[test]
+    fn tree_right_click_folds_sub_branches_and_leaf_parents() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut root = mk_proc_fixture(1, "root", 80.0);
+        root.ppid = 0;
+        let mut branch = mk_proc_fixture(100, "branch", 40.0);
+        branch.ppid = 1;
+        let mut leaf = mk_proc_fixture(101, "leaf", 10.0);
+        leaf.ppid = 100;
+        let mut orphan = mk_proc_fixture(200, "orphan", 5.0);
+        orphan.ppid = 0;
+        let state = test_state_with_procs(vec![root, branch, leaf, orphan]);
+
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.tree_view = true;
+        ui.proc_ui.table_area = Rect::new(0, 5, 120, 10);
+        // Display rows order (CPU desc): 0=root(1), 1=branch(100), 2=leaf(101), 3=orphan(200)
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let t0 = Instant::now();
+
+        let mut rclick = |ui: &mut UiState, row: u16| {
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Right),
+                    column: 12,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                t0,
+            )
+        };
+
+        // Right-clicking childless orphan root (row 8) is a no-op without mutating selection.
+        ui.proc_ui.selected = 0;
+        ui.proc_ui.selected_pid = Some(1);
+        assert!(!rclick(&mut ui, 8).redraw);
+        assert_eq!(ui.proc_ui.selected, 0);
+        assert_eq!(ui.proc_ui.selected_pid, Some(1));
+
+        // Right-clicking sub-branch parent (row 6, PID 100) collapses only PID 100, then expands.
+        assert!(rclick(&mut ui, 6).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        assert!(!ui.proc_ui.collapsed_pids.contains(&1));
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Collapsed PID 100")
+        );
+        assert!(rclick(&mut ui, 6).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Expanded PID 100")
+        );
+
+        // Right-clicking leaf under sub-branch (row 7, PID 101) folds its parent branch (PID 100).
+        ui.proc_ui.selected = 2;
+        ui.proc_ui.selected_pid = Some(101);
+        assert!(rclick(&mut ui, 7).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        assert!(!ui.proc_ui.collapsed_pids.contains(&1));
+        assert_eq!(ui.proc_ui.selected, 1);
+        assert_eq!(ui.proc_ui.selected_pid, Some(100));
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Collapsed PID 100")
+        );
+        assert!(rclick(&mut ui, 6).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+
+        // Right-clicking root (row 5, PID 1) collapses and re-expands root.
+        assert!(rclick(&mut ui, 5).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&1));
+        assert!(rclick(&mut ui, 5).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
     }
 }

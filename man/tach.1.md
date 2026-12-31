@@ -164,7 +164,7 @@ Right-click `Net` / `Disk` wave header (Overview)
 : Toggle between process tree view and flat table view.
 
 `z`, `Z`
-: In unfiltered process tree view, `z` (or right-clicking a parent row) collapses or expands the selected parent row's subtree (showing `▸ ... [+N]`), and `Z` toggles collapsing or expanding all parent subtrees.
+: In unfiltered process tree view, `z` (or right-clicking a branch or child row; leaves fold their parent) collapses or expands the selected parent row's subtree (showing `▸ ... [+N]`), and `Z` toggles collapsing or expanding all parent subtrees.
 
 `s` / `>` (`S` / `<`), `Left` / `Right`
 : Cycle sort column forward or backward across all table columns (`PID`, `USER`, `S`, `CPU%`, `GPU%`, `MEM%`/`RSS`, `IO/s`, `UP`, `COMMAND`). `GPU%` appears automatically at terminal widths `>= 96` when GPU processes are reported (or when selected with `g`). Click any column header to sort directly; `s`/`S`/`<`/`>` also work while the Process Inspector is open.
