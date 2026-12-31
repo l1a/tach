@@ -20,10 +20,10 @@ use retch_sysinfo::{
 use crate::collector::{InspectedEnv, InspectedHistory};
 
 use crate::format::{
-    format_bytes, format_bytes_compact, format_cores_eq, format_count, format_cpu_time_ms,
-    format_duration, format_duration_compact, format_pct_col, format_rate_compact,
-    proc_cpu_cores_used, proc_cpu_total_pct, render_inline_sparkline, scale_proc_cpu_pct,
-    truncate_ellipsis,
+    format_bit_rate, format_bit_rate_compact, format_bytes, format_bytes_compact, format_cores_eq,
+    format_count, format_cpu_time_ms, format_duration, format_duration_compact, format_pct_col,
+    format_rate_compact, format_rtt_us, proc_cpu_cores_used, proc_cpu_total_pct,
+    render_inline_sparkline, scale_proc_cpu_pct, truncate_ellipsis,
 };
 use crate::ui::theme::{GradientRamp, Theme};
 use crate::ui::views::gpu::{
@@ -974,6 +974,7 @@ pub fn render(
         }
 
         let p = sel_row.proc;
+        let detail_resolved = detail_target == Some((p.pid, p.start_id));
         let active_detail = detail.filter(|d| {
             d.pid == p.pid
                 && d.start_id == p.start_id
@@ -989,6 +990,7 @@ pub fn render(
             logical_cores,
             irix_mode,
             active_detail,
+            detail_resolved,
             active_hist,
             env,
             env_target,
@@ -1418,6 +1420,7 @@ fn render_full_inspector(
     logical_cores: usize,
     irix_mode: bool,
     detail: Option<&ProcessDetail>,
+    detail_resolved: bool,
     hist: Option<&InspectedHistory>,
     env: &InspectedEnv,
     env_target: Option<(u32, u64)>,
@@ -1467,7 +1470,8 @@ fn render_full_inspector(
     let memory = build_memory_card(p, detail, hist, theme);
     let io_card = build_io_card(p, detail, hist, theme);
     let gpu_card = build_gpu_card(p, gpus, theme);
-    let network_card = build_network_card(detail, &insp_query, full_w, theme);
+    let network_card =
+        build_network_card(detail, detail_resolved, hist, &insp_query, full_w, theme);
     let lineage_card = build_lineage_card(p, procs, full_w, logical_cores, irix_mode, theme);
     let paths_card = build_paths_card(p, detail, full_w, theme);
     let env_card = build_env_card(p, detail, env, env_target, &insp_query, ui, full_w, theme);
@@ -1573,27 +1577,36 @@ fn render_full_inspector(
         p.pid,
         truncate_ellipsis(&p.name, 20)
     );
-    if let Some(badge) = format_scroll_badge(ui.inspector_scroll, visible, total) {
-        draw_section_header_full(
-            buf,
-            header_area,
-            &title,
-            &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
-            &[(&badge, theme.accent), ("  [Esc/i]", theme.fg_dim)],
-            theme.accent,
-            theme,
-        );
-    } else {
-        draw_section_header_full(
-            buf,
-            header_area,
-            &title,
-            &[(&state_str, state_color), (&meta_str, theme.fg_muted)],
-            &[("[Esc/i]", theme.fg_dim)],
-            theme.accent,
-            theme,
-        );
+    let badge = format_scroll_badge(ui.inspector_scroll, visible, total);
+    let right_spans_vec: Vec<(&str, Color)> = match badge.as_deref() {
+        Some(b) => vec![(b, theme.accent), ("  [Esc/i]", theme.fg_dim)],
+        None => vec![("[Esc/i]", theme.fg_dim)],
+    };
+    let net_header = build_inspector_net_header(detail, detail_resolved, hist, theme);
+    let title_w = 2 + title.chars().count();
+    let base_metrics_w = state_str.chars().count() + meta_str.chars().count();
+    let net_w: usize = net_header.iter().map(|(s, _)| s.chars().count()).sum();
+    let right_w: usize = right_spans_vec.iter().map(|(s, _)| s.chars().count()).sum();
+    let mut header_metrics = vec![
+        (state_str.as_str(), state_color),
+        (meta_str.as_str(), theme.fg_muted),
+    ];
+    if !net_header.is_empty()
+        && title_w + 2 + base_metrics_w + net_w + 2 + right_w <= usize::from(header_area.width)
+    {
+        for (txt, col) in &net_header {
+            header_metrics.push((txt.as_str(), *col));
+        }
     }
+    draw_section_header_full(
+        buf,
+        header_area,
+        &title,
+        &header_metrics,
+        &right_spans_vec,
+        theme.accent,
+        theme,
+    );
 
     if let Some(fa) = filter_area {
         let prompt = if ui.inspector_filter_active {
@@ -2356,8 +2369,77 @@ fn format_unix_socket_endpoint(sock: &ProcessUnixSocket) -> String {
     }
 }
 
+fn build_inspector_net_header(
+    detail: Option<&ProcessDetail>,
+    detail_resolved: bool,
+    hist: Option<&InspectedHistory>,
+    theme: &Theme,
+) -> Vec<(String, Color)> {
+    let Some(d) = detail else {
+        return if detail_resolved {
+            vec![("  net unavailable".to_string(), theme.fg_dim)]
+        } else {
+            Vec::new()
+        };
+    };
+    let mut tcp_count = 0usize;
+    let mut udp_count = 0usize;
+    for s in &d.sockets {
+        if matches!(s.protocol, SocketProtocol::Udp | SocketProtocol::Udp6) {
+            udp_count += 1;
+        } else {
+            tcp_count += 1;
+        }
+    }
+    let unix_named = d
+        .unix_socket_entries
+        .iter()
+        .fold(0u32, |acc, e| acc.saturating_add(e.count));
+    let unix_total = d
+        .unix_sockets
+        .filter(|&n| n > 0)
+        .map(|t| t.max(unix_named))
+        .or_else(|| (unix_named > 0).then_some(unix_named))
+        .unwrap_or(0);
+
+    let mut parts = Vec::new();
+    if tcp_count > 0 {
+        parts.push(format!("{tcp_count} TCP"));
+    }
+    if udp_count > 0 {
+        parts.push(format!("{udp_count} UDP"));
+    }
+    if unix_total > 0 {
+        parts.push(format!("{unix_total} Unix"));
+    }
+    if parts.is_empty() {
+        return match d.sockets_readable {
+            Some(false) => vec![("  net restricted".to_string(), theme.fg_dim)],
+            Some(true) => vec![("  net 0 sock".to_string(), theme.fg_dim)],
+            None => Vec::new(),
+        };
+    }
+    if let Some(h) = hist
+        && (h.net_tx_bytes_per_sec.is_some() || h.net_rx_bytes_per_sec.is_some())
+    {
+        let tx = h.net_tx_bytes_per_sec.unwrap_or(0.0).max(0.0);
+        let rx = h.net_rx_bytes_per_sec.unwrap_or(0.0).max(0.0);
+        if tx + rx > 0.0 {
+            return vec![
+                ("  net ".to_string(), theme.fg_dim),
+                (format!("↑{}", format_bit_rate_compact(tx)), theme.net_tx),
+                (" ".to_string(), theme.fg_dim),
+                (format!("↓{}", format_bit_rate_compact(rx)), theme.net_rx),
+            ];
+        }
+    }
+    vec![(format!("  net {}", parts.join(" · ")), theme.fg_muted)]
+}
+
 fn build_network_card(
     detail: Option<&ProcessDetail>,
+    detail_resolved: bool,
+    hist: Option<&InspectedHistory>,
     query: &str,
     full_w: usize,
     theme: &Theme,
@@ -2365,23 +2447,53 @@ fn build_network_card(
     const MAX_IP_SOCKET_ROWS: usize = 32;
     const MAX_UNIX_SOCKET_ROWS: usize = 24;
 
-    let sockets = detail.map(|d| d.sockets.as_slice()).unwrap_or(&[]);
-    let unix_entries = detail
-        .map(|d| d.unix_socket_entries.as_slice())
-        .unwrap_or(&[]);
+    let dim = Style::default().fg(theme.fg_dim);
+    let Some(d) = detail else {
+        return if detail_resolved {
+            vec![
+                InspRow::HeadingWithMeta("Network & Sockets", "(unavailable)".to_string()),
+                InspRow::Text {
+                    text: "  Socket telemetry unavailable (insufficient permissions or process exited)."
+                        .to_string(),
+                    style: dim,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+    };
+
+    let sockets = d.sockets.as_slice();
+    let unix_entries = d.unix_socket_entries.as_slice();
     let unix_named = unix_entries
         .iter()
         .fold(0u32, |acc, e| acc.saturating_add(e.count));
-    let unix_total = detail
-        .and_then(|d| d.unix_sockets)
+    let unix_total = d
+        .unix_sockets
         .filter(|&n| n > 0)
         .map(|t| t.max(unix_named))
         .or_else(|| (unix_named > 0).then_some(unix_named));
     if sockets.is_empty() && unix_entries.is_empty() && unix_total.is_none() {
-        return Vec::new();
+        return match d.sockets_readable {
+            Some(false) => vec![
+                InspRow::HeadingWithMeta("Network & Sockets", "(restricted)".to_string()),
+                InspRow::Text {
+                    text: "  Open sockets unreadable (insufficient permissions for this process)."
+                        .to_string(),
+                    style: dim,
+                },
+            ],
+            Some(true) => vec![
+                InspRow::HeadingWithMeta("Network & Sockets", "(0 open)".to_string()),
+                InspRow::Text {
+                    text: "  No open IP or Unix sockets.".to_string(),
+                    style: dim,
+                },
+            ],
+            None => Vec::new(),
+        };
     }
 
-    let dim = Style::default().fg(theme.fg_dim);
     if sockets.is_empty()
         && unix_entries.is_empty()
         && let Some(u) = unix_total
@@ -2450,6 +2562,15 @@ fn build_network_card(
     let mut tcp_estab = 0usize;
     let mut tcp_other = 0usize;
     let mut udp_count = 0usize;
+    let mut has_tcp_totals = false;
+    let mut tx_total = 0u64;
+    let mut rx_total = 0u64;
+    let mut min_rtt: Option<u32> = None;
+    let mut max_rtt: Option<u32> = None;
+    let mut total_retrans = 0u64;
+    let mut total_rx_q = 0u64;
+    let mut total_tx_q = 0u64;
+
     for s in sockets {
         if matches!(s.protocol, SocketProtocol::Udp | SocketProtocol::Udp6) {
             udp_count += 1;
@@ -2459,8 +2580,27 @@ fn build_network_card(
                 SocketState::Established => tcp_estab += 1,
                 _ => tcp_other += 1,
             }
+            if s.bytes_sent.is_some() || s.bytes_received.is_some() {
+                has_tcp_totals = true;
+                tx_total = tx_total.saturating_add(s.bytes_sent.unwrap_or(0));
+                rx_total = rx_total.saturating_add(s.bytes_received.unwrap_or(0));
+            }
+            if let Some(rtt) = s.rtt_us {
+                min_rtt = Some(min_rtt.map_or(rtt, |m| m.min(rtt)));
+                max_rtt = Some(max_rtt.map_or(rtt, |m| m.max(rtt)));
+            }
+            if let Some(r) = s.retransmits {
+                total_retrans = total_retrans.saturating_add(u64::from(r));
+            }
+        }
+        if let Some(rq) = s.recv_queue_bytes {
+            total_rx_q = total_rx_q.saturating_add(u64::from(rq));
+        }
+        if let Some(tq) = s.send_queue_bytes {
+            total_tx_q = total_tx_q.saturating_add(u64::from(tq));
         }
     }
+
     let mut summary_parts = Vec::new();
     if tcp_listen > 0 {
         summary_parts.push(format!("{tcp_listen} listening"));
@@ -2485,6 +2625,121 @@ fn build_network_card(
         rows.push(kv_row("Summary", summary_parts.join(" · ")));
     }
 
+    let tx_style = Style::default().fg(theme.net_tx);
+    let rx_style = Style::default().fg(theme.net_rx);
+    let fg = Style::default().fg(theme.fg);
+    let muted = Style::default().fg(theme.fg_muted);
+    let warn = Style::default().fg(theme.warn);
+
+    if let Some(h) = hist
+        && (h.net_tx_bytes_per_sec.is_some() || h.net_rx_bytes_per_sec.is_some())
+    {
+        let tx_bps = h.net_tx_bytes_per_sec.unwrap_or(0.0).max(0.0);
+        let rx_bps = h.net_rx_bytes_per_sec.unwrap_or(0.0).max(0.0);
+        rows.push(InspRow::Spans(vec![
+            (format!("  {:<w$} ", "TCP Rate", w = INSP_LABEL_W), dim),
+            (format!("TX {}", format_bit_rate(tx_bps)), tx_style),
+            ("  ".to_string(), dim),
+            (format!("RX {}", format_bit_rate(rx_bps)), rx_style),
+        ]));
+    }
+    if let Some(h) = hist
+        && h.net_bytes_per_sec.len() >= 2
+    {
+        let samples = h.net_bytes_per_sec.to_vec();
+        let peak = h.net_bytes_per_sec.max();
+        rows.push(build_trend_row(
+            "Trend",
+            &samples,
+            0.0,
+            peak.max(125.0),
+            theme.net_rx,
+            format!("pk {}", format_bit_rate_compact(peak)),
+            theme,
+        ));
+    }
+    if has_tcp_totals {
+        rows.push(InspRow::Spans(vec![
+            (format!("  {:<w$} ", "TCP Totals", w = INSP_LABEL_W), dim),
+            (format!("TX {}", format_bytes(tx_total)), tx_style),
+            ("  ".to_string(), dim),
+            (format!("RX {}", format_bytes(rx_total)), rx_style),
+        ]));
+    }
+    if let (Some(min_r), Some(max_r)) = (min_rtt, max_rtt) {
+        let rtt_text = if min_r == max_r {
+            format!("RTT {}", format_rtt_us(min_r))
+        } else {
+            format!("RTT {}–{}", format_rtt_us(min_r), format_rtt_us(max_r))
+        };
+        let rtt_color = if max_r >= 300_000 {
+            theme.crit
+        } else if max_r >= 100_000 {
+            theme.warn
+        } else {
+            theme.fg
+        };
+        let mut spans = vec![
+            (format!("  {:<w$} ", "TCP Health", w = INSP_LABEL_W), dim),
+            (rtt_text, Style::default().fg(rtt_color)),
+        ];
+        if total_retrans > 0 {
+            spans.push((" · ".to_string(), dim));
+            spans.push((format!("{total_retrans} retrans"), warn));
+        }
+        if total_rx_q > 0 || total_tx_q > 0 {
+            let q_style = if total_rx_q >= 65_536 || total_tx_q >= 65_536 {
+                warn
+            } else {
+                muted
+            };
+            spans.push((" · ".to_string(), dim));
+            spans.push((
+                format!(
+                    "Q RX {} TX {}",
+                    format_bytes_compact(total_rx_q),
+                    format_bytes_compact(total_tx_q)
+                ),
+                q_style,
+            ));
+        }
+        rows.push(InspRow::Spans(spans));
+    } else if total_retrans > 0 {
+        let mut spans = vec![
+            (format!("  {:<w$} ", "TCP Health", w = INSP_LABEL_W), dim),
+            (format!("{total_retrans} retrans"), warn),
+        ];
+        if total_rx_q > 0 || total_tx_q > 0 {
+            let q_style = if total_rx_q >= 65_536 || total_tx_q >= 65_536 {
+                warn
+            } else {
+                muted
+            };
+            spans.push((" · ".to_string(), dim));
+            spans.push((
+                format!(
+                    "Q RX {} TX {}",
+                    format_bytes_compact(total_rx_q),
+                    format_bytes_compact(total_tx_q)
+                ),
+                q_style,
+            ));
+        }
+        rows.push(InspRow::Spans(spans));
+    } else if total_rx_q > 0 || total_tx_q > 0 {
+        rows.push(InspRow::Spans(vec![
+            (format!("  {:<w$} ", "Queues", w = INSP_LABEL_W), dim),
+            (
+                format!(
+                    "RX {}  TX {}",
+                    format_bytes(total_rx_q),
+                    format_bytes(total_tx_q)
+                ),
+                muted,
+            ),
+        ]));
+    }
+
     if filtered_ip.is_empty() && filtered_unix.is_empty() {
         rows.push(InspRow::Text {
             text: format!("  No sockets matching \"{query}\"."),
@@ -2494,7 +2749,6 @@ fn build_network_card(
     }
 
     let endpoint_w = full_w.saturating_sub(21);
-    let fg = Style::default().fg(theme.fg);
     let tcp_style = Style::default()
         .fg(theme.net_rx)
         .add_modifier(Modifier::BOLD);
@@ -2517,14 +2771,72 @@ fn build_network_card(
             }
             _ => local,
         };
-        rows.push(InspRow::Spans(vec![
+
+        let mut suffix_spans: Vec<(String, Style)> = Vec::new();
+        if sock.state != SocketState::Listen {
+            let has_io = sock.bytes_sent.is_some() || sock.bytes_received.is_some();
+            if has_io {
+                suffix_spans.push(("  ".to_string(), dim));
+                suffix_spans.push((
+                    format!("↑{}", format_bytes_compact(sock.bytes_sent.unwrap_or(0))),
+                    tx_style,
+                ));
+                suffix_spans.push((" ".to_string(), dim));
+                suffix_spans.push((
+                    format!(
+                        "↓{}",
+                        format_bytes_compact(sock.bytes_received.unwrap_or(0))
+                    ),
+                    rx_style,
+                ));
+                if let Some(rtt) = sock.rtt_us {
+                    let rtt_style = if rtt >= 300_000 {
+                        Style::default().fg(theme.crit)
+                    } else if rtt >= 100_000 {
+                        warn
+                    } else {
+                        muted
+                    };
+                    suffix_spans.push((format!(" {}", format_rtt_us(rtt)), rtt_style));
+                }
+                if let Some(retrans) = sock.retransmits.filter(|&r| r > 0) {
+                    suffix_spans.push((format!(" r{retrans}"), warn));
+                }
+            } else {
+                let rq = sock.recv_queue_bytes.unwrap_or(0);
+                let tq = sock.send_queue_bytes.unwrap_or(0);
+                if rq > 0 || tq > 0 {
+                    suffix_spans.push((
+                        format!(
+                            "  Q {}/{}",
+                            format_bytes_compact(u64::from(rq)),
+                            format_bytes_compact(u64::from(tq))
+                        ),
+                        muted,
+                    ));
+                }
+            }
+        }
+        let suffix_w: usize = suffix_spans.iter().map(|(s, _)| display_width(s)).sum();
+        let show_suffix = suffix_w > 0 && endpoint_w >= suffix_w + 24;
+        let ep_avail = if show_suffix {
+            endpoint_w - suffix_w
+        } else {
+            endpoint_w
+        };
+
+        let mut spans = vec![
             ("  ".to_string(), dim),
             (proto_lbl.to_string(), proto_style),
             ("  ".to_string(), dim),
             (format!("{state_lbl:<11}"), Style::default().fg(state_color)),
             ("  ".to_string(), dim),
-            (truncate_ellipsis(&endpoint, endpoint_w), fg),
-        ]));
+            (truncate_display_width(&endpoint, ep_avail), fg),
+        ];
+        if show_suffix {
+            spans.extend(suffix_spans);
+        }
+        rows.push(InspRow::Spans(spans));
     }
     if filtered_ip.len() > MAX_IP_SOCKET_ROWS {
         let more_label = if filtered_unix.is_empty() {
@@ -4378,12 +4690,12 @@ mod tests {
         );
 
         // Socket filtering.
-        let sock_rows = build_network_card(Some(&detail), "8080", 80, &theme);
+        let sock_rows = build_network_card(Some(&detail), true, None, "8080", 80, &theme);
         assert!(matches!(
             &sock_rows[0],
             InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(1/2 shown)"
         ));
-        let sock_empty = build_network_card(Some(&detail), "no-such-port", 80, &theme);
+        let sock_empty = build_network_card(Some(&detail), true, None, "no-such-port", 80, &theme);
         assert!(sock_empty.iter().any(|r| matches!(
             r,
             InspRow::Text { text, .. } if text.contains("No sockets matching")
@@ -4528,7 +4840,7 @@ mod tests {
         ]))
         .expect("ProcessUnixSocket fixture");
 
-        let rows = build_network_card(Some(&detail), "", 90, &theme);
+        let rows = build_network_card(Some(&detail), true, None, "", 90, &theme);
         let texts: Vec<String> = rows.iter().map(row_text).collect();
         assert!(
             texts
@@ -4562,7 +4874,7 @@ mod tests {
         );
 
         // Multiplicity suffix `(×4)` stays intact and within `full_w` on narrow and wide-char paths.
-        let narrow = build_network_card(Some(&detail), "bus", 34, &theme);
+        let narrow = build_network_card(Some(&detail), true, None, "bus", 34, &theme);
         let narrow_texts: Vec<String> = narrow.iter().map(row_text).collect();
         let bus_row = narrow_texts
             .iter()
@@ -4584,7 +4896,7 @@ mod tests {
             }
         ]))
         .expect("ProcessUnixSocket fixture");
-        let wide_rows = build_network_card(Some(&wide_detail), "", 50, &theme);
+        let wide_rows = build_network_card(Some(&wide_detail), true, None, "", 50, &theme);
         let wide_texts: Vec<String> = wide_rows.iter().map(row_text).collect();
         let wide_row = wide_texts
             .iter()
@@ -4597,22 +4909,22 @@ mod tests {
         );
 
         // Filtering covers "unix", path, peer_path, and state with exact shown/total counts.
-        let q_unix = build_network_card(Some(&detail), "unix", 90, &theme);
+        let q_unix = build_network_card(Some(&detail), true, None, "unix", 90, &theme);
         assert!(matches!(
             &q_unix[0],
             InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(5/6 shown)"
         ));
-        let q_wayland = build_network_card(Some(&detail), "wayland", 90, &theme);
+        let q_wayland = build_network_card(Some(&detail), true, None, "wayland", 90, &theme);
         assert!(matches!(
             &q_wayland[0],
             InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(1/6 shown)"
         ));
-        let q_pipewire = build_network_card(Some(&detail), "pipewire", 90, &theme);
+        let q_pipewire = build_network_card(Some(&detail), true, None, "pipewire", 90, &theme);
         assert!(matches!(
             &q_pipewire[0],
             InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(1/6 shown)"
         ));
-        let q_listen = build_network_card(Some(&detail), "listen", 90, &theme);
+        let q_listen = build_network_card(Some(&detail), true, None, "listen", 90, &theme);
         assert!(matches!(
             &q_listen[0],
             InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(3/6 shown)"
@@ -4630,7 +4942,7 @@ mod tests {
             }
         ]))
         .expect("ProcessUnixSocket fixture");
-        let u_rows = build_network_card(Some(&unix_only), "", 80, &theme);
+        let u_rows = build_network_card(Some(&unix_only), true, None, "", 80, &theme);
         let u_texts: Vec<String> = u_rows.iter().map(row_text).collect();
         assert!(u_texts.iter().any(|t| t == "Summary: 3 Unix (1 named)"));
         assert!(
@@ -4638,7 +4950,7 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("UNIX") && t.contains("wayland-0"))
         );
-        let u_filtered = build_network_card(Some(&unix_only), "missing", 80, &theme);
+        let u_filtered = build_network_card(Some(&unix_only), true, None, "missing", 80, &theme);
         assert!(matches!(
             &u_filtered[0],
             InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(0/1 shown)"
@@ -4659,7 +4971,7 @@ mod tests {
             })
             .collect();
         capped.unix_sockets = Some(27);
-        let cap_rows = build_network_card(Some(&capped), "", 80, &theme);
+        let cap_rows = build_network_card(Some(&capped), true, None, "", 80, &theme);
         let cap_texts: Vec<String> = cap_rows.iter().map(row_text).collect();
         assert!(
             cap_texts
@@ -4696,7 +5008,7 @@ mod tests {
             ]))
             .expect("ProcessUnixSocket fixture");
             let full_w = 38usize;
-            let u_rows = build_network_card(Some(&uni_detail), "", full_w, &theme);
+            let u_rows = build_network_card(Some(&uni_detail), true, None, "", full_w, &theme);
             let row = u_rows
                 .iter()
                 .find(|r| matches!(r, InspRow::Spans(_)) && row_text(r).contains("UNIX"))
@@ -4809,5 +5121,247 @@ mod tests {
             r,
             InspRow::Text { text, .. } if text.contains("rustc") && text.contains("96.0%")
         )));
+    }
+
+    #[test]
+    fn inspector_network_card_renders_diag_metrics_header_and_empty_states() {
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let row_text = |r: &InspRow| -> String {
+            match r {
+                InspRow::Heading(h) => (*h).to_string(),
+                InspRow::HeadingWithMeta(h, m) => format!("{h} {m}"),
+                InspRow::Kv { label, value, .. } => format!("{label}: {value}"),
+                InspRow::Text { text, .. } => text.clone(),
+                InspRow::Spans(spans) => spans.iter().map(|(s, _)| s.as_str()).collect(),
+                InspRow::TrendKv {
+                    label, peak_text, ..
+                } => format!("{label}: {peak_text}"),
+                _ => String::new(),
+            }
+        };
+
+        // Unavailable detail once resolved vs loading (unresolved).
+        assert!(build_network_card(None, false, None, "", 90, &theme).is_empty());
+        let unavail = build_network_card(None, true, None, "", 90, &theme);
+        assert!(matches!(
+            &unavail[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(unavailable)"
+        ));
+
+        // Restricted vs 0 open vs legacy None readability.
+        let mut restricted = ProcessDetail::default();
+        restricted.sockets_readable = Some(false);
+        let r_rows = build_network_card(Some(&restricted), true, None, "", 90, &theme);
+        assert!(matches!(
+            &r_rows[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(restricted)"
+        ));
+
+        let mut zero_open = ProcessDetail::default();
+        zero_open.sockets_readable = Some(true);
+        let z_rows = build_network_card(Some(&zero_open), true, None, "", 90, &theme);
+        assert!(matches!(
+            &z_rows[0],
+            InspRow::HeadingWithMeta("Network & Sockets", meta) if meta == "(0 open)"
+        ));
+
+        let legacy_empty = ProcessDetail::default();
+        assert!(build_network_card(Some(&legacy_empty), true, None, "", 90, &theme).is_empty());
+
+        // Live TCP diag metrics, rate, trend, totals, health, and width-adaptive inline suffixes.
+        let mut detail = ProcessDetail::default();
+        detail.pid = 700;
+        detail.start_id = 7000;
+        detail.sockets_readable = Some(true);
+        detail.sockets = serde_json::from_value(serde_json::json!([
+            {
+                "protocol": "Tcp",
+                "local_addr": "10.0.0.2",
+                "local_port": 51000,
+                "remote_addr": "10.0.0.1",
+                "remote_port": 443,
+                "state": "Established",
+                "bytes_sent": 1024,
+                "bytes_received": 4096,
+                "rtt_us": 8500,
+                "retransmits": 2,
+                "recv_queue_bytes": 16,
+                "send_queue_bytes": 32
+            },
+            {
+                "protocol": "Tcp",
+                "local_addr": "10.0.0.2",
+                "local_port": 51001,
+                "remote_addr": "10.0.0.9",
+                "remote_port": 443,
+                "state": "Established",
+                "bytes_sent": 2048,
+                "bytes_received": 8192,
+                "rtt_us": 120000,
+                "retransmits": 0,
+                "recv_queue_bytes": 0,
+                "send_queue_bytes": 0
+            }
+        ]))
+        .expect("ProcessSocket fixture");
+
+        let t0 = Instant::now();
+        let mut hist = InspectedHistory::new();
+        hist.reset(Some((700, 7000)));
+        hist.push_detail(&detail, t0);
+        let mut detail2 = detail.clone();
+        detail2.sockets = serde_json::from_value(serde_json::json!([
+            {
+                "protocol": "Tcp",
+                "local_addr": "10.0.0.2",
+                "local_port": 51000,
+                "remote_addr": "10.0.0.1",
+                "remote_port": 443,
+                "state": "Established",
+                "bytes_sent": 2024,
+                "bytes_received": 6096,
+                "rtt_us": 8500,
+                "retransmits": 2,
+                "recv_queue_bytes": 16,
+                "send_queue_bytes": 32
+            },
+            {
+                "protocol": "Tcp",
+                "local_addr": "10.0.0.2",
+                "local_port": 51001,
+                "remote_addr": "10.0.0.9",
+                "remote_port": 443,
+                "state": "Established",
+                "bytes_sent": 2048,
+                "bytes_received": 8192,
+                "rtt_us": 120000,
+                "retransmits": 0,
+                "recv_queue_bytes": 0,
+                "send_queue_bytes": 0
+            }
+        ]))
+        .expect("ProcessSocket fixture");
+        hist.push_detail(&detail2, t0 + std::time::Duration::from_secs(1));
+        hist.push_detail(&detail2, t0 + std::time::Duration::from_secs(2));
+
+        let wide_rows = build_network_card(Some(&detail2), true, Some(&hist), "", 110, &theme);
+        let wide_texts: Vec<String> = wide_rows.iter().map(row_text).collect();
+        assert!(
+            wide_texts
+                .iter()
+                .any(|t| t.contains("TCP Rate") && t.contains("TX ") && t.contains("RX ")),
+            "missing TCP Rate row: {wide_texts:?}"
+        );
+        assert!(
+            wide_texts
+                .iter()
+                .any(|t| t.starts_with("Trend:") && t.contains("pk ")),
+            "missing Trend row: {wide_texts:?}"
+        );
+        assert!(
+            wide_texts
+                .iter()
+                .any(|t| t.contains("TCP Totals") && t.contains("TX ") && t.contains("RX ")),
+            "missing TCP Totals row: {wide_texts:?}"
+        );
+        assert!(
+            wide_texts.iter().any(|t| t.contains("TCP Health")
+                && t.contains("RTT 8.5ms–120ms")
+                && t.contains("2 retrans")
+                && t.contains("Q RX 16B TX 32B")),
+            "missing TCP Health row: {wide_texts:?}"
+        );
+        assert!(
+            wide_texts.iter().any(|t| t.contains("↑")
+                && t.contains("↓")
+                && t.contains("8.5ms")
+                && t.contains("r2")),
+            "missing inline socket metrics: {wide_texts:?}"
+        );
+        for t in &wide_texts {
+            assert!(
+                display_width(t) <= 110,
+                "wide row exceeded 110 cols ({}): {t:?}",
+                display_width(t)
+            );
+        }
+
+        // Narrow width drops inline suffix cleanly while preserving endpoint.
+        let narrow_rows = build_network_card(Some(&detail2), true, Some(&hist), "", 60, &theme);
+        let narrow_texts: Vec<String> = narrow_rows.iter().map(row_text).collect();
+        assert!(
+            narrow_texts
+                .iter()
+                .any(|t| t.contains("10.0.0.2:51000") && !t.contains(" r2")),
+            "expected narrow width to omit inline suffix: {narrow_texts:?}"
+        );
+
+        // Queue-only fallback when no RTT/retransmits exist.
+        let mut q_only = ProcessDetail::default();
+        q_only.sockets_readable = Some(true);
+        q_only.sockets = serde_json::from_value(serde_json::json!([
+            {
+                "protocol": "Udp",
+                "local_addr": "127.0.0.1",
+                "local_port": 5353,
+                "remote_addr": null,
+                "remote_port": null,
+                "state": "Bound",
+                "recv_queue_bytes": 128,
+                "send_queue_bytes": 64
+            }
+        ]))
+        .expect("ProcessSocket fixture");
+        let q_texts: Vec<String> = build_network_card(Some(&q_only), true, None, "", 90, &theme)
+            .iter()
+            .map(row_text)
+            .collect();
+        assert!(
+            q_texts
+                .iter()
+                .any(|t| t.contains("Queues") && t.contains("RX 128 B") && t.contains("TX 64 B")),
+            "missing Queues fallback row: {q_texts:?}"
+        );
+        assert!(
+            q_texts.iter().any(|t| t.contains("Q 128B/64B")),
+            "missing inline Q suffix: {q_texts:?}"
+        );
+
+        // Above-the-fold Inspector header summary helper (stale positive rates never mask empty/error states).
+        let mut stale_hist = InspectedHistory::new();
+        stale_hist.net_tx_bytes_per_sec = Some(1024.0);
+        stale_hist.net_rx_bytes_per_sec = Some(2048.0);
+        let hdr_active: String =
+            build_inspector_net_header(Some(&detail2), true, Some(&hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+        assert!(hdr_active.contains("net ") && hdr_active.contains("TCP"));
+        let hdr_live: String =
+            build_inspector_net_header(Some(&detail2), true, Some(&stale_hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+        assert!(
+            hdr_live.contains("net ↑") && hdr_live.contains("↓"),
+            "expected live header rate when sockets exist: {hdr_live:?}"
+        );
+        let hdr_rest: String =
+            build_inspector_net_header(Some(&restricted), true, Some(&stale_hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+        assert_eq!(hdr_rest, "  net restricted");
+        let hdr_unavail: String = build_inspector_net_header(None, true, Some(&stale_hist), &theme)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(hdr_unavail, "  net unavailable");
+        let hdr_zero: String =
+            build_inspector_net_header(Some(&zero_open), true, Some(&stale_hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+        assert_eq!(hdr_zero, "  net 0 sock");
     }
 }

@@ -148,6 +148,19 @@ pub fn format_count(n: u64) -> String {
     }
 }
 
+/// Formats a TCP round-trip time given in microseconds (`42µs`, `7.3ms`, `59ms`, `1.25s`).
+pub fn format_rtt_us(us: u32) -> String {
+    if us < 1_000 {
+        format!("{us}µs")
+    } else if us < 10_000 {
+        format!("{:.1}ms", f64::from(us) / 1_000.0)
+    } else if us < 1_000_000 {
+        format!("{:.0}ms", f64::from(us) / 1_000.0)
+    } else {
+        format!("{:.2}s", f64::from(us) / 1_000_000.0)
+    }
+}
+
 /// Formats a duration in seconds (`3d 04:12:05` or `04:12:05`).
 pub fn format_duration(secs: u64) -> String {
     let days = secs / 86_400;
@@ -651,5 +664,13 @@ mod tests {
         assert_eq!(format_pct_col(23.916), "23.9%");
         assert_eq!(format_pct_col(1200.0), "1200%");
         assert_eq!(format_pct_col(-1.0), "0.0%");
+    }
+
+    #[test]
+    fn format_rtt_us_scales_across_units() {
+        assert_eq!(format_rtt_us(42), "42µs");
+        assert_eq!(format_rtt_us(7_300), "7.3ms");
+        assert_eq!(format_rtt_us(59_000), "59ms");
+        assert_eq!(format_rtt_us(1_250_000), "1.25s");
     }
 }
