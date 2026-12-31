@@ -178,7 +178,13 @@ pub struct ProcessUiState {
     pub scroll_to_env: bool,
     pub last_env_target: Option<(u32, u64)>,
     pub signal_modal: Option<(u32, u64, String, usize)>, // (pid, start_id, name, signal_idx)
+    pub signal_modal_area: Rect,
+    pub signal_list_area: Rect,
     pub table_area: Rect,
+    pub filter_bar_area: Rect,
+    pub inspector_close_area: Rect,
+    pub inspector_env_header_row: Option<u16>,
+    pub inspector_env_reveal_range: Option<(u16, u16)>,
     pub header_row: u16,
     pub show_gpu_col: bool,
     pub has_gpu_procs: bool,
@@ -277,7 +283,13 @@ impl Default for ProcessUiState {
             scroll_to_env: false,
             last_env_target: None,
             signal_modal: None,
+            signal_modal_area: Rect::default(),
+            signal_list_area: Rect::default(),
             table_area: Rect::default(),
+            filter_bar_area: Rect::default(),
+            inspector_close_area: Rect::default(),
+            inspector_env_header_row: None,
+            inspector_env_reveal_range: None,
             header_row: 0,
             show_gpu_col: false,
             has_gpu_procs: false,
@@ -862,6 +874,12 @@ pub fn render(
     theme: &Theme,
 ) {
     if area.width < 20 || area.height < 5 {
+        ui.filter_bar_area = Rect::default();
+        ui.inspector_close_area = Rect::default();
+        ui.inspector_env_header_row = None;
+        ui.inspector_env_reveal_range = None;
+        ui.signal_modal_area = Rect::default();
+        ui.signal_list_area = Rect::default();
         return;
     }
     if !ui.collapsed_pids.is_empty() {
@@ -1001,12 +1019,20 @@ pub fn render(
         );
 
         if let Some((pid, _start_id, ref name, sig_idx)) = ui.signal_modal {
-            render_signal_modal(buf, area, pid, name, sig_idx, theme);
+            let (modal, list) = render_signal_modal(buf, area, pid, name, sig_idx, theme);
+            ui.signal_modal_area = modal;
+            ui.signal_list_area = list;
+        } else {
+            ui.signal_modal_area = Rect::default();
+            ui.signal_list_area = Rect::default();
         }
         return;
     }
 
     ui.inspector_area = Rect::default();
+    ui.inspector_close_area = Rect::default();
+    ui.inspector_env_header_row = None;
+    ui.inspector_env_reveal_range = None;
     let filter_h = u16::from(ui.filter_active || !ui.filter.is_empty());
 
     let chunks = Layout::default()
@@ -1054,6 +1080,11 @@ pub fn render(
         draw_section_header(buf, chunks[0], "Processes", &metric, theme.accent, theme);
     }
 
+    ui.filter_bar_area = if filter_h > 0 {
+        chunks[1]
+    } else {
+        Rect::default()
+    };
     if filter_h > 0 {
         let prompt = if ui.filter_active {
             format!(" / Filter: {}_", ui.filter)
@@ -1206,7 +1237,12 @@ pub fn render(
     }
 
     if let Some((pid, _start_id, ref name, sig_idx)) = ui.signal_modal {
-        render_signal_modal(buf, area, pid, name, sig_idx, theme);
+        let (modal, list) = render_signal_modal(buf, area, pid, name, sig_idx, theme);
+        ui.signal_modal_area = modal;
+        ui.signal_list_area = list;
+    } else {
+        ui.signal_modal_area = Rect::default();
+        ui.signal_list_area = Rect::default();
     }
 }
 
@@ -1431,6 +1467,10 @@ fn render_full_inspector(
 ) {
     if area.height < 2 || area.width < 20 {
         ui.inspector_area = Rect::default();
+        ui.filter_bar_area = Rect::default();
+        ui.inspector_close_area = Rect::default();
+        ui.inspector_env_header_row = None;
+        ui.inspector_env_reveal_range = None;
         return;
     }
     let insp_filter_h = u16::from(ui.inspector_filter_active || !ui.inspector_filter.is_empty());
@@ -1563,6 +1603,38 @@ fn render_full_inspector(
     }
     ui.inspector_scroll = ui.inspector_scroll.min(max_scroll);
     ui.inspector_area = body;
+    ui.filter_bar_area = filter_area.unwrap_or_default();
+    ui.inspector_env_header_row = None;
+    ui.inspector_env_reveal_range = None;
+    if let Some(env_idx) = env_start_line
+        && env_idx >= ui.inspector_scroll
+        && env_idx < ui.inspector_scroll + visible
+    {
+        let env_y = body.y + (env_idx - ui.inspector_scroll) as u16;
+        ui.inspector_env_header_row = Some(env_y);
+        if ui.show_env
+            && let LayoutLine::Single(InspRow::HeadingWithMeta(_, ref meta)) = lines[env_idx]
+        {
+            let needle = if meta.contains("v reveal") {
+                Some("v reveal")
+            } else if meta.contains("v mask") {
+                Some("v mask")
+            } else {
+                None
+            };
+            if let Some(token) = needle
+                && let Some(byte_off) = meta.find(token)
+            {
+                let char_off = meta[..byte_off].chars().count();
+                let meta_x = body.x + " ▸ Environment  ".chars().count() as u16;
+                let xs = meta_x.saturating_add(char_off as u16);
+                let xe = xs
+                    .saturating_add(token.chars().count() as u16)
+                    .min(body.x.saturating_add(full_w as u16));
+                ui.inspector_env_reveal_range = (xs < xe).then_some((xs, xe));
+            }
+        }
+    }
 
     let state_color = match p.state {
         ProcessState::Running => theme.good,
@@ -1598,6 +1670,11 @@ fn render_full_inspector(
             header_metrics.push((txt.as_str(), *col));
         }
     }
+    ui.inspector_close_area = if usize::from(header_area.width) >= title_w + 1 + right_w {
+        Rect::new(header_area.right().saturating_sub(7), header_area.y, 7, 1)
+    } else {
+        Rect::default()
+    };
     draw_section_header_full(
         buf,
         header_area,
@@ -3523,7 +3600,7 @@ fn render_signal_modal(
     name: &str,
     sig_idx: usize,
     theme: &Theme,
-) {
+) -> (Rect, Rect) {
     let w = area.width.min(54).max(30.min(area.width));
     let h = area
         .height
@@ -3548,6 +3625,12 @@ fn render_signal_modal(
     let inner = block.inner(modal);
     block.render(modal, buf);
 
+    let list_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        (SIGNALS.len() as u16).min(inner.height.saturating_sub(1)),
+    );
     for (idx, (_sig, label, desc)) in SIGNALS.iter().enumerate() {
         let ry = inner.y + idx as u16;
         if ry >= inner.bottom().saturating_sub(1) {
@@ -3591,6 +3674,7 @@ fn render_signal_modal(
             Style::default().fg(theme.fg_dim),
         );
     }
+    (modal, list_area)
 }
 
 /// Maps a clicked X column on the process header row to a [`SortColumn`].

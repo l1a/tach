@@ -1210,6 +1210,117 @@ pub(crate) fn active_animation_schedule(
     (bar_animating, wave_interval)
 }
 
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MouseOutcome {
+    redraw: bool,
+    quit: bool,
+}
+
+fn cycle_overview_gpu(ui: &mut UiState, state: &TelemetryState, now: Instant) -> bool {
+    let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+    if gpus.len() <= 1 {
+        return false;
+    }
+    match ui
+        .overview_gpu
+        .cycle_pin(gpus, &state.static_hw.gpus, ui.overview_gpu_pin.as_deref())
+    {
+        Some((idx, pin_token)) => {
+            ui.overview_gpu_pin = Some(pin_token);
+            ui.toast = Some((
+                format!("Overview GPU: [{idx}] {}", gpus[idx].name),
+                now + Duration::from_secs(2),
+            ));
+        }
+        None => {
+            ui.overview_gpu_pin = None;
+            ui.toast = Some((
+                "Overview GPU: Auto".to_string(),
+                now + Duration::from_secs(2),
+            ));
+        }
+    }
+    true
+}
+
+fn reset_overview_gpu_pin(ui: &mut UiState, now: Instant) -> bool {
+    if ui.overview_gpu_pin.is_none() {
+        return false;
+    }
+    ui.overview_gpu_pin = None;
+    ui.overview_gpu.reset_all();
+    ui.toast = Some((
+        "Overview GPU: Auto".to_string(),
+        now + Duration::from_secs(2),
+    ));
+    true
+}
+
+fn jump_to_process_inspector(
+    ui: &mut UiState,
+    collector: &CollectorHandle,
+    state: &TelemetryState,
+    pid: u32,
+) -> bool {
+    let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+    let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+    if !procs.iter().any(|p| p.pid == pid) {
+        return false;
+    }
+    switch_tab(ui, collector, 4);
+    ui.proc_ui.filter_active = false;
+    ui.proc_ui.reset_inspector_filter();
+    let visible = build_display_rows(procs, gpus, &ui.proc_ui)
+        .iter()
+        .any(|r| r.proc.pid == pid);
+    if !visible {
+        if !ui.proc_ui.filter.is_empty() {
+            ui.proc_ui.filter.clear();
+        }
+        expand_ancestors(pid, procs, &mut ui.proc_ui);
+    }
+    let Some(pos) = build_display_rows(procs, gpus, &ui.proc_ui)
+        .iter()
+        .position(|r| r.proc.pid == pid)
+    else {
+        return false;
+    };
+    ui.proc_ui.selected = pos;
+    ui.proc_ui.selected_pid = Some(pid);
+    ui.proc_ui.show_inspector = true;
+    ui.proc_ui.inspector_scroll = 0;
+    true
+}
+
+fn status_hitbox_key_code(key: &str) -> Option<KeyCode> {
+    match key {
+        "Esc/?/h/q" | "Esc/q" | "Esc" => Some(KeyCode::Esc),
+        "Esc/i" | "i" => Some(KeyCode::Char('i')),
+        "Enter" => Some(KeyCode::Enter),
+        "Backspace" => Some(KeyCode::Backspace),
+        "Space" | "PAUSED" => Some(KeyCode::Char(' ')),
+        "m" | "STACKED" => Some(KeyCode::Char('m')),
+        "G" => Some(KeyCode::Char('G')),
+        "I" | "IRIX" => Some(KeyCode::Char('I')),
+        "E" | "ECO" => Some(KeyCode::Char('E')),
+        "r" => Some(KeyCode::Char('r')),
+        "T" => Some(KeyCode::Char('T')),
+        "/" => Some(KeyCode::Char('/')),
+        "t" => Some(KeyCode::Char('t')),
+        "s/r" | "s/R" => Some(KeyCode::Char('s')),
+        "z/Z" => Some(KeyCode::Char('z')),
+        "e" => Some(KeyCode::Char('e')),
+        "v" => Some(KeyCode::Char('v')),
+        "y" => Some(KeyCode::Char('y')),
+        "K" => Some(KeyCode::Char('K')),
+        "?" => Some(KeyCode::Char('?')),
+        "q" => Some(KeyCode::Char('q')),
+        _ => None,
+    }
+}
+
 /// Launches the interactive TUI with dirty-driven animation-aware rendering and atomic DEC 2026 sync.
 pub fn run_tui(cfg: AppConfig) -> Result<()> {
     let prev_hook = std::panic::take_hook();
@@ -1435,7 +1546,28 @@ pub fn run_tui(cfg: AppConfig) -> Result<()> {
                     }
                 }
                 AppEvent::Input(Event::Mouse(mouse)) => {
-                    if handle_mouse(mouse, &mut ui, &collector) {
+                    let outcome = handle_mouse(
+                        mouse,
+                        &mut ui,
+                        &mut theme,
+                        custom_theme.as_ref(),
+                        &mut active_custom,
+                        &mut user_cycled_theme,
+                        terminal_palette.as_ref(),
+                        &mut interval_ms,
+                        &mut paused,
+                        &collector,
+                        &state,
+                        Instant::now(),
+                    );
+                    if outcome.quit {
+                        break 'main;
+                    }
+                    if let Some(seq) = ui.pending_osc52.take() {
+                        let mut out = io::stdout();
+                        let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                    }
+                    if outcome.redraw {
                         sync_inspect_target(&mut ui, &collector, &state);
                         needs_redraw = true;
                     }
@@ -1660,37 +1792,10 @@ fn handle_key(
             ui.mirrored = !ui.mirrored;
         }
         KeyCode::Char('G') if ui.active_tab == 0 => {
-            let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
-            if gpus.len() > 1 {
-                match ui.overview_gpu.cycle_pin(
-                    gpus,
-                    &state.static_hw.gpus,
-                    ui.overview_gpu_pin.as_deref(),
-                ) {
-                    Some((idx, pin_token)) => {
-                        ui.overview_gpu_pin = Some(pin_token);
-                        ui.toast = Some((
-                            format!("Overview GPU: [{idx}] {}", gpus[idx].name),
-                            Instant::now() + Duration::from_secs(2),
-                        ));
-                    }
-                    None => {
-                        ui.overview_gpu_pin = None;
-                        ui.toast = Some((
-                            "Overview GPU: Auto".to_string(),
-                            Instant::now() + Duration::from_secs(2),
-                        ));
-                    }
-                }
-            }
+            let _ = cycle_overview_gpu(ui, state, Instant::now());
         }
         KeyCode::Esc if ui.active_tab == 0 && ui.overview_gpu_pin.is_some() => {
-            ui.overview_gpu_pin = None;
-            ui.overview_gpu.reset_all();
-            ui.toast = Some((
-                "Overview GPU: Auto".to_string(),
-                Instant::now() + Duration::from_secs(2),
-            ));
+            let _ = reset_overview_gpu_pin(ui, Instant::now());
         }
         KeyCode::Char('n') if ui.active_tab == 3 => {
             let msg = match ui.io_ui.cycle_pinned_net() {
@@ -1901,25 +2006,7 @@ fn handle_key(
             let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
             if let Some(pid) = selected_gpu_proc_pid(gpus, procs, &state.static_hw.gpus, &ui.gpu_ui)
             {
-                switch_tab(ui, collector, 4);
-                let visible = build_display_rows(procs, gpus, &ui.proc_ui)
-                    .iter()
-                    .any(|r| r.proc.pid == pid);
-                if !visible {
-                    if !ui.proc_ui.filter.is_empty() {
-                        ui.proc_ui.filter.clear();
-                    }
-                    expand_ancestors(pid, procs, &mut ui.proc_ui);
-                }
-                if let Some(pos) = build_display_rows(procs, gpus, &ui.proc_ui)
-                    .iter()
-                    .position(|r| r.proc.pid == pid)
-                {
-                    ui.proc_ui.selected = pos;
-                }
-                ui.proc_ui.selected_pid = Some(pid);
-                ui.proc_ui.show_inspector = true;
-                ui.proc_ui.inspector_scroll = 0;
+                let _ = jump_to_process_inspector(ui, collector, state, pid);
             }
         }
         KeyCode::Enter if matches!(ui.active_tab, 0 | 1) => {
@@ -2120,17 +2207,176 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.bottom()
 }
 
-fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle) -> bool {
-    match mouse.kind {
-        MouseEventKind::Down(MouseButton::Left) => {
-            for hit in &ui.tab_hitboxes {
-                if mouse.row == hit.row && mouse.column >= hit.x_start && mouse.column < hit.x_end {
-                    let idx = hit.index;
-                    switch_tab(ui, collector, idx);
-                    return true;
+#[allow(clippy::too_many_arguments)]
+fn handle_mouse(
+    mouse: MouseEvent,
+    ui: &mut UiState,
+    theme: &mut Theme,
+    custom_theme: Option<&Theme>,
+    active_custom: &mut bool,
+    user_cycled_theme: &mut bool,
+    terminal_palette: Option<&TerminalPalette>,
+    interval_ms: &mut u64,
+    paused: &mut bool,
+    collector: &CollectorHandle,
+    state: &TelemetryState,
+    now: Instant,
+) -> MouseOutcome {
+    let redraw = |changed: bool| MouseOutcome {
+        redraw: changed,
+        quit: false,
+    };
+
+    // Priority 1 — clickable status bar hints and active mode chips.
+    let filter_typing = ui.active_tab == 4
+        && (ui.proc_ui.filter_active
+            || (ui.proc_ui.show_inspector && ui.proc_ui.inspector_filter_active));
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && let Some(code) = ui.status_hitboxes.iter().find_map(|hit| {
+            (mouse.row == hit.row && mouse.column >= hit.x_start && mouse.column < hit.x_end)
+                .then(|| status_hitbox_key_code(hit.key))
+                .flatten()
+                .filter(|code| {
+                    !filter_typing
+                        || matches!(code, KeyCode::Enter | KeyCode::Backspace | KeyCode::Esc)
+                })
+        })
+    {
+        ui.last_row_click = None;
+        let quit = handle_key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            ui,
+            theme,
+            custom_theme,
+            active_custom,
+            user_cycled_theme,
+            terminal_palette,
+            interval_ms,
+            paused,
+            collector,
+            state,
+        );
+        return MouseOutcome { redraw: true, quit };
+    }
+
+    // Priority 2 — active modals consume all remaining mouse events.
+    if let Some((pid, start_id, name, sig_idx)) = ui.proc_ui.signal_modal.clone() {
+        return match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(ui.proc_ui.signal_list_area, mouse.column, mouse.row) {
+                    let next = (mouse.row - ui.proc_ui.signal_list_area.y) as usize;
+                    if next < SIGNALS.len() {
+                        ui.proc_ui.signal_modal = Some((pid, start_id, name, next));
+                        return redraw(true);
+                    }
+                    redraw(false)
+                } else if !rect_contains(ui.proc_ui.signal_modal_area, mouse.column, mouse.row) {
+                    ui.proc_ui.signal_modal = None;
+                    redraw(true)
+                } else {
+                    redraw(false)
                 }
             }
-            if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+            MouseEventKind::Down(MouseButton::Right) => {
+                ui.proc_ui.signal_modal = None;
+                redraw(true)
+            }
+            MouseEventKind::ScrollUp => {
+                let next = sig_idx.saturating_sub(1);
+                ui.proc_ui.signal_modal = Some((pid, start_id, name, next));
+                redraw(true)
+            }
+            MouseEventKind::ScrollDown => {
+                let next = (sig_idx + 1).min(SIGNALS.len().saturating_sub(1));
+                ui.proc_ui.signal_modal = Some((pid, start_id, name, next));
+                redraw(true)
+            }
+            _ => redraw(false),
+        };
+    }
+    if ui.show_help {
+        return match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
+                ui.show_help = false;
+                redraw(true)
+            }
+            _ => redraw(false),
+        };
+    }
+
+    // Priority 3 — top 2-row tab bar clicks and scroll-wheel tab cycling.
+    if mouse.row <= 1 {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                for hit in &ui.tab_hitboxes {
+                    if (mouse.row == hit.row || mouse.row == hit.row + 1)
+                        && mouse.column >= hit.x_start
+                        && mouse.column < hit.x_end
+                    {
+                        let idx = hit.index;
+                        ui.last_row_click = None;
+                        switch_tab(ui, collector, idx);
+                        return redraw(true);
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                ui.last_row_click = None;
+                switch_tab(ui, collector, (ui.active_tab + 5) % 6);
+                return redraw(true);
+            }
+            MouseEventKind::ScrollDown => {
+                ui.last_row_click = None;
+                switch_tab(ui, collector, (ui.active_tab + 1) % 6);
+                return redraw(true);
+            }
+            _ => {}
+        }
+    }
+
+    // Priority 4 — per-tab content.
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => match ui.active_tab {
+            0 => {
+                if rect_contains(ui.overview_ui.gpu_area, mouse.column, mouse.row) {
+                    return redraw(cycle_overview_gpu(ui, state, now));
+                }
+                if rect_contains(ui.overview_ui.top_procs_area, mouse.column, mouse.row) {
+                    let row = (mouse.row - ui.overview_ui.top_procs_area.y) as usize;
+                    if let Some(&pid) = ui.overview_ui.top_procs_pids.get(row) {
+                        ui.last_row_click = None;
+                        return redraw(jump_to_process_inspector(ui, collector, state, pid));
+                    }
+                    return redraw(false);
+                }
+                if rect_contains(
+                    ui.overview_ui.top_procs_header_area,
+                    mouse.column,
+                    mouse.row,
+                ) {
+                    ui.last_row_click = None;
+                    switch_tab(ui, collector, 4);
+                    return redraw(true);
+                }
+                redraw(false)
+            }
+            1 => {
+                if rect_contains(ui.cpu_ui.top_procs_area, mouse.column, mouse.row) {
+                    let row = (mouse.row - ui.cpu_ui.top_procs_area.y) as usize;
+                    if let Some(&pid) = ui.cpu_ui.top_procs_pids.get(row) {
+                        ui.last_row_click = None;
+                        return redraw(jump_to_process_inspector(ui, collector, state, pid));
+                    }
+                    return redraw(false);
+                }
+                if rect_contains(ui.cpu_ui.top_procs_header_area, mouse.column, mouse.row) {
+                    ui.last_row_click = None;
+                    switch_tab(ui, collector, 4);
+                    return redraw(true);
+                }
+                redraw(false)
+            }
+            2 if ui.gpu_ui.has_processes() => {
                 if ui.gpu_ui.header_row > 0 && mouse.row == ui.gpu_ui.header_row {
                     if let Some(col) = gpu_header_click_sort(
                         mouse.column,
@@ -2138,21 +2384,56 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                         ui.gpu_ui.multi_gpu,
                         ui.gpu_ui.show_cpu_col,
                     ) {
+                        ui.last_row_click = None;
                         ui.gpu_ui.select_sort(col);
-                        return true;
+                        return redraw(true);
                     }
-                    return false;
+                    return redraw(false);
                 }
                 if rect_contains(ui.gpu_ui.table_area, mouse.column, mouse.row) {
-                    ui.gpu_ui.selected =
-                        ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
+                    let clicked = ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
+                    if clicked >= ui.gpu_ui.total_rows {
+                        return redraw(false);
+                    }
+                    let is_double = ui.last_row_click.is_some_and(|(tab, row, at)| {
+                        tab == 2
+                            && row == clicked
+                            && now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
+                    });
+                    ui.gpu_ui.selected = clicked;
                     ui.gpu_ui.selected_pid = None;
-                    return true;
+                    if is_double {
+                        ui.last_row_click = None;
+                        let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                        let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+                        if let Some(pid) =
+                            selected_gpu_proc_pid(gpus, procs, &state.static_hw.gpus, &ui.gpu_ui)
+                        {
+                            let _ = jump_to_process_inspector(ui, collector, state, pid);
+                        }
+                    } else {
+                        ui.last_row_click = Some((2, clicked, now));
+                    }
+                    return redraw(true);
                 }
-                return false;
+                redraw(false)
             }
-            if ui.active_tab == 3 {
-                if rect_contains(ui.io_ui.net_list_area, mouse.column, mouse.row) {
+            3 => {
+                if rect_contains(ui.io_ui.net_header_area, mouse.column, mouse.row) {
+                    let msg = match ui.io_ui.cycle_pinned_net() {
+                        Some(name) => format!("Net wave: {name}"),
+                        None => "Net wave: All interfaces".to_string(),
+                    };
+                    ui.toast = Some((msg, now + Duration::from_secs(2)));
+                    redraw(true)
+                } else if rect_contains(ui.io_ui.disk_header_area, mouse.column, mouse.row) {
+                    let msg = match ui.io_ui.cycle_pinned_disk() {
+                        Some(name) => format!("Disk wave: {name}"),
+                        None => "Disk wave: All devices".to_string(),
+                    };
+                    ui.toast = Some((msg, now + Duration::from_secs(2)));
+                    redraw(true)
+                } else if rect_contains(ui.io_ui.net_list_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
                     let rel_row = (mouse.row - ui.io_ui.net_list_area.y) as usize;
                     let visible = (ui.io_ui.net_list_area.height / 2).max(1) as usize;
@@ -2165,12 +2446,12 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                             Some(n) => format!("Net wave: {n}"),
                             None => "Net wave: All interfaces".to_string(),
                         };
-                        ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+                        ui.toast = Some((msg, now + Duration::from_secs(2)));
                     }
-                    return true;
+                    redraw(true)
                 } else if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
-                    return true;
+                    redraw(true)
                 } else if rect_contains(ui.io_ui.disk_list_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Devices;
                     let idx =
@@ -2180,177 +2461,328 @@ fn handle_mouse(mouse: MouseEvent, ui: &mut UiState, collector: &CollectorHandle
                             Some(d) => format!("Disk wave: {d}"),
                             None => "Disk wave: All devices".to_string(),
                         };
-                        ui.toast = Some((msg, Instant::now() + Duration::from_secs(2)));
+                        ui.toast = Some((msg, now + Duration::from_secs(2)));
                     }
-                    return true;
+                    redraw(true)
                 } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Devices;
-                    return true;
+                    redraw(true)
                 } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Filesystems;
-                    return true;
+                    redraw(true)
+                } else {
+                    redraw(false)
                 }
-                return false;
             }
-            if ui.active_tab == 4 {
-                if !ui.proc_ui.show_inspector && mouse.row == ui.proc_ui.header_row {
+            4 if ui.proc_ui.show_inspector => {
+                if rect_contains(ui.proc_ui.inspector_close_area, mouse.column, mouse.row) {
+                    ui.proc_ui.show_inspector = false;
+                    ui.proc_ui.inspector_scroll = 0;
+                    ui.proc_ui.reset_env_view();
+                    ui.proc_ui.reset_inspector_filter();
+                    return redraw(true);
+                }
+                if !ui.proc_ui.inspector_filter_active
+                    && !ui.proc_ui.inspector_filter.is_empty()
+                    && rect_contains(ui.proc_ui.filter_bar_area, mouse.column, mouse.row)
+                {
+                    ui.proc_ui.reset_inspector_filter();
+                    return redraw(true);
+                }
+                if ui.proc_ui.inspector_env_header_row == Some(mouse.row)
+                    && rect_contains(ui.proc_ui.inspector_area, mouse.column, mouse.row)
+                {
+                    if ui.proc_ui.show_env
+                        && ui
+                            .proc_ui
+                            .inspector_env_reveal_range
+                            .is_some_and(|(xs, xe)| mouse.column >= xs && mouse.column < xe)
+                    {
+                        ui.proc_ui.reveal_env_secrets = !ui.proc_ui.reveal_env_secrets;
+                    } else if ui.proc_ui.show_env {
+                        ui.proc_ui.reset_env_view();
+                    } else {
+                        ui.proc_ui.show_env = true;
+                        ui.proc_ui.reveal_env_secrets = false;
+                        ui.proc_ui.scroll_to_env = true;
+                    }
+                    return redraw(true);
+                }
+                if rect_contains(ui.proc_ui.table_area, mouse.column, mouse.row) {
+                    let clicked =
+                        ui.proc_ui.scroll + (mouse.row - ui.proc_ui.table_area.y) as usize;
+                    if let Some(procs) = state.snapshot.processes.as_deref() {
+                        let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                        let rows = build_display_rows(procs, gpus, &ui.proc_ui);
+                        if clicked >= rows.len() {
+                            return redraw(false);
+                        }
+                        ui.proc_ui.selected = clicked;
+                        ui.proc_ui.selected_pid = Some(rows[clicked].proc.pid);
+                    } else {
+                        ui.proc_ui.selected = clicked;
+                        ui.proc_ui.selected_pid = None;
+                    }
+                    return redraw(true);
+                }
+                redraw(false)
+            }
+            4 => {
+                if !ui.proc_ui.filter_active
+                    && !ui.proc_ui.filter.is_empty()
+                    && rect_contains(ui.proc_ui.filter_bar_area, mouse.column, mouse.row)
+                {
+                    ui.proc_ui.filter.clear();
+                    return redraw(true);
+                }
+                if mouse.row == ui.proc_ui.header_row {
                     if let Some(col) = header_click_sort(
                         mouse.column,
                         ui.proc_ui.table_area.x,
                         ui.proc_ui.show_gpu_col,
                     ) {
+                        ui.last_row_click = None;
                         ui.proc_ui.select_sort(col);
-                        return true;
+                        return redraw(true);
                     }
-                    return false;
+                    return redraw(false);
                 }
                 let area = ui.proc_ui.table_area;
                 if area.height > 0 && mouse.row >= area.y && mouse.row < area.bottom() {
-                    ui.proc_ui.selected = ui.proc_ui.scroll + (mouse.row - area.y) as usize;
-                    ui.proc_ui.selected_pid = None;
-                    return true;
-                }
-            }
-            false
-        }
-        MouseEventKind::ScrollUp => {
-            if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
-                if ui.gpu_ui.header_row > 0 && mouse.row == ui.gpu_ui.header_row {
-                    if let Some(col) = gpu_header_click_sort(
-                        mouse.column,
-                        ui.gpu_ui.table_area.x,
-                        ui.gpu_ui.multi_gpu,
-                        ui.gpu_ui.show_cpu_col,
-                    ) {
-                        ui.gpu_ui.select_sort(col);
-                        return true;
+                    let clicked = ui.proc_ui.scroll + (mouse.row - area.y) as usize;
+                    let procs = state.snapshot.processes.as_deref();
+                    let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                    let rows = procs.map(|p| build_display_rows(p, gpus, &ui.proc_ui));
+                    if let Some(ref rows) = rows
+                        && clicked >= rows.len()
+                    {
+                        return redraw(false);
                     }
-                    return false;
-                }
-                if rect_contains(ui.gpu_ui.table_area, mouse.column, mouse.row) {
-                    ui.gpu_ui.selected =
-                        ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
-                    ui.gpu_ui.selected_pid = None;
-                    return true;
-                }
-                return false;
-            }
-            if ui.active_tab == 3 {
-                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
-                    ui.io_ui.focused = IoPane::Interfaces;
-                    ui.io_ui.scroll_pane(IoPane::Interfaces, -1);
-                    true
-                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
-                    ui.io_ui.focused = IoPane::Devices;
-                    ui.io_ui.scroll_pane(IoPane::Devices, -2);
-                    true
-                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
-                    ui.io_ui.focused = IoPane::Filesystems;
-                    ui.io_ui.scroll_pane(IoPane::Filesystems, -2);
-                    true
-                } else {
-                    false
-                }
-            } else if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                let insp = ui.proc_ui.inspector_area;
-                let tbl = ui.proc_ui.table_area;
-                if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
-                    ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(1);
-                    ui.proc_ui.selected_pid = None;
-                    true
-                } else if insp.height > 0 {
-                    ui.proc_ui.scroll_to_env = false;
-                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(2);
-                    true
-                } else {
-                    false
-                }
-            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
-                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_sub(3);
-                ui.gpu_ui.selected_pid = None;
-                true
-            } else if ui.active_tab == 4 {
-                ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(3);
-                ui.proc_ui.selected_pid = None;
-                true
-            } else if ui.active_tab == 5 {
-                ui.sensors_scroll = ui.sensors_scroll.saturating_sub(2);
-                true
-            } else {
-                false
-            }
-        }
-        MouseEventKind::ScrollDown => {
-            if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
-                if ui.gpu_ui.header_row > 0 && mouse.row == ui.gpu_ui.header_row {
-                    if let Some(col) = gpu_header_click_sort(
-                        mouse.column,
-                        ui.gpu_ui.table_area.x,
-                        ui.gpu_ui.multi_gpu,
-                        ui.gpu_ui.show_cpu_col,
-                    ) {
-                        ui.gpu_ui.select_sort(col);
-                        return true;
+                    let is_double = ui.last_row_click.is_some_and(|(tab, row, at)| {
+                        tab == 4
+                            && row == clicked
+                            && now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
+                    });
+                    ui.proc_ui.selected = clicked;
+                    ui.proc_ui.selected_pid = rows.as_ref().map(|r| r[clicked].proc.pid);
+                    if is_double && rows.as_ref().is_some_and(|r| !r.is_empty()) {
+                        ui.last_row_click = None;
+                        ui.proc_ui.show_inspector = true;
+                        ui.proc_ui.inspector_scroll = 0;
+                    } else {
+                        ui.last_row_click = Some((4, clicked, now));
                     }
-                    return false;
+                    return redraw(true);
                 }
-                if rect_contains(ui.gpu_ui.table_area, mouse.column, mouse.row) {
-                    ui.gpu_ui.selected =
-                        ui.gpu_ui.scroll + (mouse.row - ui.gpu_ui.table_area.y) as usize;
-                    ui.gpu_ui.selected_pid = None;
-                    return true;
-                }
-                return false;
+                redraw(false)
             }
-            if ui.active_tab == 3 {
-                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
-                    ui.io_ui.focused = IoPane::Interfaces;
-                    ui.io_ui.scroll_pane(IoPane::Interfaces, 1);
-                    true
-                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
-                    ui.io_ui.focused = IoPane::Devices;
-                    ui.io_ui.scroll_pane(IoPane::Devices, 2);
-                    true
-                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
-                    ui.io_ui.focused = IoPane::Filesystems;
-                    ui.io_ui.scroll_pane(IoPane::Filesystems, 2);
-                    true
-                } else {
-                    false
+            _ => redraw(false),
+        },
+        MouseEventKind::Down(MouseButton::Right) => match ui.active_tab {
+            0 => {
+                if rect_contains(ui.overview_ui.gpu_area, mouse.column, mouse.row) {
+                    return redraw(reset_overview_gpu_pin(ui, now));
                 }
-            } else if ui.active_tab == 4 && ui.proc_ui.show_inspector {
-                let insp = ui.proc_ui.inspector_area;
-                let tbl = ui.proc_ui.table_area;
-                if tbl.height > 0 && mouse.row >= tbl.y && mouse.row < tbl.bottom() {
-                    ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(1);
-                    ui.proc_ui.selected_pid = None;
+                if rect_contains(ui.overview_ui.net_header_area, mouse.column, mouse.row)
+                    && ui.io_ui.pinned_net.is_some()
+                {
+                    ui.io_ui.pinned_net = None;
+                    ui.toast = Some((
+                        "Net wave: All interfaces".to_string(),
+                        now + Duration::from_secs(2),
+                    ));
+                    return redraw(true);
+                }
+                if rect_contains(ui.overview_ui.disk_header_area, mouse.column, mouse.row)
+                    && ui.io_ui.pinned_disk.is_some()
+                {
+                    ui.io_ui.pinned_disk = None;
+                    ui.toast = Some((
+                        "Disk wave: All devices".to_string(),
+                        now + Duration::from_secs(2),
+                    ));
+                    return redraw(true);
+                }
+                redraw(false)
+            }
+            3 => {
+                if (rect_contains(ui.io_ui.net_header_area, mouse.column, mouse.row)
+                    || rect_contains(ui.io_ui.net_area, mouse.column, mouse.row))
+                    && ui.io_ui.pinned_net.is_some()
+                {
+                    ui.io_ui.pinned_net = None;
+                    ui.toast = Some((
+                        "Net wave: All interfaces".to_string(),
+                        now + Duration::from_secs(2),
+                    ));
+                    return redraw(true);
+                }
+                if (rect_contains(ui.io_ui.disk_header_area, mouse.column, mouse.row)
+                    || rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row))
+                    && ui.io_ui.pinned_disk.is_some()
+                {
+                    ui.io_ui.pinned_disk = None;
+                    ui.toast = Some((
+                        "Disk wave: All devices".to_string(),
+                        now + Duration::from_secs(2),
+                    ));
+                    return redraw(true);
+                }
+                redraw(false)
+            }
+            4 if ui.proc_ui.show_inspector => {
+                if !ui.proc_ui.inspector_filter.is_empty() {
+                    ui.proc_ui.reset_inspector_filter();
+                } else {
+                    ui.proc_ui.show_inspector = false;
                     ui.proc_ui.inspector_scroll = 0;
                     ui.proc_ui.reset_env_view();
                     ui.proc_ui.reset_inspector_filter();
-                    true
-                } else if insp.height > 0 {
-                    ui.proc_ui.scroll_to_env = false;
-                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(2);
-                    true
-                } else {
-                    false
                 }
-            } else if ui.active_tab == 2 && ui.gpu_ui.has_processes() {
+                redraw(true)
+            }
+            4 => {
+                if !ui.proc_ui.filter.is_empty()
+                    && rect_contains(ui.proc_ui.filter_bar_area, mouse.column, mouse.row)
+                {
+                    ui.proc_ui.filter.clear();
+                    ui.proc_ui.filter_active = false;
+                    return redraw(true);
+                }
+                if ui.proc_ui.tree_view
+                    && ui.proc_ui.filter.trim().is_empty()
+                    && rect_contains(ui.proc_ui.table_area, mouse.column, mouse.row)
+                    && let Some(procs) = state.snapshot.processes.as_deref()
+                {
+                    let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
+                    let rows = build_display_rows(procs, gpus, &ui.proc_ui);
+                    let clicked =
+                        ui.proc_ui.scroll + (mouse.row - ui.proc_ui.table_area.y) as usize;
+                    if clicked >= rows.len() {
+                        return redraw(false);
+                    }
+                    let target_idx = if rows[clicked].has_children {
+                        Some(clicked)
+                    } else {
+                        let ppid = rows[clicked].proc.ppid;
+                        if ppid != 0 && ppid != rows[clicked].proc.pid {
+                            rows.iter()
+                                .position(|r| r.proc.pid == ppid && r.has_children)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(target_idx) = target_idx else {
+                        return redraw(false);
+                    };
+                    ui.proc_ui.selected = target_idx;
+                    ui.proc_ui.selected_pid = Some(rows[target_idx].proc.pid);
+                    if let Some((pid, collapsed)) =
+                        toggle_collapse_selected(procs, gpus, &mut ui.proc_ui)
+                    {
+                        let verb = if collapsed { "Collapsed" } else { "Expanded" };
+                        ui.toast =
+                            Some((format!("{verb} PID {pid}"), now + Duration::from_secs(2)));
+                        return redraw(true);
+                    }
+                }
+                redraw(false)
+            }
+            _ => redraw(false),
+        },
+        MouseEventKind::ScrollUp => match ui.active_tab {
+            2 if ui.gpu_ui.has_processes() => {
+                ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_sub(3);
+                ui.gpu_ui.selected_pid = None;
+                redraw(true)
+            }
+            3 => {
+                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Interfaces;
+                    ui.io_ui.scroll_pane(IoPane::Interfaces, -1);
+                    redraw(true)
+                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Devices;
+                    ui.io_ui.scroll_pane(IoPane::Devices, -2);
+                    redraw(true)
+                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Filesystems;
+                    ui.io_ui.scroll_pane(IoPane::Filesystems, -2);
+                    redraw(true)
+                } else {
+                    redraw(false)
+                }
+            }
+            4 if ui.proc_ui.show_inspector => {
+                if rect_contains(ui.proc_ui.table_area, mouse.column, mouse.row) {
+                    step_inspected_process(ui, state, -1);
+                    redraw(true)
+                } else if ui.proc_ui.inspector_area.height > 0 {
+                    ui.proc_ui.scroll_to_env = false;
+                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_sub(2);
+                    redraw(true)
+                } else {
+                    redraw(false)
+                }
+            }
+            4 => {
+                ui.proc_ui.selected = ui.proc_ui.selected.saturating_sub(3);
+                ui.proc_ui.selected_pid = None;
+                redraw(true)
+            }
+            5 => {
+                ui.sensors_scroll = ui.sensors_scroll.saturating_sub(2);
+                redraw(true)
+            }
+            _ => redraw(false),
+        },
+        MouseEventKind::ScrollDown => match ui.active_tab {
+            2 if ui.gpu_ui.has_processes() => {
                 ui.gpu_ui.selected = ui.gpu_ui.selected.saturating_add(3);
                 ui.gpu_ui.selected_pid = None;
-                true
-            } else if ui.active_tab == 4 {
+                redraw(true)
+            }
+            3 => {
+                if rect_contains(ui.io_ui.net_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Interfaces;
+                    ui.io_ui.scroll_pane(IoPane::Interfaces, 1);
+                    redraw(true)
+                } else if rect_contains(ui.io_ui.disk_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Devices;
+                    ui.io_ui.scroll_pane(IoPane::Devices, 2);
+                    redraw(true)
+                } else if rect_contains(ui.io_ui.fs_area, mouse.column, mouse.row) {
+                    ui.io_ui.focused = IoPane::Filesystems;
+                    ui.io_ui.scroll_pane(IoPane::Filesystems, 2);
+                    redraw(true)
+                } else {
+                    redraw(false)
+                }
+            }
+            4 if ui.proc_ui.show_inspector => {
+                if rect_contains(ui.proc_ui.table_area, mouse.column, mouse.row) {
+                    step_inspected_process(ui, state, 1);
+                    redraw(true)
+                } else if ui.proc_ui.inspector_area.height > 0 {
+                    ui.proc_ui.scroll_to_env = false;
+                    ui.proc_ui.inspector_scroll = ui.proc_ui.inspector_scroll.saturating_add(2);
+                    redraw(true)
+                } else {
+                    redraw(false)
+                }
+            }
+            4 => {
                 ui.proc_ui.selected = ui.proc_ui.selected.saturating_add(3);
                 ui.proc_ui.selected_pid = None;
-                true
-            } else if ui.active_tab == 5 {
-                ui.sensors_scroll = ui.sensors_scroll.saturating_add(2);
-                true
-            } else {
-                false
+                redraw(true)
             }
-        }
-        _ => false,
+            5 => {
+                ui.sensors_scroll = ui.sensors_scroll.saturating_add(2);
+                redraw(true)
+            }
+            _ => redraw(false),
+        },
+        _ => redraw(false),
     }
 }
 
@@ -2425,6 +2857,7 @@ fn cycle_theme(
 fn switch_tab(ui: &mut UiState, collector: &CollectorHandle, idx: usize) {
     let next = idx.min(5);
     if next != 4 {
+        ui.proc_ui.filter_active = false;
         ui.proc_ui.show_inspector = false;
         ui.proc_ui.inspector_scroll = 0;
         ui.proc_ui.reset_env_view();
@@ -3065,6 +3498,14 @@ mod tests {
             ..Default::default()
         };
 
+        let state = test_state_with_procs(Vec::new());
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let now = Instant::now();
+
         let click = |row: u16| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 5,
@@ -3073,12 +3514,44 @@ mod tests {
         };
 
         // Clicking trailing blank row focuses Interfaces without pinning hidden `eth2`.
-        assert!(handle_mouse(click(14), &mut ui, &collector));
+        assert!(
+            handle_mouse(
+                click(14),
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
         assert_eq!(ui.io_ui.focused, IoPane::Interfaces);
         assert_eq!(ui.io_ui.pinned_net, None);
 
         // Clicking row 12 (slot 1) toggles pinning for `eth1`.
-        assert!(handle_mouse(click(12), &mut ui, &collector));
+        assert!(
+            handle_mouse(
+                click(12),
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
         assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("eth1"));
     }
 
@@ -3724,5 +4197,768 @@ mod tests {
                 assert_eq!(buf.last(), Some(&0));
             }
         }
+    }
+
+    #[test]
+    fn overview_gpu_click_cycles_and_right_click_resets_and_top_procs_click_inspects() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut g0 = retch_sysinfo::GpuLiveSnapshot::default();
+        g0.card_id = Some("card0".to_string());
+        g0.name = "Intel Iris".to_string();
+        g0.util_pct = Some(10);
+        let mut g1 = retch_sysinfo::GpuLiveSnapshot::default();
+        g1.card_id = Some("card1".to_string());
+        g1.name = "RTX Test".to_string();
+        g1.util_pct = Some(0);
+
+        let mut state = test_state_with_procs(vec![
+            mk_proc_fixture(100, "alpha", 50.0),
+            mk_proc_fixture(200, "beta", 20.0),
+        ]);
+        state.snapshot.gpus = Some(vec![g0.clone(), g1]);
+
+        let mut ui = UiState {
+            active_tab: 0,
+            overview_ui: crate::ui::views::dashboard::OverviewUiState {
+                gpu_area: Rect::new(60, 10, 50, 8),
+                net_header_area: Rect::new(0, 18, 60, 1),
+                disk_header_area: Rect::new(61, 18, 59, 1),
+                top_procs_header_area: Rect::new(0, 26, 120, 1),
+                top_procs_area: Rect::new(0, 28, 120, 4),
+                top_procs_pids: vec![100, 200],
+            },
+            io_ui: crate::ui::views::io::IoUiState {
+                pinned_net: Some("eth0".to_string()),
+                pinned_disk: Some("nvme0n1".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let now = Instant::now();
+
+        let mut send_mouse = |ui: &mut UiState, kind: MouseEventKind, col: u16, row: u16| {
+            handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+        };
+
+        // Multi-GPU left-click pins next GPU and sets toast; second cycles back to Auto.
+        assert!(send_mouse(&mut ui, MouseEventKind::Down(MouseButton::Left), 70, 12).redraw);
+        assert_eq!(ui.overview_gpu_pin.as_deref(), Some("card1"));
+        assert!(ui.toast.is_some());
+        // Right-click resets GPU pin immediately.
+        assert!(send_mouse(&mut ui, MouseEventKind::Down(MouseButton::Right), 70, 12).redraw);
+        assert_eq!(ui.overview_gpu_pin, None);
+
+        // Right-click Net/Disk wave headers on Overview unpin them.
+        assert!(send_mouse(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 18).redraw);
+        assert_eq!(ui.io_ui.pinned_net, None);
+        assert!(send_mouse(&mut ui, MouseEventKind::Down(MouseButton::Right), 70, 18).redraw);
+        assert_eq!(ui.io_ui.pinned_disk, None);
+
+        // Single-GPU left-click is a no-op.
+        let mut single_state = test_state_with_procs(Vec::new());
+        single_state.snapshot.gpus = Some(vec![g0]);
+        assert!(
+            !handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 70,
+                    row: 12,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &single_state,
+                now,
+            )
+            .redraw
+        );
+
+        // Clicking Top Processes row on Overview opens Inspector (clearing blocking filter and
+        // disabling active filter input mode).
+        ui.proc_ui.filter = "alpha".to_string();
+        ui.proc_ui.filter_active = true;
+        assert!(
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 29,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 4);
+        assert!(ui.proc_ui.show_inspector);
+        assert_eq!(ui.proc_ui.selected_pid, Some(200));
+        assert!(ui.proc_ui.filter.is_empty());
+        assert!(!ui.proc_ui.filter_active);
+
+        // Switching away from Processes clears active filter input mode.
+        ui.proc_ui.filter_active = true;
+        switch_tab(&mut ui, &collector, 0);
+        assert!(!ui.proc_ui.filter_active);
+
+        // Clicking a stale Top Processes row whose PID exited is a no-op.
+        ui.proc_ui.show_inspector = false;
+        ui.overview_ui.top_procs_pids = vec![999_999, 200];
+        assert!(
+            !handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 28,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 0);
+        assert!(!ui.proc_ui.show_inspector);
+        ui.overview_ui.top_procs_pids = vec![100, 200];
+
+        // Clicking Top Processes header on Overview jumps to Processes table.
+        ui.active_tab = 0;
+        ui.proc_ui.show_inspector = false;
+        assert!(
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 26,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 4);
+        assert!(!ui.proc_ui.show_inspector);
+
+        // Same behaviors on CPU tab (1).
+        ui.active_tab = 1;
+        ui.cpu_ui = crate::ui::views::cpu::CpuUiState {
+            top_procs_header_area: Rect::new(0, 20, 120, 1),
+            top_procs_area: Rect::new(0, 22, 120, 3),
+            top_procs_pids: vec![100, 200],
+        };
+        assert!(
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 23,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 4);
+        assert!(ui.proc_ui.show_inspector);
+        assert_eq!(ui.proc_ui.selected_pid, Some(200));
+
+        ui.active_tab = 1;
+        ui.proc_ui.show_inspector = false;
+        assert!(
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 20,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 4);
+        assert!(!ui.proc_ui.show_inspector);
+    }
+
+    #[test]
+    fn gpu_scroll_regression_and_double_click_inspect_and_io_wave_headers() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut gp0 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp0.pid = 100;
+        gp0.util_pct = Some(50.0);
+        let mut gp1 = retch_sysinfo::GpuProcessSnapshot::default();
+        gp1.pid = 200;
+        gp1.util_pct = Some(25.0);
+        let mut gpu = retch_sysinfo::GpuLiveSnapshot::default();
+        gpu.name = "Test GPU".to_string();
+        gpu.processes = vec![gp0, gp1];
+
+        let mut state = test_state_with_procs(vec![
+            mk_proc_fixture(100, "alpha", 40.0),
+            mk_proc_fixture(200, "beta", 20.0),
+        ]);
+        state.snapshot.gpus = Some(vec![gpu]);
+
+        let mut ui = UiState {
+            active_tab: 2,
+            gpu_ui: crate::ui::views::gpu::GpuUiState {
+                header_row: 15,
+                table_area: Rect::new(0, 16, 120, 6),
+                total_rows: 2,
+                visible_rows: 6,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let t0 = Instant::now();
+
+        let mut send_at =
+            |ui: &mut UiState, kind: MouseEventKind, col: u16, row: u16, at: Instant| {
+                handle_mouse(
+                    MouseEvent {
+                        kind,
+                        column: col,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    ui,
+                    &mut theme,
+                    None,
+                    &mut active_custom,
+                    &mut user_cycled_theme,
+                    None,
+                    &mut interval_ms,
+                    &mut paused,
+                    &collector,
+                    &state,
+                    at,
+                )
+            };
+
+        // Wheel scroll adjusts selected by +/-3 even over table rows (fixes copy-paste bug).
+        assert!(send_at(&mut ui, MouseEventKind::ScrollDown, 5, 16, t0).redraw);
+        assert_eq!(ui.gpu_ui.selected, 3);
+        assert!(send_at(&mut ui, MouseEventKind::ScrollUp, 5, 16, t0).redraw);
+        assert_eq!(ui.gpu_ui.selected, 0);
+
+        // Single click selects; second click within DOUBLE_CLICK_WINDOW opens Inspector.
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 17, t0).redraw);
+        assert_eq!(ui.gpu_ui.selected, 1);
+        assert_eq!(ui.active_tab, 2);
+        assert!(
+            send_at(
+                &mut ui,
+                MouseEventKind::Down(MouseButton::Left),
+                5,
+                17,
+                t0 + Duration::from_millis(200),
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 4);
+        assert!(ui.proc_ui.show_inspector);
+        assert_eq!(ui.proc_ui.selected_pid, Some(200));
+
+        // Tab 3 Net/Disk wave header left-click cycles pin, right-click unpins.
+        ui.active_tab = 3;
+        ui.io_ui = crate::ui::views::io::IoUiState {
+            net_header_area: Rect::new(0, 2, 60, 1),
+            disk_header_area: Rect::new(61, 2, 59, 1),
+            net_names: vec!["eth0".to_string(), "wlan0".to_string()],
+            disk_names: vec!["nvme0n1".to_string(), "sda".to_string()],
+            ..Default::default()
+        };
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 2, t0).redraw);
+        assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("eth0"));
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 65, 2, t0).redraw);
+        assert_eq!(ui.io_ui.pinned_disk.as_deref(), Some("nvme0n1"));
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 5, 2, t0).redraw);
+        assert_eq!(ui.io_ui.pinned_net, None);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 65, 2, t0).redraw);
+        assert_eq!(ui.io_ui.pinned_disk, None);
+    }
+
+    #[test]
+    fn processes_inspector_modal_tabbar_and_statusbar_mouse_actions() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut parent = mk_proc_fixture(100, "parent", 50.0);
+        parent.ppid = 0;
+        let mut child = mk_proc_fixture(101, "child", 10.0);
+        child.ppid = 100;
+        let state = test_state_with_procs(vec![parent, child]);
+
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.tree_view = true;
+        ui.proc_ui.table_area = Rect::new(0, 5, 120, 10);
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let t0 = Instant::now();
+
+        let mut send_at =
+            |ui: &mut UiState, kind: MouseEventKind, col: u16, row: u16, at: Instant| {
+                handle_mouse(
+                    MouseEvent {
+                        kind,
+                        column: col,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    ui,
+                    &mut theme,
+                    None,
+                    &mut active_custom,
+                    &mut user_cycled_theme,
+                    None,
+                    &mut interval_ms,
+                    &mut paused,
+                    &collector,
+                    &state,
+                    at,
+                )
+            };
+
+        // Right-clicking a child leaf folds its visible parent branch (100), then expands back.
+        ui.proc_ui.selected = 1;
+        ui.proc_ui.selected_pid = Some(101);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 6, t0).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        assert_eq!(ui.proc_ui.selected, 0);
+        assert_eq!(ui.proc_ui.selected_pid, Some(100));
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 5, t0).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+
+        // Right-click collapses and expands parent row in tree view.
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 5, t0).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 5, t0).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+
+        // Clicking a kept filter bar clears it.
+        ui.proc_ui.filter = "parent".to_string();
+        ui.proc_ui.filter_active = false;
+        ui.proc_ui.filter_bar_area = Rect::new(0, 3, 120, 1);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 3, t0).redraw);
+        assert!(ui.proc_ui.filter.is_empty());
+
+        // Double-click row opens Process Inspector.
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 6, t0).redraw);
+        assert!(!ui.proc_ui.show_inspector);
+        assert!(
+            send_at(
+                &mut ui,
+                MouseEventKind::Down(MouseButton::Left),
+                5,
+                6,
+                t0 + Duration::from_millis(150),
+            )
+            .redraw
+        );
+        assert!(ui.proc_ui.show_inspector);
+        assert_eq!(ui.proc_ui.selected_pid, Some(101));
+
+        // Continuity strip scroll clamps at bounds without wiping env/filter state.
+        ui.proc_ui.table_area = Rect::new(0, 3, 120, 2);
+        ui.proc_ui.inspector_area = Rect::new(0, 7, 120, 20);
+        ui.proc_ui.show_env = true;
+        ui.proc_ui.reveal_env_secrets = true;
+        assert!(send_at(&mut ui, MouseEventKind::ScrollDown, 5, 3, t0).redraw);
+        assert!(ui.proc_ui.show_env);
+        assert!(ui.proc_ui.reveal_env_secrets);
+        assert!(send_at(&mut ui, MouseEventKind::ScrollUp, 5, 3, t0).redraw);
+        assert_eq!(ui.proc_ui.selected_pid, Some(100));
+        assert!(!ui.proc_ui.show_env);
+
+        // Clicking Environment heading expands; clicking `v reveal` range toggles reveal;
+        // clicking heading outside range collapses.
+        ui.proc_ui.inspector_env_header_row = Some(10);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 4, 10, t0).redraw);
+        assert!(ui.proc_ui.show_env);
+        assert!(!ui.proc_ui.reveal_env_secrets);
+        ui.proc_ui.inspector_env_reveal_range = Some((36, 44));
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 38, 10, t0).redraw);
+        assert!(ui.proc_ui.reveal_env_secrets);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 4, 10, t0).redraw);
+        assert!(!ui.proc_ui.show_env);
+
+        // Right-click clears inspector filter first, then closes Inspector; `[Esc/i]` click closes too.
+        ui.proc_ui.inspector_filter = "tcp".to_string();
+        assert!(
+            send_at(
+                &mut ui,
+                MouseEventKind::Down(MouseButton::Right),
+                20,
+                12,
+                t0
+            )
+            .redraw
+        );
+        assert!(ui.proc_ui.show_inspector);
+        assert!(ui.proc_ui.inspector_filter.is_empty());
+        assert!(
+            send_at(
+                &mut ui,
+                MouseEventKind::Down(MouseButton::Right),
+                20,
+                12,
+                t0
+            )
+            .redraw
+        );
+        assert!(!ui.proc_ui.show_inspector);
+
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.inspector_close_area = Rect::new(113, 6, 7, 1);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 115, 6, t0).redraw);
+        assert!(!ui.proc_ui.show_inspector);
+
+        // Tab bar row 1 click and scroll-wheel tab cycling.
+        ui.tab_hitboxes = vec![crate::ui::widgets::chrome::TabHitbox {
+            index: 2,
+            x_start: 20,
+            x_end: 29,
+            row: 0,
+        }];
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 22, 1, t0).redraw);
+        assert_eq!(ui.active_tab, 2);
+        assert!(send_at(&mut ui, MouseEventKind::ScrollDown, 40, 0, t0).redraw);
+        assert_eq!(ui.active_tab, 3);
+        assert!(send_at(&mut ui, MouseEventKind::ScrollUp, 40, 0, t0).redraw);
+        assert_eq!(ui.active_tab, 2);
+
+        // Signal modal swallows tab clicks, selects rows, cycles with wheel, and cancels outside/right-click.
+        ui.proc_ui.signal_modal = Some((100, 10000, "parent".to_string(), 0));
+        ui.proc_ui.signal_modal_area = Rect::new(30, 10, 50, 11);
+        ui.proc_ui.signal_list_area = Rect::new(31, 11, 48, 6);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 35, 13, t0).redraw);
+        assert_eq!(ui.proc_ui.signal_modal.as_ref().map(|m| m.3), Some(2));
+        assert!(send_at(&mut ui, MouseEventKind::ScrollDown, 35, 13, t0).redraw);
+        assert_eq!(ui.proc_ui.signal_modal.as_ref().map(|m| m.3), Some(3));
+        assert!(send_at(&mut ui, MouseEventKind::ScrollUp, 35, 13, t0).redraw);
+        assert_eq!(ui.proc_ui.signal_modal.as_ref().map(|m| m.3), Some(2));
+        // Clicking tab bar coordinate outside modal cancels modal without switching tabs.
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 22, 0, t0).redraw);
+        assert!(ui.proc_ui.signal_modal.is_none());
+        assert_eq!(ui.active_tab, 2);
+        // Right-click also cancels modal.
+        ui.proc_ui.signal_modal = Some((100, 10000, "parent".to_string(), 0));
+        assert!(
+            send_at(
+                &mut ui,
+                MouseEventKind::Down(MouseButton::Right),
+                35,
+                13,
+                t0
+            )
+            .redraw
+        );
+        assert!(ui.proc_ui.signal_modal.is_none());
+
+        // Help modal swallows scroll and dismisses on click.
+        ui.show_help = true;
+        assert!(!send_at(&mut ui, MouseEventKind::ScrollDown, 40, 12, t0).redraw);
+        assert!(ui.show_help);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 40, 12, t0).redraw);
+        assert!(!ui.show_help);
+
+        // Status bar hitboxes trigger Pause, Mirror, ECO chip, Help, and Quit.
+        ui.active_tab = 0;
+        ui.mirrored = true;
+        ui.eco_mode = false;
+        ui.status_hitboxes = vec![
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "Space",
+                x_start: 1,
+                x_end: 14,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "m",
+                x_start: 16,
+                x_end: 26,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "ECO",
+                x_start: 90,
+                x_end: 95,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "?",
+                x_start: 100,
+                x_end: 108,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "q",
+                x_start: 110,
+                x_end: 118,
+                row: 35,
+            },
+        ];
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 35, t0).redraw);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 20, 35, t0).redraw);
+        assert!(!ui.mirrored);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 92, 35, t0).redraw);
+        assert!(ui.eco_mode);
+        assert!(
+            send_at(
+                &mut ui,
+                MouseEventKind::Down(MouseButton::Left),
+                104,
+                35,
+                t0
+            )
+            .redraw
+        );
+        assert!(ui.show_help);
+        let quit_out = send_at(
+            &mut ui,
+            MouseEventKind::Down(MouseButton::Left),
+            114,
+            35,
+            t0,
+        );
+        // With Help open, clicking `[q] Quit` dispatches `q` which closes Help instead of quitting.
+        assert!(quit_out.redraw && !quit_out.quit);
+        assert!(!ui.show_help);
+        let quit_real = send_at(
+            &mut ui,
+            MouseEventKind::Down(MouseButton::Left),
+            114,
+            35,
+            t0,
+        );
+        assert!(quit_real.redraw && quit_real.quit);
+
+        // While typing a table or inspector filter on tab 4, clicking mode chips is ignored
+        // (never typing into the filter), while Esc hint still clears it.
+        ui.active_tab = 4;
+        ui.irix_mode = true;
+        ui.eco_mode = false;
+        ui.proc_ui.show_inspector = false;
+        ui.proc_ui.filter = "fire".to_string();
+        ui.proc_ui.filter_active = true;
+        ui.status_hitboxes = vec![
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "Esc",
+                x_start: 1,
+                x_end: 12,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "IRIX",
+                x_start: 80,
+                x_end: 86,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "ECO",
+                x_start: 90,
+                x_end: 95,
+                row: 35,
+            },
+        ];
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 82, 35, t0).redraw);
+        assert_eq!(ui.proc_ui.filter, "fire");
+        assert!(ui.irix_mode);
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 92, 35, t0).redraw);
+        assert_eq!(ui.proc_ui.filter, "fire");
+        assert!(!ui.eco_mode);
+
+        ui.proc_ui.filter.clear();
+        ui.proc_ui.filter_active = false;
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.inspector_filter = "tcp".to_string();
+        ui.proc_ui.inspector_filter_active = true;
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 82, 35, t0).redraw);
+        assert_eq!(ui.proc_ui.inspector_filter, "tcp");
+        assert!(ui.irix_mode);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 35, t0).redraw);
+        assert!(ui.proc_ui.inspector_filter.is_empty());
+        assert!(!ui.proc_ui.inspector_filter_active);
+        assert!(paused);
+    }
+
+    #[test]
+    fn tree_right_click_folds_sub_branches_and_leaf_parents() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut root = mk_proc_fixture(1, "root", 80.0);
+        root.ppid = 0;
+        let mut branch = mk_proc_fixture(100, "branch", 40.0);
+        branch.ppid = 1;
+        let mut leaf = mk_proc_fixture(101, "leaf", 10.0);
+        leaf.ppid = 100;
+        let mut orphan = mk_proc_fixture(200, "orphan", 5.0);
+        orphan.ppid = 0;
+        let state = test_state_with_procs(vec![root, branch, leaf, orphan]);
+
+        let mut ui = UiState {
+            active_tab: 4,
+            ..Default::default()
+        };
+        ui.proc_ui.tree_view = true;
+        ui.proc_ui.table_area = Rect::new(0, 5, 120, 10);
+        // Display rows order (CPU desc): 0=root(1), 1=branch(100), 2=leaf(101), 3=orphan(200)
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let t0 = Instant::now();
+
+        let mut rclick = |ui: &mut UiState, row: u16| {
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Right),
+                    column: 12,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                t0,
+            )
+        };
+
+        // Right-clicking childless orphan root (row 8) is a no-op without mutating selection.
+        ui.proc_ui.selected = 0;
+        ui.proc_ui.selected_pid = Some(1);
+        assert!(!rclick(&mut ui, 8).redraw);
+        assert_eq!(ui.proc_ui.selected, 0);
+        assert_eq!(ui.proc_ui.selected_pid, Some(1));
+
+        // Right-clicking sub-branch parent (row 6, PID 100) collapses only PID 100, then expands.
+        assert!(rclick(&mut ui, 6).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        assert!(!ui.proc_ui.collapsed_pids.contains(&1));
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Collapsed PID 100")
+        );
+        assert!(rclick(&mut ui, 6).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Expanded PID 100")
+        );
+
+        // Right-clicking leaf under sub-branch (row 7, PID 101) folds its parent branch (PID 100).
+        ui.proc_ui.selected = 2;
+        ui.proc_ui.selected_pid = Some(101);
+        assert!(rclick(&mut ui, 7).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&100));
+        assert!(!ui.proc_ui.collapsed_pids.contains(&1));
+        assert_eq!(ui.proc_ui.selected, 1);
+        assert_eq!(ui.proc_ui.selected_pid, Some(100));
+        assert_eq!(
+            ui.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Collapsed PID 100")
+        );
+        assert!(rclick(&mut ui, 6).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
+
+        // Right-clicking root (row 5, PID 1) collapses and re-expands root.
+        assert!(rclick(&mut ui, 5).redraw);
+        assert!(ui.proc_ui.collapsed_pids.contains(&1));
+        assert!(rclick(&mut ui, 5).redraw);
+        assert!(ui.proc_ui.collapsed_pids.is_empty());
     }
 }

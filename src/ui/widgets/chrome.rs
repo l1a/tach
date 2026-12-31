@@ -305,17 +305,27 @@ fn measure_hints(items: &[(&str, &str)], item_sep_w: usize, key_sep_w: usize) ->
     1 + body + items.len().saturating_sub(1) * item_sep_w
 }
 
+/// Hitbox returned for each clickable shortcut or mode chip rendered by [`render_status_bar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusBarHitbox {
+    pub key: &'static str,
+    pub x_start: u16,
+    pub x_end: u16,
+    pub row: u16,
+}
+
 /// Renders the keycap-grammar bottom status bar with width-adaptive hints and mode chips.
 pub fn render_status_bar(
     buf: &mut Buffer,
     area: Rect,
-    hints: &StatusHints<'_>,
-    mode_chips: &[(&str, bool)],
+    hints: &StatusHints<'static>,
+    mode_chips: &[(&'static str, bool)],
     toast: Option<&str>,
     theme: &Theme,
-) {
+) -> Vec<StatusBarHitbox> {
+    let mut hitboxes = Vec::new();
     if area.width == 0 || area.height == 0 {
-        return;
+        return hitboxes;
     }
     let bg_style = if theme.no_color {
         Style::default()
@@ -400,9 +410,12 @@ pub fn render_status_bar(
 
     let mut spans: Vec<Span<'_>> = Vec::new();
     spans.push(Span::styled(" ", bg_style));
+    let hints_limit = area.x.saturating_add(hints_budget as u16);
+    let mut cur_x = area.x.saturating_add(1);
     for (i, (key, label)) in chosen.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(item_sep, bg_style));
+            cur_x = cur_x.saturating_add(item_sep.chars().count() as u16);
         }
         let key_style = if theme.no_color {
             Style::default().add_modifier(Modifier::BOLD)
@@ -412,6 +425,18 @@ pub fn render_status_bar(
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD)
         };
+        let item_w =
+            (key.chars().count() + 2 + key_sep.chars().count() + label.chars().count()) as u16;
+        let x_end = cur_x.saturating_add(item_w).min(hints_limit);
+        if cur_x < x_end {
+            hitboxes.push(StatusBarHitbox {
+                key,
+                x_start: cur_x,
+                x_end,
+                row: area.y,
+            });
+        }
+        cur_x = cur_x.saturating_add(item_w);
         spans.push(Span::styled(format!("[{key}]"), key_style));
         spans.push(Span::styled(format!("{key_sep}{label}"), bg_style));
     }
@@ -436,7 +461,12 @@ pub fn render_status_bar(
             buf[(x - 1, area.y)].set_char(' ').set_style(bg_style);
         }
         buf.set_string(x, area.y, &clipped, style);
-        return;
+        let toast_start = if x > area.x { x - 1 } else { x };
+        hitboxes.retain_mut(|h| {
+            h.x_end = h.x_end.min(toast_start);
+            h.x_start < h.x_end
+        });
+        return hitboxes;
     }
 
     if right_reserve > 0 {
@@ -450,7 +480,24 @@ pub fn render_status_bar(
                 .add_modifier(Modifier::BOLD)
         };
         buf.set_string(rx, area.y, &chips_text, style);
+        let mut cx = rx;
+        for &(chip, active) in mode_chips {
+            if active {
+                let w = (chip.chars().count() + 2) as u16;
+                let x_end = cx.saturating_add(w).min(area.right());
+                if cx < x_end {
+                    hitboxes.push(StatusBarHitbox {
+                        key: chip,
+                        x_start: cx,
+                        x_end,
+                        row: area.y,
+                    });
+                }
+                cx = cx.saturating_add(w + 1);
+            }
+        }
     }
+    hitboxes
 }
 
 /// Formats a compact scroll range and directional cue (`1–22/31 ↓`), or `None` when everything fits.
@@ -639,7 +686,7 @@ mod tests {
             extra: &[("r", "Refresh"), ("T", "Theme"), ("Enter", "Procs")],
             tail: &[("?", "Help"), ("q", "Quit")],
         };
-        render_status_bar(&mut buf, area, &hints, &[("STACKED", true)], None, &theme);
+        let hits = render_status_bar(&mut buf, area, &hints, &[("STACKED", true)], None, &theme);
         let line: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(
             line.contains("Quit [STACKED]") || line.contains("Quit  [STACKED]"),
@@ -653,11 +700,24 @@ mod tests {
             !line.contains("Refresh"),
             "extra Refresh should be omitted cleanly at 80 cols with [STACKED]: {line:?}"
         );
+        let chip_hit = hits
+            .iter()
+            .find(|h| h.key == "STACKED")
+            .expect("STACKED chip hitbox");
+        let chip_slice: String = (chip_hit.x_start..chip_hit.x_end)
+            .map(|x| buf[(x, chip_hit.row)].symbol())
+            .collect();
+        assert_eq!(chip_slice, "[STACKED]");
+        let help_hit = hits.iter().find(|h| h.key == "?").expect("? hint hitbox");
+        let help_slice: String = (help_hit.x_start..help_hit.x_end)
+            .map(|x| buf[(x, help_hit.row)].symbol())
+            .collect();
+        assert!(help_slice.starts_with("[?]") && help_slice.ends_with("Help"));
 
         // Wide 120-col terminal progressively reveals extra hints while keeping tail last.
         let wide_area = Rect::new(0, 0, 120, 1);
         let mut wide_buf = Buffer::empty(wide_area);
-        render_status_bar(
+        let wide_hits = render_status_bar(
             &mut wide_buf,
             wide_area,
             &hints,
@@ -674,16 +734,48 @@ mod tests {
                 && wide_line.contains("Quit"),
             "expected extra hints and pinned tail at 120 cols: {wide_line:?}"
         );
+        let refresh_hit = wide_hits
+            .iter()
+            .find(|h| h.key == "r")
+            .expect("Refresh hint hitbox");
+        let refresh_text: String = (refresh_hit.x_start..refresh_hit.x_end)
+            .map(|x| wide_buf[(x, refresh_hit.row)].symbol())
+            .collect();
+        assert_eq!(refresh_text, "[r] Refresh");
+
+        // Multiple active mode chips each receive exact hitboxes.
+        let multi_area = Rect::new(0, 0, 132, 1);
+        let mut multi_buf = Buffer::empty(multi_area);
+        let multi_hits = render_status_bar(
+            &mut multi_buf,
+            multi_area,
+            &hints,
+            &[("PAUSED", true), ("STACKED", true)],
+            None,
+            &theme,
+        );
+        for (key, expected) in [("PAUSED", "[PAUSED]"), ("STACKED", "[STACKED]")] {
+            let h = multi_hits
+                .iter()
+                .find(|h| h.key == key)
+                .expect("mode chip hitbox");
+            let text: String = (h.x_start..h.x_end)
+                .map(|x| multi_buf[(x, h.row)].symbol())
+                .collect();
+            assert_eq!(text, expected);
+        }
 
         // Narrow 48-col terminal drops whole hints instead of mid-word clipping and preserves tail.
         let narrow_area = Rect::new(0, 0, 48, 1);
         let mut narrow_buf = Buffer::empty(narrow_area);
-        render_status_bar(&mut narrow_buf, narrow_area, &hints, &[], None, &theme);
+        let narrow_hits =
+            render_status_bar(&mut narrow_buf, narrow_area, &hints, &[], None, &theme);
         let narrow_line: String = (0..48).map(|x| narrow_buf[(x, 0)].symbol()).collect();
         assert!(
             narrow_line.contains("Help") && narrow_line.contains("Quit"),
             "expected pinned tail preserved at 48 cols: {narrow_line:?}"
         );
+        assert!(narrow_hits.iter().any(|h| h.key == "q"));
 
         // Very narrow modal (empty tail) clips its first primary hint rather than going blank.
         let modal_hints = StatusHints {
@@ -693,11 +785,41 @@ mod tests {
         };
         let tiny_area = Rect::new(0, 0, 12, 1);
         let mut tiny_buf = Buffer::empty(tiny_area);
-        render_status_bar(&mut tiny_buf, tiny_area, &modal_hints, &[], None, &theme);
+        let tiny_hits =
+            render_status_bar(&mut tiny_buf, tiny_area, &modal_hints, &[], None, &theme);
         let tiny_line: String = (0..12).map(|x| tiny_buf[(x, 0)].symbol()).collect();
         assert!(
             tiny_line.contains("[Esc/?/h/q]"),
             "expected clipped modal hint instead of blank bar at 12 cols: {tiny_line:?}"
+        );
+        assert_eq!(tiny_hits.len(), 1);
+        assert_eq!(tiny_hits[0].key, "Esc/?/h/q");
+        assert_eq!(tiny_hits[0].x_start, 1);
+        assert_eq!(tiny_hits[0].x_end, 12);
+
+        // Active toast trims/drops overlapping hint hitboxes so clicking the toast cannot quit.
+        let toast_msg = "Overview GPU: Auto";
+        let toast_area = Rect::new(0, 0, 80, 1);
+        let mut toast_buf = Buffer::empty(toast_area);
+        let toast_hits = render_status_bar(
+            &mut toast_buf,
+            toast_area,
+            &hints,
+            &[("STACKED", true)],
+            Some(toast_msg),
+            &theme,
+        );
+        let toast_x = toast_area
+            .right()
+            .saturating_sub(toast_msg.chars().count() as u16 + 1);
+        let toast_start = toast_x.saturating_sub(1);
+        assert!(
+            toast_hits.iter().all(|h| h.x_end <= toast_start),
+            "expected no hitbox overlapping toast ({toast_start}..): {toast_hits:?}"
+        );
+        assert!(
+            !toast_hits.iter().any(|h| h.key == "q"),
+            "expected covered [q] Quit hitbox to be dropped: {toast_hits:?}"
         );
     }
 }

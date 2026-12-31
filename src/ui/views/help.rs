@@ -59,11 +59,11 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
         0 => {
             let mut entries = vec![("m", "Toggle mirrored / stacked I/O waves")];
             if ctx.multi_gpu {
-                entries.push(("G / Esc", "Cycle / pin featured GPU (Esc resets to Auto)"));
+                entries.push(("G / Click", "Cycle / pin GPU (Esc or right-click resets)"));
             } else if ctx.overview_gpu_pinned {
                 entries.push(("Esc", "Reset pinned Overview GPU to Auto"));
             }
-            entries.push(("Enter", "Jump to Processes tab"));
+            entries.push(("Enter", "Jump to Processes (or click a Top Process row)"));
             Some(HelpSection {
                 title: "Overview",
                 entries,
@@ -71,7 +71,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
         }
         1 => Some(HelpSection {
             title: "CPU",
-            entries: vec![("Enter", "Jump to Processes tab")],
+            entries: vec![("Enter", "Jump to Processes (or click a Top Process row)")],
         }),
         2 if ctx.gpu_has_processes => Some(HelpSection {
             title: "GPU/NPU",
@@ -85,7 +85,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
                     "Cycle GPU Processes sort column (or click header)",
                 ),
                 ("R", "Reverse GPU Processes sort order"),
-                ("i / Enter", "Inspect selected GPU process in Processes tab"),
+                ("i / Enter", "Inspect GPU process (or double-click row)"),
             ],
         }),
         3 => Some(HelpSection {
@@ -110,7 +110,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
             let mut entries = vec![
                 (
                     "Esc / i / Enter",
-                    "Close Inspector (Esc clears active filter first)",
+                    "Close Inspector (Esc/R-click clears filter first)",
                 ),
                 (
                     "↑/↓ j/k",
@@ -118,7 +118,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
                 ),
                 ("←/→ [ ]", "Switch previous / next process (or click strip)"),
                 ("/", "Filter sockets & environment vars (Esc clears)"),
-                ("e", "Toggle Environment viewer (masked by default)"),
+                ("e", "Toggle Environment viewer (or click heading)"),
             ];
             if ctx.show_env {
                 entries.push(("v", "Reveal / mask sensitive environment values"));
@@ -145,7 +145,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
                 ("t", "Toggle process tree / flat view"),
             ];
             if ctx.tree_foldable {
-                entries.push(("z / Z", "Collapse / expand selected or all subtrees"));
+                entries.push(("z / Z", "Fold selected / all subtrees (or right-click)"));
             }
             entries.extend([
                 ("s/S </> ←/→", "Cycle sort column (or click column header)"),
@@ -154,7 +154,7 @@ pub(crate) fn help_sections(ctx: &HelpContext) -> Vec<HelpSection> {
                     "Sort: CPU / GPU / Mem / PID / User / Up / Name / I/O",
                 ),
                 ("r / R", "Reverse sort direction"),
-                ("i / Enter", "Open Process Inspector for selected process"),
+                ("i / Enter", "Open Process Inspector (or double-click row)"),
                 ("K / x", "Open signal dialog for selected process"),
             ]);
             Some(HelpSection {
@@ -389,7 +389,7 @@ mod tests {
         assert!(all_keys(&ov_single).contains(&"E"));
         assert!(all_keys(&ov_single).contains(&"Enter"));
         assert!(all_keys(&ov_single).contains(&"r"));
-        assert!(!all_keys(&ov_single).contains(&"G / Esc"));
+        assert!(!all_keys(&ov_single).contains(&"G / Click"));
         assert!(!all_keys(&ov_single).contains(&"Esc"));
         assert!(!all_keys(&ov_single).contains(&"n / d / Click"));
         assert!(!all_keys(&ov_single).contains(&"t"));
@@ -401,7 +401,7 @@ mod tests {
             multi_gpu: true,
             ..Default::default()
         };
-        assert!(all_keys(&ov_multi).contains(&"G / Esc"));
+        assert!(all_keys(&ov_multi).contains(&"G / Click"));
 
         let ov_pinned = HelpContext {
             active_tab: 0,
@@ -409,7 +409,7 @@ mod tests {
             ..Default::default()
         };
         assert!(all_keys(&ov_pinned).contains(&"Esc"));
-        assert!(!all_keys(&ov_pinned).contains(&"G / Esc"));
+        assert!(!all_keys(&ov_pinned).contains(&"G / Click"));
 
         // CPU.
         let cpu = HelpContext {
@@ -465,7 +465,7 @@ mod tests {
         assert!(all_keys(&io).contains(&"↑/↓ j/k"));
         assert!(all_keys(&io).contains(&"←/→ [ ]"));
         assert!(all_keys(&io).contains(&"r"));
-        assert!(!all_keys(&io).contains(&"G / Esc"));
+        assert!(!all_keys(&io).contains(&"G / Click"));
         assert!(!all_keys(&io).contains(&"t"));
         assert!(!all_keys(&io).contains(&"K / x"));
 

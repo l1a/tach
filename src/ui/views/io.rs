@@ -85,6 +85,8 @@ pub struct IoUiState {
     pub net_scroll: usize,
     pub disk_scroll: usize,
     pub fs_scroll: usize,
+    pub net_header_area: Rect,
+    pub disk_header_area: Rect,
     pub net_area: Rect,
     pub disk_area: Rect,
     pub fs_area: Rect,
@@ -220,6 +222,8 @@ pub fn render(
     theme: &Theme,
 ) {
     if area.width < 16 || area.height < 10 {
+        io_ui.net_header_area = Rect::default();
+        io_ui.disk_header_area = Rect::default();
         io_ui.net_area = Rect::default();
         io_ui.disk_area = Rect::default();
         io_ui.fs_area = Rect::default();
@@ -311,6 +315,8 @@ pub fn render(
         disk_chunks[4].height + disk_chunks[5].height,
     );
 
+    io_ui.net_header_area = net_chunks[0];
+    io_ui.disk_header_area = disk_chunks[0];
     let multi_overflow = io_ui.overflow_count() > 1;
     render_net_side(
         buf,

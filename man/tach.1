@@ -1,4 +1,4 @@
-.TH "TACH" "1" "" "tach 0.3.23" "System Monitor"
+.TH "TACH" "1" "" "tach 0.3.24" "System Monitor"
 
 .SH "NAME"
 .PP
@@ -139,7 +139,7 @@ Toggle between mirrored dual\-horizon and stacked I/O wave layouts (Overview and
 .RE
 \fB`\f[CR]G\fP`\fP
 .RS
-Cycle or pin the featured GPU on `\f[CR]Overview\fP` (when multiple GPUs exist; `\f[CR]Esc\fP` resets to Auto)\.
+Cycle or pin the featured GPU on `\f[CR]Overview\fP` (when multiple GPUs exist; click the GPU panel on `\f[CR]Overview\fP` to cycle, `\f[CR]Esc\fP` or right\-click resets to Auto)\.
 .RE
 \fB`\f[CR]r\fP`\fP
 .RS
@@ -154,6 +154,20 @@ Toggle the tab\-aware help overlay for the current tab or view\.
 Quit \fBtach\fP\.
 .RE
 
+.SS "Overview (1) & CPU (2)"
+\fBClick GPU panel (Overview, multi\-GPU)\fP
+.RS
+Cycle or pin the featured GPU (right\-click or `\f[CR]Esc\fP` resets to Auto)\.
+.RE
+\fBClick `\f[CR]Top Processes\fP` row / header\fP
+.RS
+Clicking a `\f[CR]Top Processes\fP` row on `\f[CR]Overview\fP` or `\f[CR]CPU\fP` jumps to `\f[CR]Processes\fP` and opens the Process Inspector for that PID (clearing any blocking filter); clicking the header jumps to `\f[CR]Processes\fP`\.
+.RE
+\fBRight\-click `\f[CR]Net\fP` / `\f[CR]Disk\fP` wave header (Overview)\fP
+.RS
+Unpin an active network interface or disk device wave back to aggregate view\.
+.RE
+
 .SS "GPU/NPU Tab (3)"
 \fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
@@ -165,7 +179,7 @@ Cycle or reverse the `\f[CR]GPU Processes\fP` sort column (`\f[CR]GPU%\fP`, `\f[
 .RE
 \fB`\f[CR]Enter\fP`, `\f[CR]i\fP`\fP
 .RS
-Jump to `\f[CR]Processes\fP` and open the Process Inspector for the selected GPU process (clearing any active process filter if it hides that PID)\.
+Jump to `\f[CR]Processes\fP` and open the Process Inspector for the selected GPU process (double\-clicking a row also inspects it; clears any active process filter if it hides that PID)\.
 .RE
 
 .SS "Net/Disk Tab (4)"
@@ -177,19 +191,19 @@ Scroll the focused overflowing pane (`\f[CR]Interfaces\fP`, `\f[CR]Devices\fP`, 
 .RS
 Switch scroll focus between `\f[CR]Interfaces\fP`, `\f[CR]Devices\fP`, and `\f[CR]Filesystems\fP`\. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`\f[CR]*\fP`)\.
 .RE
-\fB`\f[CR]n\fP` / `\f[CR]d\fP` / click row / `\f[CR]Esc\fP`\fP
+\fB`\f[CR]n\fP` / `\f[CR]d\fP` / click row or wave header / right\-click / `\f[CR]Esc\fP`\fP
 .RS
-Cycle or toggle pinning of a specific network interface (`\f[CR]n\fP`) or disk device (`\f[CR]d\fP`) to drive the `\f[CR]Network\fP`/`\f[CR]Disk I/O\fP` (and `\f[CR]Overview\fP`) wave panels\. Click an interface or device row to toggle its pin, or press `\f[CR]Esc\fP` to reset both to aggregate view\.
+Cycle or toggle pinning of a specific network interface (`\f[CR]n\fP` or click the `\f[CR]Network\fP` wave header) or disk device (`\f[CR]d\fP` or click the `\f[CR]Disk I/O\fP` wave header) to drive the wave panels (and `\f[CR]Overview\fP`)\. Click an interface or device row to toggle its pin, right\-click the wave header or pane to unpin back to aggregate view, or press `\f[CR]Esc\fP` to reset both\.
 .RE
 
 .SS "Processes Tab (5)"
 \fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP
 .RS
-Move row selection down, up, by half\-page/page, or to top/bottom in the table (mouse click and scroll wheel are also supported)\. When the Process Inspector is open, these keys scroll the inspector data pane directly (`\f[CR]Left\fP`/`\f[CR]Right\fP`, `\f[CR][\fP`/`\f[CR]]\fP`, or clicking/wheeling the 3\-row continuity strip switch processes)\.
+Move row selection down, up, by half\-page/page, or to top/bottom in the table (mouse click selects, double\-click opens the Inspector, and scroll wheel scrolls)\. When the Process Inspector is open, these keys scroll the inspector data pane directly (`\f[CR]Left\fP`/`\f[CR]Right\fP`, `\f[CR][\fP`/`\f[CR]]\fP`, or clicking/wheeling the 3\-row continuity strip switch processes; clicking `\f[CR][Esc/i]\fP` or right\-clicking closes the Inspector, clearing any active inspector filter first)\.
 .RE
 \fB`\f[CR]/\fP`\fP
 .RS
-Enter live filter mode (`\f[CR]Enter\fP` keeps filter, `\f[CR]Esc\fP` clears and exits)\. In the process table, supports whitespace\-separated AND tokens, `\f[CR]!\fP` negation, and field prefixes `\f[CR]user:\fP`/`\f[CR]u:\fP`, `\f[CR]pid:\fP`, `\f[CR]state:\fP`/`\f[CR]s:\fP`, and `\f[CR]cmd:\fP`/`\f[CR]name:\fP` (unrecognized `\f[CR]:\fP` tokens match literal text)\. Inside the Process Inspector, filters `\f[CR]Network & Sockets\fP` rows and `\f[CR]Environment\fP` variables (masked secret values are never matched until revealed with `\f[CR]v\fP`)\.
+Enter live filter mode (`\f[CR]Enter\fP` keeps filter, `\f[CR]Esc\fP` clears and exits; clicking a kept filter bar clears it)\. In the process table, supports whitespace\-separated AND tokens, `\f[CR]!\fP` negation, and field prefixes `\f[CR]user:\fP`/`\f[CR]u:\fP`, `\f[CR]pid:\fP`, `\f[CR]state:\fP`/`\f[CR]s:\fP`, and `\f[CR]cmd:\fP`/`\f[CR]name:\fP` (unrecognized `\f[CR]:\fP` tokens match literal text)\. Inside the Process Inspector, filters `\f[CR]Network & Sockets\fP` rows and `\f[CR]Environment\fP` variables (masked secret values are never matched until revealed with `\f[CR]v\fP`)\.
 .RE
 \fB`\f[CR]t\fP`\fP
 .RS
@@ -197,7 +211,7 @@ Toggle between process tree view and flat table view\.
 .RE
 \fB`\f[CR]z\fP`, `\f[CR]Z\fP`\fP
 .RS
-In unfiltered process tree view, `\f[CR]z\fP` collapses or expands the selected parent row's subtree (showing `\f[CR]> \.\.\. [+N]\fP`), and `\f[CR]Z\fP` toggles collapsing or expanding all parent subtrees\.
+In unfiltered process tree view, `\f[CR]z\fP` (or right\-clicking a branch or child row; leaves fold their parent) collapses or expands the selected parent row's subtree (showing `\f[CR]> \.\.\. [+N]\fP`), and `\f[CR]Z\fP` toggles collapsing or expanding all parent subtrees\.
 .RE
 \fB`\f[CR]s\fP` / `\f[CR]>\fP` (`\f[CR]S\fP` / `\f[CR]<\fP`), `\f[CR]Left\fP` / `\f[CR]Right\fP`\fP
 .RS
@@ -217,7 +231,7 @@ Toggle the full\-tab process detail inspector (`\f[CR]Esc\fP`, `\f[CR]i\fP`, or 
 .RE
 \fB`\f[CR]e\fP`, `\f[CR]v\fP`\fP
 .RS
-Inside the Process Inspector, `\f[CR]e\fP` toggles the on\-demand environment viewer (fetched once per open via PID\-reuse\-safe `\f[CR]inspect_process_env\fP`, never polled automatically or emitted in `\f[CR]\-\-json\fP`/`\f[CR]\-\-jsonl\fP`, and automatically cleared on close, tab switch, or process switch)\. Sensitive values are masked by default; `\f[CR]v\fP` toggles revealing or re\-masking them\.
+Inside the Process Inspector, `\f[CR]e\fP` (or clicking the `\f[CR]Environment\fP` heading) toggles the on\-demand environment viewer (fetched once per open via PID\-reuse\-safe `\f[CR]inspect_process_env\fP`, never polled automatically or emitted in `\f[CR]\-\-json\fP`/`\f[CR]\-\-jsonl\fP`, and automatically cleared on close, tab switch, or process switch)\. Sensitive values are masked by default; `\f[CR]v\fP` (or clicking `\f[CR]v reveal\fP` / `\f[CR]v mask\fP` on the heading) toggles revealing or re\-masking them\.
 .RE
 \fB`\f[CR]y\fP`, `\f[CR]Y\fP`\fP
 .RS
@@ -225,8 +239,12 @@ Inside the Process Inspector, copy the command line (`\f[CR]y\fP`) or a compact 
 .RE
 \fB`\f[CR]K\fP`, `\f[CR]x\fP`\fP
 .RS
-Open the PID\-reuse\-safe signal confirmation modal (`\f[CR]j\fP`/`\f[CR]k\fP` or `\f[CR]Up\fP`/`\f[CR]Down\fP` to choose signal, `\f[CR]Enter\fP` to send, `\f[CR]Esc\fP`/`\f[CR]q\fP` to cancel)\.
+Open the PID\-reuse\-safe signal confirmation modal (`\f[CR]j\fP`/`\f[CR]k\fP`, `\f[CR]Up\fP`/`\f[CR]Down\fP`, scroll wheel, or click to choose signal; `\f[CR]Enter\fP` to send; `\f[CR]Esc\fP`/`\f[CR]q\fP`, right\-click, or click outside to cancel)\.
 .RE
+
+.SS "Mouse Shortcuts"
+.PP
+The top 2\-row tab bar supports clicking either row to switch tabs and scrolling the wheel to cycle tabs\. Status bar hints and active mode chips (`\f[CR][PAUSED]\fP`, `\f[CR][ECO]\fP`, `\f[CR][IRIX]\fP`, `\f[CR][STACKED]\fP`) are clickable where unambiguous\. Clicking or right\-clicking the Help overlay dismisses it, and mouse events are swallowed while Help or Signal modals are open\.
 
 .SS "Sensors Tab (6)"
 \fB`\f[CR]j\fP` / `\f[CR]Down\fP`, `\f[CR]k\fP` / `\f[CR]Up\fP`, `\f[CR]PgUp\fP` / `\f[CR]PgDn\fP`, `\f[CR]Ctrl\-U\fP` / `\f[CR]Ctrl\-D\fP`, `\f[CR]Home\fP` / `\f[CR]End\fP`\fP

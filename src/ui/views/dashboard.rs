@@ -34,6 +34,17 @@ use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 use crate::ui::widgets::mem_bar::{SegmentedMemBar, memory_segments};
 
+/// Interactive hitboxes recorded during `1 Overview` rendering for mouse actions.
+#[derive(Debug, Default, Clone)]
+pub struct OverviewUiState {
+    pub gpu_area: Rect,
+    pub net_header_area: Rect,
+    pub disk_header_area: Rect,
+    pub top_procs_header_area: Rect,
+    pub top_procs_area: Rect,
+    pub top_procs_pids: Vec<u32>,
+}
+
 /// Renders the `1 Overview` unified dashboard.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -46,12 +57,14 @@ pub fn render(
     eco_mode: bool,
     overview_gpu_pin: Option<&str>,
     overview_gpu: &mut OverviewGpuState,
+    overview_ui: &mut OverviewUiState,
     pinned_net: Option<&str>,
     pinned_disk: Option<&str>,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
 ) {
+    *overview_ui = OverviewUiState::default();
     if area.width < 16 || area.height < 12 {
         buf.set_string(
             area.x,
@@ -80,6 +93,7 @@ pub fn render(
         scroll_frac,
         overview_gpu_pin,
         overview_gpu,
+        overview_ui,
         anims,
         now,
         theme,
@@ -91,12 +105,13 @@ pub fn render(
         scroll_frac,
         mirrored,
         eco_mode,
+        overview_ui,
         pinned_net,
         pinned_disk,
         now,
         theme,
     );
-    render_top_procs_band(buf, rows[3], state, irix_mode, theme);
+    render_top_procs_band(buf, rows[3], state, irix_mode, overview_ui, theme);
 }
 
 fn render_cpu_band(
@@ -249,6 +264,7 @@ fn render_mem_gpu_band(
     scroll_frac: f64,
     overview_gpu_pin: Option<&str>,
     overview_gpu: &mut OverviewGpuState,
+    overview_ui: &mut OverviewUiState,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
@@ -459,6 +475,7 @@ fn render_mem_gpu_band(
         state.paused,
         now,
     ) {
+        overview_ui.gpu_area = g_area;
         let key = gpu_identity_key(gpu_idx, gpu.card_id.as_deref(), &gpu.name);
         let known = state
             .history
@@ -1197,6 +1214,7 @@ fn render_io_band(
     scroll_frac: f64,
     mirrored: bool,
     eco_mode: bool,
+    overview_ui: &mut OverviewUiState,
     pinned_net: Option<&str>,
     pinned_disk: Option<&str>,
     now: Instant,
@@ -1222,9 +1240,11 @@ fn render_io_band(
         Some(ref name) => format!("Net [{}]", truncate_ellipsis(name, 10)),
         None => "Net".to_string(),
     };
+    let net_header_area = Rect::new(cols[0].x, cols[0].y, cols[0].width, 1);
+    overview_ui.net_header_area = net_header_area;
     draw_section_header_spans(
         buf,
-        Rect::new(cols[0].x, cols[0].y, cols[0].width, 1),
+        net_header_area,
         &net_title,
         &[
             (&tx_str, theme.net_tx),
@@ -1314,9 +1334,11 @@ fn render_io_band(
         .iter()
         .map(|(s, c)| (s.as_str(), *c))
         .collect();
+    let disk_header_area = Rect::new(d_area.x, d_area.y, d_area.width, 1);
+    overview_ui.disk_header_area = disk_header_area;
     draw_section_header_full(
         buf,
-        Rect::new(d_area.x, d_area.y, d_area.width, 1),
+        disk_header_area,
         &disk_title,
         &disk_spans,
         &disk_right,
@@ -1354,6 +1376,7 @@ fn render_top_procs_band(
     area: Rect,
     state: &TelemetryState,
     irix_mode: bool,
+    overview_ui: &mut OverviewUiState,
     theme: &Theme,
 ) {
     let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
@@ -1362,7 +1385,7 @@ fn render_top_procs_band(
         procs.len(),
         format_duration(state.snapshot.uptime_secs)
     );
-    render_top_procs_table(
+    let (header_area, rows_area, pids) = render_top_procs_table(
         buf,
         area,
         procs,
@@ -1371,9 +1394,13 @@ fn render_top_procs_band(
         &metric,
         theme,
     );
+    overview_ui.top_procs_header_area = header_area;
+    overview_ui.top_procs_area = rows_area;
+    overview_ui.top_procs_pids = pids;
 }
 
 /// Renders the shared compact `Top Processes` table used by `1 Overview` and `2 CPU`.
+/// Returns `(header_area, rows_area, displayed_pids)`.
 pub(crate) fn render_top_procs_table(
     buf: &mut Buffer,
     area: Rect,
@@ -1382,17 +1409,18 @@ pub(crate) fn render_top_procs_table(
     irix_mode: bool,
     metric: &str,
     theme: &Theme,
-) {
+) -> (Rect, Rect, Vec<u32>) {
+    let header_area = Rect::new(area.x, area.y, area.width, 1);
     draw_section_header(
         buf,
-        Rect::new(area.x, area.y, area.width, 1),
+        header_area,
         "Top Processes",
         metric,
         theme.accent,
         theme,
     );
     if area.height < 2 {
-        return;
+        return (header_area, Rect::default(), Vec::new());
     }
     let hdr = format!(
         " {:>7} {:<10} {:>6} {:>6} {:>6}  {}",
@@ -1406,12 +1434,14 @@ pub(crate) fn render_top_procs_table(
             .fg(theme.fg_dim)
             .add_modifier(Modifier::BOLD),
     );
-    for (i, p) in procs
-        .iter()
-        .take(area.height.saturating_sub(2) as usize)
-        .enumerate()
-    {
-        let y = area.y + 2 + i as u16;
+    if area.height < 3 {
+        return (header_area, Rect::default(), Vec::new());
+    }
+    let rows_area = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
+    let mut displayed_pids = Vec::with_capacity(rows_area.height as usize);
+    for (i, p) in procs.iter().take(rows_area.height as usize).enumerate() {
+        let y = rows_area.y + i as u16;
+        displayed_pids.push(p.pid);
         let cmd = if p.cmdline.is_empty() {
             &p.name
         } else {
@@ -1439,6 +1469,7 @@ pub(crate) fn render_top_procs_table(
             style,
         );
     }
+    (header_area, rows_area, displayed_pids)
 }
 
 #[cfg(test)]

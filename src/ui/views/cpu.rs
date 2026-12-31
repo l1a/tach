@@ -242,6 +242,14 @@ pub(crate) fn format_cpu_section_title(
     format!("CPU {}", truncate_ellipsis(brand, budget))
 }
 
+/// Interactive hitboxes recorded during `2 CPU` rendering for mouse actions.
+#[derive(Debug, Default, Clone)]
+pub struct CpuUiState {
+    pub top_procs_header_area: Rect,
+    pub top_procs_area: Rect,
+    pub top_procs_pids: Vec<u32>,
+}
+
 /// Renders the `2 CPU` deep-dive view.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -250,10 +258,12 @@ pub fn render(
     state: &TelemetryState,
     scroll_frac: f64,
     irix_mode: bool,
+    cpu_ui: &mut CpuUiState,
     anims: &mut BarAnimations,
     now: Instant,
     theme: &Theme,
 ) {
+    *cpu_ui = CpuUiState::default();
     if area.width < 10 || area.height < 6 {
         return;
     }
@@ -424,7 +434,7 @@ pub fn render(
             procs_h,
         );
         let metric = format!("{} active  Enter: Processes", procs.len());
-        render_top_procs_table(
+        let (header_area, rows_area, pids) = render_top_procs_table(
             buf,
             procs_area,
             procs,
@@ -433,6 +443,9 @@ pub fn render(
             &metric,
             theme,
         );
+        cpu_ui.top_procs_header_area = header_area;
+        cpu_ui.top_procs_area = rows_area;
+        cpu_ui.top_procs_pids = pids;
     }
 }
 
