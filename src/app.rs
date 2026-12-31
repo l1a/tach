@@ -2228,11 +2228,18 @@ fn handle_mouse(
     };
 
     // Priority 1 — clickable status bar hints and active mode chips.
+    let filter_typing = ui.active_tab == 4
+        && (ui.proc_ui.filter_active
+            || (ui.proc_ui.show_inspector && ui.proc_ui.inspector_filter_active));
     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
         && let Some(code) = ui.status_hitboxes.iter().find_map(|hit| {
             (mouse.row == hit.row && mouse.column >= hit.x_start && mouse.column < hit.x_end)
                 .then(|| status_hitbox_key_code(hit.key))
                 .flatten()
+                .filter(|code| {
+                    !filter_typing
+                        || matches!(code, KeyCode::Enter | KeyCode::Backspace | KeyCode::Esc)
+                })
         })
     {
         ui.last_row_click = None;
@@ -4795,6 +4802,53 @@ mod tests {
             t0,
         );
         assert!(quit_real.redraw && quit_real.quit);
+
+        // While typing a table or inspector filter on tab 4, clicking mode chips is ignored
+        // (never typing into the filter), while Esc hint still clears it.
+        ui.active_tab = 4;
+        ui.irix_mode = true;
+        ui.eco_mode = false;
+        ui.proc_ui.show_inspector = false;
+        ui.proc_ui.filter = "fire".to_string();
+        ui.proc_ui.filter_active = true;
+        ui.status_hitboxes = vec![
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "Esc",
+                x_start: 1,
+                x_end: 12,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "IRIX",
+                x_start: 80,
+                x_end: 86,
+                row: 35,
+            },
+            crate::ui::widgets::chrome::StatusBarHitbox {
+                key: "ECO",
+                x_start: 90,
+                x_end: 95,
+                row: 35,
+            },
+        ];
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 82, 35, t0).redraw);
+        assert_eq!(ui.proc_ui.filter, "fire");
+        assert!(ui.irix_mode);
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 92, 35, t0).redraw);
+        assert_eq!(ui.proc_ui.filter, "fire");
+        assert!(!ui.eco_mode);
+
+        ui.proc_ui.filter.clear();
+        ui.proc_ui.filter_active = false;
+        ui.proc_ui.show_inspector = true;
+        ui.proc_ui.inspector_filter = "tcp".to_string();
+        ui.proc_ui.inspector_filter_active = true;
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 82, 35, t0).redraw);
+        assert_eq!(ui.proc_ui.inspector_filter, "tcp");
+        assert!(ui.irix_mode);
+        assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Left), 5, 35, t0).redraw);
+        assert!(ui.proc_ui.inspector_filter.is_empty());
+        assert!(!ui.proc_ui.inspector_filter_active);
         assert!(paused);
     }
 }
