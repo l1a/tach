@@ -461,6 +461,11 @@ pub fn render_status_bar(
             buf[(x - 1, area.y)].set_char(' ').set_style(bg_style);
         }
         buf.set_string(x, area.y, &clipped, style);
+        let toast_start = if x > area.x { x - 1 } else { x };
+        hitboxes.retain_mut(|h| {
+            h.x_end = h.x_end.min(toast_start);
+            h.x_start < h.x_end
+        });
         return hitboxes;
     }
 
@@ -791,5 +796,30 @@ mod tests {
         assert_eq!(tiny_hits[0].key, "Esc/?/h/q");
         assert_eq!(tiny_hits[0].x_start, 1);
         assert_eq!(tiny_hits[0].x_end, 12);
+
+        // Active toast trims/drops overlapping hint hitboxes so clicking the toast cannot quit.
+        let toast_msg = "Overview GPU: Auto";
+        let toast_area = Rect::new(0, 0, 80, 1);
+        let mut toast_buf = Buffer::empty(toast_area);
+        let toast_hits = render_status_bar(
+            &mut toast_buf,
+            toast_area,
+            &hints,
+            &[("STACKED", true)],
+            Some(toast_msg),
+            &theme,
+        );
+        let toast_x = toast_area
+            .right()
+            .saturating_sub(toast_msg.chars().count() as u16 + 1);
+        let toast_start = toast_x.saturating_sub(1);
+        assert!(
+            toast_hits.iter().all(|h| h.x_end <= toast_start),
+            "expected no hitbox overlapping toast ({toast_start}..): {toast_hits:?}"
+        );
+        assert!(
+            !toast_hits.iter().any(|h| h.key == "q"),
+            "expected covered [q] Quit hitbox to be dropped: {toast_hits:?}"
+        );
     }
 }

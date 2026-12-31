@@ -1263,10 +1263,15 @@ fn jump_to_process_inspector(
     collector: &CollectorHandle,
     state: &TelemetryState,
     pid: u32,
-) {
+) -> bool {
     let gpus = state.snapshot.gpus.as_deref().unwrap_or(&[]);
     let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
+    if !procs.iter().any(|p| p.pid == pid) {
+        return false;
+    }
     switch_tab(ui, collector, 4);
+    ui.proc_ui.filter_active = false;
+    ui.proc_ui.reset_inspector_filter();
     let visible = build_display_rows(procs, gpus, &ui.proc_ui)
         .iter()
         .any(|r| r.proc.pid == pid);
@@ -1276,15 +1281,17 @@ fn jump_to_process_inspector(
         }
         expand_ancestors(pid, procs, &mut ui.proc_ui);
     }
-    if let Some(pos) = build_display_rows(procs, gpus, &ui.proc_ui)
+    let Some(pos) = build_display_rows(procs, gpus, &ui.proc_ui)
         .iter()
         .position(|r| r.proc.pid == pid)
-    {
-        ui.proc_ui.selected = pos;
-    }
+    else {
+        return false;
+    };
+    ui.proc_ui.selected = pos;
     ui.proc_ui.selected_pid = Some(pid);
     ui.proc_ui.show_inspector = true;
     ui.proc_ui.inspector_scroll = 0;
+    true
 }
 
 fn status_hitbox_key_code(key: &str) -> Option<KeyCode> {
@@ -1999,7 +2006,7 @@ fn handle_key(
             let procs = state.snapshot.processes.as_deref().unwrap_or(&[]);
             if let Some(pid) = selected_gpu_proc_pid(gpus, procs, &state.static_hw.gpus, &ui.gpu_ui)
             {
-                jump_to_process_inspector(ui, collector, state, pid);
+                let _ = jump_to_process_inspector(ui, collector, state, pid);
             }
         }
         KeyCode::Enter if matches!(ui.active_tab, 0 | 1) => {
@@ -2331,8 +2338,7 @@ fn handle_mouse(
                     let row = (mouse.row - ui.overview_ui.top_procs_area.y) as usize;
                     if let Some(&pid) = ui.overview_ui.top_procs_pids.get(row) {
                         ui.last_row_click = None;
-                        jump_to_process_inspector(ui, collector, state, pid);
-                        return redraw(true);
+                        return redraw(jump_to_process_inspector(ui, collector, state, pid));
                     }
                     return redraw(false);
                 }
@@ -2352,8 +2358,7 @@ fn handle_mouse(
                     let row = (mouse.row - ui.cpu_ui.top_procs_area.y) as usize;
                     if let Some(&pid) = ui.cpu_ui.top_procs_pids.get(row) {
                         ui.last_row_click = None;
-                        jump_to_process_inspector(ui, collector, state, pid);
-                        return redraw(true);
+                        return redraw(jump_to_process_inspector(ui, collector, state, pid));
                     }
                     return redraw(false);
                 }
@@ -2397,7 +2402,7 @@ fn handle_mouse(
                         if let Some(pid) =
                             selected_gpu_proc_pid(gpus, procs, &state.static_hw.gpus, &ui.gpu_ui)
                         {
-                            jump_to_process_inspector(ui, collector, state, pid);
+                            let _ = jump_to_process_inspector(ui, collector, state, pid);
                         }
                     } else {
                         ui.last_row_click = Some((2, clicked, now));
@@ -2646,7 +2651,7 @@ fn handle_mouse(
                     let rows = build_display_rows(procs, gpus, &ui.proc_ui);
                     let clicked =
                         ui.proc_ui.scroll + (mouse.row - ui.proc_ui.table_area.y) as usize;
-                    if clicked >= rows.len() {
+                    if clicked >= rows.len() || !rows[clicked].has_children {
                         return redraw(false);
                     }
                     ui.proc_ui.selected = clicked;
@@ -2831,6 +2836,7 @@ fn cycle_theme(
 fn switch_tab(ui: &mut UiState, collector: &CollectorHandle, idx: usize) {
     let next = idx.min(5);
     if next != 4 {
+        ui.proc_ui.filter_active = false;
         ui.proc_ui.show_inspector = false;
         ui.proc_ui.inspector_scroll = 0;
         ui.proc_ui.reset_env_view();
@@ -4276,8 +4282,10 @@ mod tests {
             .redraw
         );
 
-        // Clicking Top Processes row on Overview opens Inspector (clearing blocking filter).
+        // Clicking Top Processes row on Overview opens Inspector (clearing blocking filter and
+        // disabling active filter input mode).
         ui.proc_ui.filter = "alpha".to_string();
+        ui.proc_ui.filter_active = true;
         assert!(
             handle_mouse(
                 MouseEvent {
@@ -4304,6 +4312,41 @@ mod tests {
         assert!(ui.proc_ui.show_inspector);
         assert_eq!(ui.proc_ui.selected_pid, Some(200));
         assert!(ui.proc_ui.filter.is_empty());
+        assert!(!ui.proc_ui.filter_active);
+
+        // Switching away from Processes clears active filter input mode.
+        ui.proc_ui.filter_active = true;
+        switch_tab(&mut ui, &collector, 0);
+        assert!(!ui.proc_ui.filter_active);
+
+        // Clicking a stale Top Processes row whose PID exited is a no-op.
+        ui.proc_ui.show_inspector = false;
+        ui.overview_ui.top_procs_pids = vec![999_999, 200];
+        assert!(
+            !handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 28,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        );
+        assert_eq!(ui.active_tab, 0);
+        assert!(!ui.proc_ui.show_inspector);
+        ui.overview_ui.top_procs_pids = vec![100, 200];
 
         // Clicking Top Processes header on Overview jumps to Processes table.
         ui.active_tab = 0;
@@ -4541,6 +4584,13 @@ mod tests {
                     at,
                 )
             };
+
+        // Right-clicking a leaf row does not mutate selection or request a redraw.
+        ui.proc_ui.selected = 0;
+        ui.proc_ui.selected_pid = Some(100);
+        assert!(!send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 6, t0).redraw);
+        assert_eq!(ui.proc_ui.selected, 0);
+        assert_eq!(ui.proc_ui.selected_pid, Some(100));
 
         // Right-click collapses and expands parent row in tree view.
         assert!(send_at(&mut ui, MouseEventKind::Down(MouseButton::Right), 10, 5, t0).redraw);
