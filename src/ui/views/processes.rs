@@ -2375,20 +2375,6 @@ fn build_inspector_net_header(
     hist: Option<&InspectedHistory>,
     theme: &Theme,
 ) -> Vec<(String, Color)> {
-    if let Some(h) = hist
-        && (h.net_tx_bytes_per_sec.is_some() || h.net_rx_bytes_per_sec.is_some())
-    {
-        let tx = h.net_tx_bytes_per_sec.unwrap_or(0.0).max(0.0);
-        let rx = h.net_rx_bytes_per_sec.unwrap_or(0.0).max(0.0);
-        if tx + rx > 0.0 {
-            return vec![
-                ("  net ".to_string(), theme.fg_dim),
-                (format!("↑{}", format_bit_rate_compact(tx)), theme.net_tx),
-                (" ".to_string(), theme.fg_dim),
-                (format!("↓{}", format_bit_rate_compact(rx)), theme.net_rx),
-            ];
-        }
-    }
     let Some(d) = detail else {
         return if detail_resolved {
             vec![("  net unavailable".to_string(), theme.fg_dim)]
@@ -2426,14 +2412,28 @@ fn build_inspector_net_header(
     if unix_total > 0 {
         parts.push(format!("{unix_total} Unix"));
     }
-    if !parts.is_empty() {
-        return vec![(format!("  net {}", parts.join(" · ")), theme.fg_muted)];
+    if parts.is_empty() {
+        return match d.sockets_readable {
+            Some(false) => vec![("  net restricted".to_string(), theme.fg_dim)],
+            Some(true) => vec![("  net 0 sock".to_string(), theme.fg_dim)],
+            None => Vec::new(),
+        };
     }
-    match d.sockets_readable {
-        Some(false) => vec![("  net restricted".to_string(), theme.fg_dim)],
-        Some(true) => vec![("  net 0 sock".to_string(), theme.fg_dim)],
-        None => Vec::new(),
+    if let Some(h) = hist
+        && (h.net_tx_bytes_per_sec.is_some() || h.net_rx_bytes_per_sec.is_some())
+    {
+        let tx = h.net_tx_bytes_per_sec.unwrap_or(0.0).max(0.0);
+        let rx = h.net_rx_bytes_per_sec.unwrap_or(0.0).max(0.0);
+        if tx + rx > 0.0 {
+            return vec![
+                ("  net ".to_string(), theme.fg_dim),
+                (format!("↑{}", format_bit_rate_compact(tx)), theme.net_tx),
+                (" ".to_string(), theme.fg_dim),
+                (format!("↓{}", format_bit_rate_compact(rx)), theme.net_rx),
+            ];
+        }
     }
+    vec![(format!("  net {}", parts.join(" · ")), theme.fg_muted)]
 }
 
 fn build_network_card(
@@ -5327,27 +5327,41 @@ mod tests {
             "missing inline Q suffix: {q_texts:?}"
         );
 
-        // Above-the-fold Inspector header summary helper.
+        // Above-the-fold Inspector header summary helper (stale positive rates never mask empty/error states).
+        let mut stale_hist = InspectedHistory::new();
+        stale_hist.net_tx_bytes_per_sec = Some(1024.0);
+        stale_hist.net_rx_bytes_per_sec = Some(2048.0);
         let hdr_active: String =
             build_inspector_net_header(Some(&detail2), true, Some(&hist), &theme)
                 .into_iter()
                 .map(|(s, _)| s)
                 .collect();
         assert!(hdr_active.contains("net ") && hdr_active.contains("TCP"));
-        let hdr_rest: String = build_inspector_net_header(Some(&restricted), true, None, &theme)
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect();
+        let hdr_live: String =
+            build_inspector_net_header(Some(&detail2), true, Some(&stale_hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+        assert!(
+            hdr_live.contains("net ↑") && hdr_live.contains("↓"),
+            "expected live header rate when sockets exist: {hdr_live:?}"
+        );
+        let hdr_rest: String =
+            build_inspector_net_header(Some(&restricted), true, Some(&stale_hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
         assert_eq!(hdr_rest, "  net restricted");
-        let hdr_unavail: String = build_inspector_net_header(None, true, None, &theme)
+        let hdr_unavail: String = build_inspector_net_header(None, true, Some(&stale_hist), &theme)
             .into_iter()
             .map(|(s, _)| s)
             .collect();
         assert_eq!(hdr_unavail, "  net unavailable");
-        let hdr_zero: String = build_inspector_net_header(Some(&zero_open), true, None, &theme)
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect();
+        let hdr_zero: String =
+            build_inspector_net_header(Some(&zero_open), true, Some(&stale_hist), &theme)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
         assert_eq!(hdr_zero, "  net 0 sock");
     }
 }

@@ -38,7 +38,7 @@ pub struct InspectedHistory {
     pub net_rx_bytes_per_sec: Option<f64>,
     pub net_bytes_per_sec: RingSeries,
     net_prev_at: Option<Instant>,
-    net_prev_counters: HashMap<TcpSocketKey, (u64, u64)>,
+    net_prev_counters: HashMap<TcpSocketKey, (u64, u64, Instant)>,
     net_prev_seen_keys: HashSet<TcpSocketKey>,
     net_prev_diag_valid: bool,
     net_seen_any_counters: bool,
@@ -99,15 +99,30 @@ impl InspectedHistory {
         }
     }
 
+    /// Clears live TCP rate readouts and baselines (for example when inspection fails or becomes restricted).
+    pub fn clear_live_net_rate(&mut self) {
+        self.net_tx_bytes_per_sec = None;
+        self.net_rx_bytes_per_sec = None;
+        self.net_prev_at = None;
+        self.net_prev_counters.clear();
+        self.net_prev_seen_keys.clear();
+        self.net_prev_diag_valid = false;
+    }
+
     /// Updates per-process TCP TX/RX byte rates and trend history from one [`ProcessDetail`] snapshot.
     pub fn push_detail(&mut self, detail: &ProcessDetail, now: Instant) {
         if self.target != Some((detail.pid, detail.start_id)) {
+            return;
+        }
+        if detail.sockets_readable == Some(false) {
+            self.clear_live_net_rate();
             return;
         }
         let mut curr_counters: HashMap<TcpSocketKey, (u64, u64)> = HashMap::new();
         let mut curr_seen_keys: HashSet<TcpSocketKey> = HashSet::new();
         let mut all_time_wait = true;
         let mut saw_non_listen_tcp = false;
+        let mut has_non_timewait_missing_counters = false;
 
         for sock in &detail.sockets {
             if !matches!(sock.protocol, SocketProtocol::Tcp | SocketProtocol::Tcp6)
@@ -133,43 +148,54 @@ impl InspectedHistory {
                 let entry = curr_counters.entry(key).or_insert((0, 0));
                 entry.0 = entry.0.max(tx);
                 entry.1 = entry.1.max(rx);
+            } else if sock.state != SocketState::TimeWait {
+                has_non_timewait_missing_counters = true;
             }
         }
         let all_time_wait = saw_non_listen_tcp && all_time_wait;
 
         if !curr_counters.is_empty() {
             self.net_seen_any_counters = true;
-            if let Some(prev_at) = self.net_prev_at {
-                let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-                if dt > 0.0 {
-                    let mut delta_tx = 0u64;
-                    let mut delta_rx = 0u64;
-                    for (&key, &(tx, rx)) in &curr_counters {
-                        if let Some(&(ptx, prx)) = self.net_prev_counters.get(&key) {
-                            if tx >= ptx {
-                                delta_tx = delta_tx.saturating_add(tx - ptx);
-                            }
-                            if rx >= prx {
-                                delta_rx = delta_rx.saturating_add(rx - prx);
-                            }
-                        } else if self.net_prev_diag_valid
-                            && !self.net_prev_seen_keys.contains(&key)
-                        {
-                            delta_tx = delta_tx.saturating_add(tx);
-                            delta_rx = delta_rx.saturating_add(rx);
+            let mut tx_bps_sum = 0.0f64;
+            let mut rx_bps_sum = 0.0f64;
+            let mut saw_window = self.net_prev_at.is_some_and(|t| now > t);
+            for (&key, &(tx, rx)) in &curr_counters {
+                if let Some(&(ptx, prx, sock_prev_at)) = self.net_prev_counters.get(&key) {
+                    let sock_dt = now.saturating_duration_since(sock_prev_at).as_secs_f64();
+                    if sock_dt > 0.0 {
+                        saw_window = true;
+                        if tx >= ptx {
+                            tx_bps_sum += (tx - ptx) as f64 / sock_dt;
+                        }
+                        if rx >= prx {
+                            rx_bps_sum += (rx - prx) as f64 / sock_dt;
                         }
                     }
-                    let tx_bps = delta_tx as f64 / dt;
-                    let rx_bps = delta_rx as f64 / dt;
-                    self.net_tx_bytes_per_sec = Some(tx_bps);
-                    self.net_rx_bytes_per_sec = Some(rx_bps);
-                    self.net_bytes_per_sec.push(tx_bps + rx_bps);
+                } else if self.net_prev_diag_valid
+                    && !self.net_prev_seen_keys.contains(&key)
+                    && let Some(prev_at) = self.net_prev_at
+                {
+                    let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                    if dt > 0.0 {
+                        tx_bps_sum += tx as f64 / dt;
+                        rx_bps_sum += rx as f64 / dt;
+                    }
                 }
             }
+            if saw_window {
+                self.net_tx_bytes_per_sec = Some(tx_bps_sum);
+                self.net_rx_bytes_per_sec = Some(rx_bps_sum);
+                self.net_bytes_per_sec.push(tx_bps_sum + rx_bps_sum);
+            }
+            // Prune closed sockets while preserving baselines of still-open sockets temporarily missing counters.
+            self.net_prev_counters
+                .retain(|k, _| curr_seen_keys.contains(k));
+            for (key, (tx, rx)) in curr_counters {
+                self.net_prev_counters.insert(key, (tx, rx, now));
+            }
             self.net_prev_at = Some(now);
-            self.net_prev_counters = curr_counters;
             self.net_prev_seen_keys = curr_seen_keys;
-            self.net_prev_diag_valid = true;
+            self.net_prev_diag_valid = !has_non_timewait_missing_counters;
         } else if curr_seen_keys.is_empty() || all_time_wait {
             if self.net_seen_any_counters && detail.sockets_readable == Some(true) {
                 if self
@@ -191,6 +217,8 @@ impl InspectedHistory {
                 self.net_prev_diag_valid = detail.sockets_readable == Some(true);
             }
         } else {
+            self.net_prev_counters
+                .retain(|k, _| curr_seen_keys.contains(k));
             self.net_prev_seen_keys.extend(curr_seen_keys);
             self.net_prev_diag_valid = false;
         }
@@ -526,6 +554,8 @@ fn collector_loop(
             }
             if let Some(ref d) = inspected_detail {
                 inspected_history.push_detail(d, Instant::now());
+            } else {
+                inspected_history.clear_live_net_rate();
             }
             if mask.contains(LiveMask::PROCESSES)
                 && let Some(proc) = merged
@@ -1345,7 +1375,7 @@ mod tests {
         assert_eq!(hist.net_bytes_per_sec.len(), 1);
 
         // Next valid tick after transient gap measures socket 50000 from t1 (2s elapsed: +2000/+2000)
-        // and does NOT attribute historical counters of socket 50003 (seen during invalid gap).
+        // and ignores socket 50003 because `net_prev_diag_valid` was false after the invalid gap.
         let t3 = t2 + Duration::from_secs(1);
         hist.push_detail(
             &mk_detail(
@@ -1359,12 +1389,112 @@ mod tests {
             ),
             t3,
         );
-        // Socket 50003 was NOT seen during gap so it counts, while 50000 delta is 2000/2000 over 2s.
+        // Socket 50003 is ignored while `net_prev_diag_valid` is false; socket 50000 delta is 2000/2000 over 2s.
         assert_eq!(hist.net_tx_bytes_per_sec, Some(1000.0));
         assert_eq!(hist.net_rx_bytes_per_sec, Some(1000.0));
 
-        // Transition to all-TIME_WAIT emits 0 bps since counters were previously observed.
-        let t4 = t3 + Duration::from_secs(1);
+        // Partial per-socket counter gap: socket 50000 stays valid while socket 50003 loses counters
+        // for one tick, then returns with +600/+1200 over 2s (300/600 bps) without dropping traffic.
+        let t3_gap = t3 + Duration::from_secs(1);
+        hist.push_detail(
+            &mk_detail(
+                42,
+                420,
+                Some(true),
+                vec![
+                    mk_sock(50000, 443, SocketState::Established, Some(4500), Some(7200)),
+                    mk_sock(50003, 443, SocketState::Established, None, None),
+                ],
+            ),
+            t3_gap,
+        );
+        assert_eq!(hist.net_tx_bytes_per_sec, Some(500.0));
+        assert_eq!(hist.net_rx_bytes_per_sec, Some(200.0));
+
+        let t3_back = t3_gap + Duration::from_secs(1);
+        hist.push_detail(
+            &mk_detail(
+                42,
+                420,
+                Some(true),
+                vec![
+                    mk_sock(50000, 443, SocketState::Established, Some(4600), Some(7300)),
+                    mk_sock(
+                        50003,
+                        443,
+                        SocketState::Established,
+                        Some(10599),
+                        Some(11199),
+                    ),
+                ],
+            ),
+            t3_back,
+        );
+        assert_eq!(hist.net_tx_bytes_per_sec, Some(400.0));
+        assert_eq!(hist.net_rx_bytes_per_sec, Some(700.0));
+
+        // Becoming unreadable clears cached live rates immediately.
+        let t3_restricted = t3_back + Duration::from_secs(1);
+        hist.push_detail(&mk_detail(42, 420, Some(false), vec![]), t3_restricted);
+        assert_eq!(hist.net_tx_bytes_per_sec, None);
+        assert_eq!(hist.net_rx_bytes_per_sec, None);
+
+        // Restore valid counters, then verify clear_live_net_rate clears rates cleanly.
+        let t3_restore = t3_restricted + Duration::from_secs(1);
+        hist.push_detail(
+            &mk_detail(
+                42,
+                420,
+                Some(true),
+                vec![mk_sock(
+                    50000,
+                    443,
+                    SocketState::Established,
+                    Some(5000),
+                    Some(8000),
+                )],
+            ),
+            t3_restore,
+        );
+        let t3_restore2 = t3_restore + Duration::from_secs(1);
+        hist.push_detail(
+            &mk_detail(
+                42,
+                420,
+                Some(true),
+                vec![mk_sock(
+                    50000,
+                    443,
+                    SocketState::Established,
+                    Some(5500),
+                    Some(8500),
+                )],
+            ),
+            t3_restore2,
+        );
+        assert_eq!(hist.net_tx_bytes_per_sec, Some(500.0));
+        hist.clear_live_net_rate();
+        assert_eq!(hist.net_tx_bytes_per_sec, None);
+        assert_eq!(hist.net_rx_bytes_per_sec, None);
+
+        // Re-seed counters, then transition to all-TIME_WAIT emits 0 bps since counters were seen.
+        let t3_seed = t3_restore2 + Duration::from_secs(1);
+        hist.push_detail(
+            &mk_detail(
+                42,
+                420,
+                Some(true),
+                vec![mk_sock(
+                    50000,
+                    443,
+                    SocketState::Established,
+                    Some(6000),
+                    Some(9000),
+                )],
+            ),
+            t3_seed,
+        );
+        let t4 = t3_seed + Duration::from_secs(1);
         hist.push_detail(
             &mk_detail(
                 42,
