@@ -328,9 +328,20 @@ pub fn render(
         .map(ordered_net_interfaces)
         .unwrap_or_default();
     let net_avail_rows = usize::from(net_chunks[3].height);
+    let net_total_rows: usize = net_ordered.iter().map(|n| net_entry_height(n)).sum();
     let net_max_scroll = net_max_scroll_offset(&net_ordered, net_avail_rows);
     io_ui.net_scroll = io_ui.net_scroll.min(net_max_scroll);
     let net_visible = net_window_count(&net_ordered, io_ui.net_scroll, net_avail_rows).max(1);
+    let net_row_offset = if io_ui.net_scroll >= net_max_scroll {
+        net_total_rows.saturating_sub(net_avail_rows)
+    } else {
+        net_ordered
+            .iter()
+            .take(io_ui.net_scroll)
+            .map(|n| net_entry_height(n))
+            .sum()
+    };
+    let net_scrollbar = (net_row_offset, net_avail_rows, net_total_rows);
     io_ui.net_overflow = net_max_scroll > 0;
     io_ui.net_area = Rect::new(
         net_chunks[2].x,
@@ -375,6 +386,7 @@ pub fn render(
         &net_chunks,
         &net_ordered,
         net_visible,
+        net_scrollbar,
         state,
         scroll_frac,
         mirrored,
@@ -770,6 +782,7 @@ fn render_net_side(
     chunks: &[Rect],
     net_ordered: &[&retch_sysinfo::NetIoSnapshot],
     net_visible: usize,
+    net_scrollbar: (usize, usize, usize),
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
@@ -800,7 +813,7 @@ fn render_net_side(
         .snapshot
         .net_io
         .as_deref()
-        .and_then(|nets| select_header_wifi(nets, io_ui.pinned_net.as_deref()));
+        .and_then(|nets| select_header_wifi(nets, net_series.pinned_name.as_deref()));
     let header_w = usize::from(chunks[0].width);
     let full_left_w = 2
         + net_title.chars().count()
@@ -999,9 +1012,9 @@ fn render_net_side(
         draw_vertical_scrollbar(
             buf,
             chunks[3],
-            io_ui.net_scroll,
-            net_visible,
-            net_ordered.len(),
+            net_scrollbar.0,
+            net_scrollbar.1,
+            net_scrollbar.2,
             theme,
         );
     }
@@ -1273,5 +1286,94 @@ mod tests {
         assert_eq!(net_window_count(&nets, 0, 1), 1);
         assert_eq!(net_window_count(&[], 0, 5), 0);
         assert_eq!(net_max_scroll_offset(&[], 5), 0);
+    }
+
+    #[test]
+    fn mixed_height_net_scrollbar_keeps_thumb_height_and_advances_monotonically() {
+        let mut nets = Vec::new();
+        for i in 0..5 {
+            let mut iface = mk_net(&format!("wlan{i}"), true, i == 0, Some(2402), 1000, 1000);
+            iface.wifi = Some(retch_sysinfo::WifiLinkSnapshot::default());
+            nets.push(iface);
+        }
+        for i in 0..6 {
+            nets.push(mk_net(
+                &format!("eth{i}"),
+                true,
+                false,
+                Some(1000),
+                500,
+                500,
+            ));
+        }
+
+        let mut state = TelemetryState {
+            static_hw: std::sync::Arc::new(retch_sysinfo::StaticHardware::detect()),
+            snapshot: retch_sysinfo::LiveSnapshot::default(),
+            history: crate::history::TelemetryHistory::new(16),
+            scroll: crate::history::GraphScroll::new(std::time::Duration::from_secs(1)),
+            last_sample_at: Instant::now(),
+            sample_interval: std::time::Duration::from_secs(1),
+            sample_count: 1,
+            paused: false,
+            inspected_target: None,
+            inspected_detail: None,
+            inspected_history: crate::collector::InspectedHistory::default(),
+            inspected_env_target: None,
+            inspected_env: crate::collector::InspectedEnv::default(),
+        };
+        state.snapshot.net_io = Some(nets.clone());
+        let ordered = ordered_net_interfaces(&nets);
+        let area = Rect::new(0, 0, 120, 28);
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let mut anims = BarAnimations::default();
+        let now = Instant::now();
+
+        let mut io_ui = IoUiState::default();
+        let mut buf = Buffer::empty(area);
+        render(
+            &mut buf, area, &state, 0.0, true, false, &mut io_ui, &mut anims, now, &theme,
+        );
+        let avail_rows = usize::from(io_ui.net_list_area.height);
+        let max_scroll = net_max_scroll_offset(&ordered, avail_rows);
+        assert!(max_scroll >= 3);
+
+        let mut thumb_heights = Vec::new();
+        let mut thumb_tops = Vec::new();
+        for offset in 0..=max_scroll {
+            let mut ui = IoUiState {
+                net_scroll: offset,
+                ..Default::default()
+            };
+            let mut frame = Buffer::empty(area);
+            render(
+                &mut frame, area, &state, 0.0, true, false, &mut ui, &mut anims, now, &theme,
+            );
+            let sb_x = ui.net_list_area.right() - 1;
+            let thumbs: Vec<u16> = (ui.net_list_area.y..ui.net_list_area.bottom())
+                .filter(|&y| frame[(sb_x, y)].symbol() == "┃")
+                .collect();
+            assert!(
+                !thumbs.is_empty(),
+                "expected scrollbar thumb at offset={offset}"
+            );
+            thumb_heights.push(thumbs.len());
+            thumb_tops.push(thumbs[0] - ui.net_list_area.y);
+        }
+
+        assert!(
+            thumb_heights.windows(2).all(|w| w[0] == w[1]),
+            "thumb height must stay constant across mixed-height scroll: {thumb_heights:?}"
+        );
+        assert_eq!(thumb_tops[0], 0);
+        assert_eq!(
+            thumb_tops.last().copied().unwrap() + thumb_heights[0] as u16,
+            avail_rows as u16
+        );
+        assert!(
+            thumb_tops.windows(2).all(|w| w[0] <= w[1]),
+            "thumb top must advance monotonically: {thumb_tops:?}"
+        );
+        assert!(thumb_tops.first() < thumb_tops.last());
     }
 }

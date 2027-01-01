@@ -1244,7 +1244,7 @@ fn render_io_band(
         .snapshot
         .net_io
         .as_deref()
-        .and_then(|nets| select_header_wifi(nets, pinned_net));
+        .and_then(|nets| select_header_wifi(nets, net_series.pinned_name.as_deref()));
     let header_w = usize::from(net_header_area.width);
     let full_left_w = 2
         + net_title.chars().count()

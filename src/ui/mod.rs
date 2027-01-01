@@ -64,8 +64,11 @@ pub(crate) fn select_header_wifi<'a>(
     nets: &'a [retch_sysinfo::NetIoSnapshot],
     pinned_net: Option<&str>,
 ) -> Option<&'a retch_sysinfo::NetIoSnapshot> {
-    if let Some(pin) = pinned_net {
-        return nets.iter().find(|n| n.interface == pin && n.wifi.is_some());
+    if let Some(pin) = pinned_net
+        && !pin.eq_ignore_ascii_case("all")
+        && let Some(pinned_iface) = nets.iter().find(|n| n.interface == pin)
+    {
+        return pinned_iface.wifi.is_some().then_some(pinned_iface);
     }
     if let Some(active_wifi) = nets.iter().find(|n| n.is_active && n.wifi.is_some()) {
         return Some(active_wifi);
@@ -6081,6 +6084,14 @@ mod tests {
             mk_wired("eth0", false),
         ];
         assert!(select_header_wifi(&wifi_and_wired, Some("eth0")).is_none());
+        assert_eq!(
+            select_header_wifi(&wifi_and_wired, Some("all")).map(|n| n.interface.as_str()),
+            Some("wlan0")
+        );
+        assert_eq!(
+            select_header_wifi(&wifi_and_wired, Some("missing0")).map(|n| n.interface.as_str()),
+            Some("wlan0")
+        );
 
         // 1 Overview at 80, 120, and 160 cols: never shows SSID; shows signal/rate/standard when space permits.
         let mut state = sample_state();
@@ -6140,6 +6151,29 @@ mod tests {
             pinned_hdr.contains("Net [eth0]") && !pinned_hdr.contains("dBm"),
             "wired pin must suppress Wi-Fi header badge: {pinned_hdr}"
         );
+
+        // `"all"` and unresolved pins fall back to aggregate in `net_series`, keeping the Wi-Fi badge.
+        for pin in ["all", "missing0"] {
+            let mut fallback_ui = UiState {
+                active_tab: 0,
+                mirrored: true,
+                io_ui: views::io::IoUiState {
+                    pinned_net: Some(pin.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let fallback_buf = render_buf(160, 36, &state, &mut fallback_ui);
+            let fallback_hdr: String =
+                row_text(&fallback_buf, fallback_ui.overview_ui.net_header_area.y)
+                    .chars()
+                    .take(80)
+                    .collect();
+            assert!(
+                fallback_hdr.contains("Wi-Fi 6") && fallback_hdr.contains("-48 dBm"),
+                "pin={pin:?} must keep Wi-Fi badge on aggregate fallback: {fallback_hdr}"
+            );
+        }
 
         // 4 Net/Disk at 160 cols: Row 1 has 2402M, Row 3 has SSID + radio + RX/TX + colored dBm (%), exact row slots.
         let mut io_ui = UiState {
