@@ -13,16 +13,20 @@ use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_bit_rate, format_bytes, format_pct, format_rate, format_rate_compact, truncate_ellipsis,
+    format_bit_rate, format_bit_rate_compact, format_bytes, format_link_speed_mbps, format_pct,
+    format_rate, format_rate_compact, format_wifi_band_label, format_wifi_band_short,
+    format_wifi_rate_short, format_wifi_standard, sanitize_terminal_text, truncate_ellipsis,
 };
-use crate::ui::build_psi_header_spans;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::braille_wave::{DualWavePanel, RateUnit};
 use crate::ui::widgets::chrome::{
-    draw_section_header, draw_section_header_full, draw_section_header_spans,
-    draw_vertical_scrollbar, format_scroll_badge,
+    draw_section_header, draw_section_header_full, draw_vertical_scrollbar, format_scroll_badge,
 };
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
+use crate::ui::{
+    build_psi_header_spans, build_wifi_header_spans, format_wifi_signal_full, select_header_wifi,
+    wifi_signal_color,
+};
 
 /// Orders network interfaces so active and traffic-bearing links appear before idle virtual ones.
 pub(crate) fn ordered_net_interfaces(
@@ -45,6 +49,51 @@ pub(crate) fn ordered_net_interfaces(
     let mut ordered: Vec<&retch_sysinfo::NetIoSnapshot> = nets.iter().collect();
     ordered.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
     ordered
+}
+
+fn net_entry_height(iface: &retch_sysinfo::NetIoSnapshot) -> usize {
+    if iface.wifi.is_some() { 3 } else { 2 }
+}
+
+fn net_window_count(
+    nets: &[&retch_sysinfo::NetIoSnapshot],
+    start: usize,
+    avail_rows: usize,
+) -> usize {
+    if start >= nets.len() || avail_rows == 0 {
+        return 0;
+    }
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for iface in &nets[start..] {
+        let h = net_entry_height(iface);
+        if count > 0 && used + h > avail_rows {
+            break;
+        }
+        used += h;
+        count += 1;
+        if used >= avail_rows {
+            break;
+        }
+    }
+    count
+}
+
+fn net_max_scroll_offset(nets: &[&retch_sysinfo::NetIoSnapshot], avail_rows: usize) -> usize {
+    if nets.is_empty() || avail_rows == 0 {
+        return 0;
+    }
+    let mut used = 0usize;
+    let mut start = nets.len();
+    for (idx, iface) in nets.iter().enumerate().rev() {
+        let h = net_entry_height(iface);
+        if start < nets.len() && used + h > avail_rows {
+            break;
+        }
+        used += h;
+        start = idx;
+    }
+    start.min(nets.len().saturating_sub(1))
 }
 
 /// Selectable scrollable panes on the `4 Net/Disk` tab.
@@ -93,6 +142,7 @@ pub struct IoUiState {
     pub net_list_area: Rect,
     pub disk_list_area: Rect,
     pub net_names: Vec<String>,
+    pub net_row_slots: Vec<Option<String>>,
     pub disk_names: Vec<String>,
     pub net_overflow: bool,
     pub disk_overflow: bool,
@@ -230,6 +280,7 @@ pub fn render(
         io_ui.net_list_area = Rect::default();
         io_ui.disk_list_area = Rect::default();
         io_ui.net_names.clear();
+        io_ui.net_row_slots.clear();
         io_ui.disk_names.clear();
         io_ui.net_overflow = false;
         io_ui.disk_overflow = false;
@@ -276,9 +327,21 @@ pub fn render(
         .as_deref()
         .map(ordered_net_interfaces)
         .unwrap_or_default();
-    let net_visible = (net_chunks[3].height / 2).max(1) as usize;
-    let net_max_scroll = net_ordered.len().saturating_sub(net_visible);
+    let net_avail_rows = usize::from(net_chunks[3].height);
+    let net_total_rows: usize = net_ordered.iter().map(|n| net_entry_height(n)).sum();
+    let net_max_scroll = net_max_scroll_offset(&net_ordered, net_avail_rows);
     io_ui.net_scroll = io_ui.net_scroll.min(net_max_scroll);
+    let net_visible = net_window_count(&net_ordered, io_ui.net_scroll, net_avail_rows).max(1);
+    let net_row_offset = if io_ui.net_scroll >= net_max_scroll {
+        net_total_rows.saturating_sub(net_avail_rows)
+    } else {
+        net_ordered
+            .iter()
+            .take(io_ui.net_scroll)
+            .map(|n| net_entry_height(n))
+            .sum()
+    };
+    let net_scrollbar = (net_row_offset, net_avail_rows, net_total_rows);
     io_ui.net_overflow = net_max_scroll > 0;
     io_ui.net_area = Rect::new(
         net_chunks[2].x,
@@ -323,6 +386,7 @@ pub fn render(
         &net_chunks,
         &net_ordered,
         net_visible,
+        net_scrollbar,
         state,
         scroll_frac,
         mirrored,
@@ -718,11 +782,12 @@ fn render_net_side(
     chunks: &[Rect],
     net_ordered: &[&retch_sysinfo::NetIoSnapshot],
     net_visible: usize,
+    net_scrollbar: (usize, usize, usize),
     state: &TelemetryState,
     scroll_frac: f64,
     mirrored: bool,
     eco_mode: bool,
-    io_ui: &IoUiState,
+    io_ui: &mut IoUiState,
     multi_overflow: bool,
     now: Instant,
     theme: &Theme,
@@ -738,21 +803,65 @@ fn render_net_side(
     } else {
         state.history.net_series(io_ui.pinned_net.as_deref(), now)
     };
-    let tx_str = format!("↑ {}", format_bit_rate(net_series.upper_now));
-    let rx_str = format!("↓ {}", format_bit_rate(net_series.lower_now));
+    let tx_full = format!("↑ {}", format_bit_rate(net_series.upper_now));
+    let rx_full = format!("↓ {}", format_bit_rate(net_series.lower_now));
     let net_title = match net_series.pinned_name {
         Some(ref name) => format!("Network [{}]", truncate_ellipsis(name, 12)),
         None => "Network".to_string(),
     };
-    draw_section_header_spans(
+    let wifi_iface = state
+        .snapshot
+        .net_io
+        .as_deref()
+        .and_then(|nets| select_header_wifi(nets, net_series.pinned_name.as_deref()));
+    let header_w = usize::from(chunks[0].width);
+    let full_left_w = 2
+        + net_title.chars().count()
+        + 2
+        + tx_full.chars().count()
+        + 2
+        + rx_full.chars().count()
+        + 3;
+    let (tx_str, rx_str, sep, net_right_owned) = if let Some(iface) = wifi_iface {
+        let full_right =
+            build_wifi_header_spans(iface, header_w.saturating_sub(full_left_w), theme);
+        if !full_right.is_empty() {
+            (tx_full, rx_full, "  ", full_right)
+        } else {
+            let tx_compact = format!("↑ {}", format_bit_rate_compact(net_series.upper_now));
+            let rx_compact = format!("↓ {}", format_bit_rate_compact(net_series.lower_now));
+            let compact_left_w = 2
+                + net_title.chars().count()
+                + 2
+                + tx_compact.chars().count()
+                + 1
+                + rx_compact.chars().count()
+                + 3;
+            let compact_right =
+                build_wifi_header_spans(iface, header_w.saturating_sub(compact_left_w), theme);
+            if !compact_right.is_empty() {
+                (tx_compact, rx_compact, " ", compact_right)
+            } else {
+                (tx_full, rx_full, "  ", Vec::new())
+            }
+        }
+    } else {
+        (tx_full, rx_full, "  ", Vec::new())
+    };
+    let net_right: Vec<(&str, ratatui::style::Color)> = net_right_owned
+        .iter()
+        .map(|(s, c)| (s.as_str(), *c))
+        .collect();
+    draw_section_header_full(
         buf,
         chunks[0],
         &net_title,
         &[
             (&tx_str, theme.net_tx),
-            ("  ", theme.fg_muted),
+            (sep, theme.fg_muted),
             (&rx_str, theme.net_rx),
         ],
+        &net_right,
         theme.net_tx,
         theme,
     );
@@ -801,6 +910,7 @@ fn render_net_side(
     } else {
         chunks[3]
     };
+    io_ui.net_row_slots = vec![None; usize::from(net_inner.height)];
     let mut y = net_inner.y;
     for iface in net_ordered.iter().skip(io_ui.net_scroll).take(net_visible) {
         if y >= net_inner.bottom() {
@@ -822,7 +932,7 @@ fn render_net_side(
         };
         let speed = iface
             .link_speed_mbps
-            .map(|m| format!("{m}M"))
+            .map(format_link_speed_mbps)
             .unwrap_or_default();
         let is_pinned = io_ui.pinned_net.as_deref() == Some(iface.interface.as_str());
         let name_prefix = if is_pinned { "★" } else { " " };
@@ -855,6 +965,7 @@ fn render_net_side(
             ),
         ]);
         buf.set_line(net_inner.x + 5, y, &line, net_inner.width.saturating_sub(6));
+        io_ui.net_row_slots[usize::from(y - net_inner.y)] = Some(iface.interface.clone());
         y += 1;
         if y < net_inner.bottom() {
             let mut sub_parts = Vec::new();
@@ -876,6 +987,24 @@ fn render_net_side(
                 truncate_ellipsis(&sub, net_inner.width.saturating_sub(2) as usize),
                 Style::default().fg(theme.fg_dim),
             );
+            io_ui.net_row_slots[usize::from(y - net_inner.y)] = Some(iface.interface.clone());
+            y += 1;
+        }
+        if let Some(ref wifi) = iface.wifi
+            && y < net_inner.bottom()
+        {
+            let wifi_line = build_wifi_interface_line(
+                wifi,
+                usize::from(net_inner.width.saturating_sub(8)),
+                theme,
+            );
+            buf.set_line(
+                net_inner.x + 1,
+                y,
+                &wifi_line,
+                net_inner.width.saturating_sub(2),
+            );
+            io_ui.net_row_slots[usize::from(y - net_inner.y)] = Some(iface.interface.clone());
             y += 1;
         }
     }
@@ -883,12 +1012,182 @@ fn render_net_side(
         draw_vertical_scrollbar(
             buf,
             chunks[3],
-            io_ui.net_scroll,
-            net_visible,
-            net_ordered.len(),
+            net_scrollbar.0,
+            net_scrollbar.1,
+            net_scrollbar.2,
             theme,
         );
     }
+}
+
+fn build_wifi_interface_line<'a>(
+    wifi: &retch_sysinfo::WifiLinkSnapshot,
+    avail: usize,
+    theme: &Theme,
+) -> Line<'a> {
+    let dim = Style::default().fg(theme.fg_dim);
+    let muted = Style::default().fg(theme.fg_muted);
+    let sig_style = Style::default().fg(wifi_signal_color(wifi, theme));
+
+    let mut spans = vec![Span::styled("      ", dim)];
+    if avail == 0 {
+        return Line::from(spans);
+    }
+
+    let rate_str = match (wifi.rx_bitrate_mbps, wifi.tx_bitrate_mbps) {
+        (Some(r), Some(t)) if r.is_finite() && r > 0.0 && t.is_finite() && t > 0.0 => {
+            let rs = format_wifi_rate_short(f64::from(r));
+            let ts = format_wifi_rate_short(f64::from(t));
+            if rs.ends_with('M') && ts.ends_with('M') {
+                Some(format!("↓{}/↑{ts}", &rs[..rs.len() - 1]))
+            } else {
+                Some(format!("↓{rs}/↑{ts}"))
+            }
+        }
+        (Some(r), _) if r.is_finite() && r > 0.0 => {
+            Some(format!("↓{}", format_wifi_rate_short(f64::from(r))))
+        }
+        (_, Some(t)) if t.is_finite() && t > 0.0 => {
+            Some(format!("↑{}", format_wifi_rate_short(f64::from(t))))
+        }
+        _ => None,
+    };
+    let sig_full = format_wifi_signal_full(wifi);
+    let sig_compact = wifi
+        .signal_dbm
+        .map(|d| format!("{d}dBm"))
+        .or_else(|| wifi.signal_pct.map(|p| format!("{p}%")));
+    let sig_tiny = wifi
+        .signal_pct
+        .map(|p| format!("{p}%"))
+        .or_else(|| wifi.signal_dbm.map(|d| format!("{d}dBm")));
+
+    let mut tail_spans: Vec<Span<'a>> = Vec::new();
+    let mut metrics_w = 0usize;
+    let combined_w = match (&rate_str, &sig_full) {
+        (Some(r), Some(s)) => r.chars().count() + 3 + s.chars().count(),
+        (Some(r), None) => r.chars().count(),
+        (None, Some(s)) => s.chars().count(),
+        (None, None) => 0,
+    };
+    if combined_w > 0 && combined_w <= avail {
+        if let Some(ref r) = rate_str {
+            tail_spans.push(Span::styled(r.clone(), dim));
+        }
+        if rate_str.is_some() && sig_full.is_some() {
+            tail_spans.push(Span::styled(" · ", dim));
+        }
+        if let Some(ref s) = sig_full {
+            tail_spans.push(Span::styled(s.clone(), sig_style));
+        }
+        metrics_w = combined_w;
+    } else if let Some(ref s) = sig_full
+        && s.chars().count() <= avail
+    {
+        tail_spans.push(Span::styled(s.clone(), sig_style));
+        metrics_w = s.chars().count();
+    } else if let Some(ref s) = sig_compact
+        && s.chars().count() <= avail
+    {
+        tail_spans.push(Span::styled(s.clone(), sig_style));
+        metrics_w = s.chars().count();
+    } else if let Some(ref s) = sig_tiny
+        && s.chars().count() <= avail
+    {
+        tail_spans.push(Span::styled(s.clone(), sig_style));
+        metrics_w = s.chars().count();
+    } else if let Some(ref r) = rate_str
+        && r.chars().count() <= avail
+    {
+        tail_spans.push(Span::styled(r.clone(), dim));
+        metrics_w = r.chars().count();
+    }
+
+    let left_budget = if metrics_w > 0 {
+        avail.saturating_sub(metrics_w + 3)
+    } else {
+        avail
+    };
+    let ssid = wifi
+        .ssid
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty());
+    let std_str = wifi
+        .phy_standard
+        .as_deref()
+        .map(|p| format_wifi_standard(p, wifi.freq_mhz).to_string());
+    let band_ch_w = format_wifi_band_short(wifi.freq_mhz, wifi.channel, wifi.channel_width_mhz);
+    let band_only = wifi
+        .freq_mhz
+        .and_then(format_wifi_band_label)
+        .map(|s| s.to_string());
+    let join_opt = |a: Option<&str>, b: Option<&str>| -> Option<String> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(format!("{x} {y}")),
+            (Some(x), None) => Some(x.to_string()),
+            (None, Some(y)) => Some(y.to_string()),
+            (None, None) => None,
+        }
+    };
+    let radio_full = join_opt(std_str.as_deref(), band_ch_w.as_deref());
+    let radio_short = join_opt(std_str.as_deref(), band_only.as_deref());
+
+    let mut left_spans: Vec<Span<'a>> = Vec::new();
+    if left_budget > 0 {
+        if let Some(ref raw_ssid) = ssid {
+            let ssid_w = raw_ssid.chars().count();
+            let try_pair = |radio: Option<&str>, min_ssid: usize| -> Option<(String, String)> {
+                let r = radio?;
+                let rw = r.chars().count();
+                if left_budget >= min_ssid + 3 + rw {
+                    let max_ssid = left_budget - 3 - rw;
+                    let shown = if ssid_w <= max_ssid {
+                        raw_ssid.clone()
+                    } else {
+                        truncate_ellipsis(raw_ssid, max_ssid)
+                    };
+                    Some((shown, r.to_string()))
+                } else {
+                    None
+                }
+            };
+            if let Some((s_txt, r_txt)) = try_pair(radio_full.as_deref(), 8)
+                .or_else(|| try_pair(radio_short.as_deref(), 6))
+                .or_else(|| try_pair(std_str.as_deref(), 6))
+            {
+                left_spans.push(Span::styled(s_txt, muted));
+                left_spans.push(Span::styled(" · ", dim));
+                left_spans.push(Span::styled(r_txt, dim));
+            } else if left_budget >= 4 {
+                left_spans.push(Span::styled(
+                    truncate_ellipsis(raw_ssid, left_budget),
+                    muted,
+                ));
+            }
+        } else {
+            let chosen = [
+                radio_full.as_deref(),
+                radio_short.as_deref(),
+                std_str.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|s| s.chars().count() <= left_budget);
+            if let Some(r_txt) = chosen {
+                left_spans.push(Span::styled(r_txt.to_string(), dim));
+            }
+        }
+    }
+
+    let has_left = !left_spans.is_empty();
+    let has_tail = !tail_spans.is_empty();
+    spans.extend(left_spans);
+    if has_left && has_tail {
+        spans.push(Span::styled(" · ", dim));
+    }
+    spans.extend(tail_spans);
+    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -954,5 +1253,127 @@ mod tests {
 
         assert_eq!(ui.toggle_pin_disk("sda".to_string()), Some("sda"));
         assert_eq!(ui.toggle_pin_disk("sda".to_string()), None);
+    }
+
+    #[test]
+    fn net_variable_height_window_and_max_scroll_mix_wifi_and_wired() {
+        let mut wifi = mk_net("wlan0", true, true, Some(2402), 100, 100);
+        wifi.wifi = Some(retch_sysinfo::WifiLinkSnapshot::default());
+        let eth0 = mk_net("eth0", true, false, Some(1000), 50, 50);
+        let eth1 = mk_net("eth1", false, false, None, 0, 0);
+        let nets = vec![&wifi, &eth0, &eth1]; // heights: 3, 2, 2 (total 7)
+
+        // Exact fit at height 7 -> max_scroll 0, all 3 visible.
+        assert_eq!(net_max_scroll_offset(&nets, 7), 0);
+        assert_eq!(net_window_count(&nets, 0, 7), 3);
+
+        // Height 6: tail [eth0, eth1] (4) fits, [wifi, eth0, eth1] (7) does not -> max_scroll 1.
+        assert_eq!(net_max_scroll_offset(&nets, 6), 1);
+        assert_eq!(net_window_count(&nets, 0, 6), 2); // wifi(3) + eth0(2) = 5 <= 6
+        assert_eq!(net_window_count(&nets, 1, 6), 2); // eth0(2) + eth1(2) = 4 <= 6
+
+        // Height 4: [eth0, eth1] (4) fits exactly -> max_scroll 1.
+        assert_eq!(net_max_scroll_offset(&nets, 4), 1);
+        assert_eq!(net_window_count(&nets, 0, 4), 1); // wifi(3), cannot fit eth0(2)
+
+        // Height 3: only eth1(2) fits at tail -> max_scroll 2.
+        assert_eq!(net_max_scroll_offset(&nets, 3), 2);
+        assert_eq!(net_window_count(&nets, 0, 3), 1);
+        assert_eq!(net_window_count(&nets, 2, 3), 1);
+
+        // Height 1: still reports 1 entry when non-empty and clamps max_scroll to last entry.
+        assert_eq!(net_max_scroll_offset(&nets, 1), 2);
+        assert_eq!(net_window_count(&nets, 0, 1), 1);
+        assert_eq!(net_window_count(&[], 0, 5), 0);
+        assert_eq!(net_max_scroll_offset(&[], 5), 0);
+    }
+
+    #[test]
+    fn mixed_height_net_scrollbar_keeps_thumb_height_and_advances_monotonically() {
+        let mut nets = Vec::new();
+        for i in 0..5 {
+            let mut iface = mk_net(&format!("wlan{i}"), true, i == 0, Some(2402), 1000, 1000);
+            iface.wifi = Some(retch_sysinfo::WifiLinkSnapshot::default());
+            nets.push(iface);
+        }
+        for i in 0..6 {
+            nets.push(mk_net(
+                &format!("eth{i}"),
+                true,
+                false,
+                Some(1000),
+                500,
+                500,
+            ));
+        }
+
+        let mut state = TelemetryState {
+            static_hw: std::sync::Arc::new(retch_sysinfo::StaticHardware::detect()),
+            snapshot: retch_sysinfo::LiveSnapshot::default(),
+            history: crate::history::TelemetryHistory::new(16),
+            scroll: crate::history::GraphScroll::new(std::time::Duration::from_secs(1)),
+            last_sample_at: Instant::now(),
+            sample_interval: std::time::Duration::from_secs(1),
+            sample_count: 1,
+            paused: false,
+            inspected_target: None,
+            inspected_detail: None,
+            inspected_history: crate::collector::InspectedHistory::default(),
+            inspected_env_target: None,
+            inspected_env: crate::collector::InspectedEnv::default(),
+        };
+        state.snapshot.net_io = Some(nets.clone());
+        let ordered = ordered_net_interfaces(&nets);
+        let area = Rect::new(0, 0, 120, 28);
+        let theme = Theme::from_id(crate::ui::theme::ThemeId::CatppuccinMocha, false);
+        let mut anims = BarAnimations::default();
+        let now = Instant::now();
+
+        let mut io_ui = IoUiState::default();
+        let mut buf = Buffer::empty(area);
+        render(
+            &mut buf, area, &state, 0.0, true, false, &mut io_ui, &mut anims, now, &theme,
+        );
+        let avail_rows = usize::from(io_ui.net_list_area.height);
+        let max_scroll = net_max_scroll_offset(&ordered, avail_rows);
+        assert!(max_scroll >= 3);
+
+        let mut thumb_heights = Vec::new();
+        let mut thumb_tops = Vec::new();
+        for offset in 0..=max_scroll {
+            let mut ui = IoUiState {
+                net_scroll: offset,
+                ..Default::default()
+            };
+            let mut frame = Buffer::empty(area);
+            render(
+                &mut frame, area, &state, 0.0, true, false, &mut ui, &mut anims, now, &theme,
+            );
+            let sb_x = ui.net_list_area.right() - 1;
+            let thumbs: Vec<u16> = (ui.net_list_area.y..ui.net_list_area.bottom())
+                .filter(|&y| frame[(sb_x, y)].symbol() == "┃")
+                .collect();
+            assert!(
+                !thumbs.is_empty(),
+                "expected scrollbar thumb at offset={offset}"
+            );
+            thumb_heights.push(thumbs.len());
+            thumb_tops.push(thumbs[0] - ui.net_list_area.y);
+        }
+
+        assert!(
+            thumb_heights.windows(2).all(|w| w[0] == w[1]),
+            "thumb height must stay constant across mixed-height scroll: {thumb_heights:?}"
+        );
+        assert_eq!(thumb_tops[0], 0);
+        assert_eq!(
+            thumb_tops.last().copied().unwrap() + thumb_heights[0] as u16,
+            avail_rows as u16
+        );
+        assert!(
+            thumb_tops.windows(2).all(|w| w[0] <= w[1]),
+            "thumb top must advance monotonically: {thumb_tops:?}"
+        );
+        assert!(thumb_tops.first() < thumb_tops.last());
     }
 }

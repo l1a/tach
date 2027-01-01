@@ -150,7 +150,7 @@ Right-click `Net` / `Disk` wave header (Overview)
 : Switch scroll focus between `Interfaces`, `Devices`, and `Filesystems`. When multiple panes overflow, the focused pane's scroll badge displays a leading dot (`●`).
 
 `n` / `d` / click row or wave header / right-click / `Esc`
-: Cycle or toggle pinning of a specific network interface (`n` or click the `Network` wave header) or disk device (`d` or click the `Disk I/O` wave header) to drive the wave panels (and `Overview`). Click an interface or device row to toggle its pin, right-click the wave header or pane to unpin back to aggregate view, or press `Esc` to reset both.
+: Cycle or toggle pinning of a specific network interface (`n` or click the `Network` wave header) or disk device (`d` or click the `Disk I/O` wave header) to drive the wave panels (and `Overview`). Wi-Fi interfaces display a third row with sanitized SSID, PHY standard, band/channel/width, RX/TX rates, and severity-colored signal (`dBm`/`%`), while the compact `Net` / `Network` wave headers show signal, speed, and standard without SSID (suppressed when an active physical wired NIC is present or pinned). Click an interface or device row to toggle its pin, right-click the wave header or pane to unpin back to aggregate view, or press `Esc` to reset both.
 
 ## Processes Tab (5)
 

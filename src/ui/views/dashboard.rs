@@ -13,12 +13,11 @@ use ratatui::widgets::Widget;
 
 use crate::collector::TelemetryState;
 use crate::format::{
-    format_bit_rate, format_bytes, format_bytes_compact, format_duration, format_freq_mhz,
-    format_pct, format_pct_col, format_rate, format_rate_compact, format_temp, format_watts,
-    proc_cpu_total_pct, scale_proc_cpu_pct, truncate_ellipsis,
+    format_bit_rate, format_bit_rate_compact, format_bytes, format_bytes_compact, format_duration,
+    format_freq_mhz, format_pct, format_pct_col, format_rate, format_rate_compact, format_temp,
+    format_watts, proc_cpu_total_pct, scale_proc_cpu_pct, truncate_ellipsis,
 };
 use crate::history::{effective_gpu_util_pct, gpu_identity_key};
-use crate::ui::build_psi_header_spans;
 use crate::ui::theme::Theme;
 use crate::ui::views::cpu::format_cpu_section_title;
 use crate::ui::views::gpu::{
@@ -27,12 +26,11 @@ use crate::ui::views::gpu::{
 use crate::ui::widgets::braille_wave::{
     BrailleWavePanel, DUAL_WAVE_LABEL_CHARS, DualWavePanel, RateUnit,
 };
-use crate::ui::widgets::chrome::{
-    draw_section_header, draw_section_header_full, draw_section_header_spans,
-};
+use crate::ui::widgets::chrome::{draw_section_header, draw_section_header_full};
 use crate::ui::widgets::core_grid::render_core_grid;
 use crate::ui::widgets::glow_bar::{BarAnimations, GlowBar};
 use crate::ui::widgets::mem_bar::{SegmentedMemBar, memory_segments};
+use crate::ui::{build_psi_header_spans, build_wifi_header_spans, select_header_wifi};
 
 /// Interactive hitboxes recorded during `1 Overview` rendering for mouse actions.
 #[derive(Debug, Default, Clone)]
@@ -1234,23 +1232,67 @@ fn render_io_band(
     } else {
         state.history.net_series(pinned_net, now)
     };
-    let tx_str = format!("↑ {}", format_bit_rate(net_series.upper_now));
-    let rx_str = format!("↓ {}", format_bit_rate(net_series.lower_now));
+    let tx_full = format!("↑ {}", format_bit_rate(net_series.upper_now));
+    let rx_full = format!("↓ {}", format_bit_rate(net_series.lower_now));
     let net_title = match net_series.pinned_name {
         Some(ref name) => format!("Net [{}]", truncate_ellipsis(name, 10)),
         None => "Net".to_string(),
     };
     let net_header_area = Rect::new(cols[0].x, cols[0].y, cols[0].width, 1);
     overview_ui.net_header_area = net_header_area;
-    draw_section_header_spans(
+    let wifi_iface = state
+        .snapshot
+        .net_io
+        .as_deref()
+        .and_then(|nets| select_header_wifi(nets, net_series.pinned_name.as_deref()));
+    let header_w = usize::from(net_header_area.width);
+    let full_left_w = 2
+        + net_title.chars().count()
+        + 2
+        + tx_full.chars().count()
+        + 2
+        + rx_full.chars().count()
+        + 3;
+    let (tx_str, rx_str, sep, net_right_owned) = if let Some(iface) = wifi_iface {
+        let full_right =
+            build_wifi_header_spans(iface, header_w.saturating_sub(full_left_w), theme);
+        if !full_right.is_empty() {
+            (tx_full, rx_full, "  ", full_right)
+        } else {
+            let tx_compact = format!("↑ {}", format_bit_rate_compact(net_series.upper_now));
+            let rx_compact = format!("↓ {}", format_bit_rate_compact(net_series.lower_now));
+            let compact_left_w = 2
+                + net_title.chars().count()
+                + 2
+                + tx_compact.chars().count()
+                + 1
+                + rx_compact.chars().count()
+                + 3;
+            let compact_right =
+                build_wifi_header_spans(iface, header_w.saturating_sub(compact_left_w), theme);
+            if !compact_right.is_empty() {
+                (tx_compact, rx_compact, " ", compact_right)
+            } else {
+                (tx_full, rx_full, "  ", Vec::new())
+            }
+        }
+    } else {
+        (tx_full, rx_full, "  ", Vec::new())
+    };
+    let net_right: Vec<(&str, ratatui::style::Color)> = net_right_owned
+        .iter()
+        .map(|(s, c)| (s.as_str(), *c))
+        .collect();
+    draw_section_header_full(
         buf,
         net_header_area,
         &net_title,
         &[
             (&tx_str, theme.net_tx),
-            ("  ", theme.fg_muted),
+            (sep, theme.fg_muted),
             (&rx_str, theme.net_rx),
         ],
+        &net_right,
         theme.net_tx,
         theme,
     );

@@ -361,6 +361,91 @@ pub fn format_battery_state(state: retch_sysinfo::BatteryState) -> &'static str 
     }
 }
 
+/// Replaces ASCII/Unicode control characters with spaces so untrusted text cannot inject ANSI escapes.
+pub fn sanitize_terminal_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Formats a network link speed in Mbps for compact `{:>6}` columns (`100M`, `2402M`, `10G`, `11.5G`).
+pub fn format_link_speed_mbps(mbps: u64) -> String {
+    if mbps >= 10_000 {
+        if mbps.is_multiple_of(1_000) {
+            format!("{}G", mbps / 1_000)
+        } else {
+            format!("{:.1}G", mbps as f64 / 1_000.0)
+        }
+    } else {
+        format!("{mbps}M")
+    }
+}
+
+/// Formats a Wi-Fi PHY bitrate in Mbps concisely (`2402M`, `866M`, `6.5M`, `11.5G`).
+/// Returns an empty string for non-finite or non-positive values.
+pub fn format_wifi_rate_short(mbps: f64) -> String {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return String::new();
+    }
+    if mbps >= 10_000.0 {
+        format!("{:.1}G", mbps / 1_000.0)
+    } else if mbps >= 10.0 {
+        format!("{mbps:.0}M")
+    } else {
+        format!("{mbps:.1}M")
+    }
+}
+
+/// Maps a Wi-Fi PHY standard string (e.g. `802.11ax`) to a short generation label (`Wi-Fi 6`/`6E`).
+pub fn format_wifi_standard(phy: &str, freq_mhz: Option<u32>) -> &str {
+    match phy {
+        "802.11be" => "Wi-Fi 7",
+        "802.11ax" => {
+            if freq_mhz.is_some_and(|f| f >= 5900) {
+                "Wi-Fi 6E"
+            } else {
+                "Wi-Fi 6"
+            }
+        }
+        "802.11ac" => "Wi-Fi 5",
+        "802.11n" => "Wi-Fi 4",
+        other => other,
+    }
+}
+
+/// Formats a Wi-Fi frequency band label (`2.4GHz`, `5GHz`, `6GHz`) when in a known band.
+pub fn format_wifi_band_label(freq_mhz: u32) -> Option<&'static str> {
+    match freq_mhz {
+        2400..=2500 => Some("2.4GHz"),
+        4900..=5900 => Some("5GHz"),
+        5925..=7125 => Some("6GHz"),
+        _ => None,
+    }
+}
+
+/// Formats Wi-Fi band, channel, and channel width concisely (e.g. `5GHz ch149 160MHz`).
+pub fn format_wifi_band_short(
+    freq_mhz: Option<u32>,
+    channel: Option<u32>,
+    width_mhz: Option<u16>,
+) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(band) = freq_mhz.and_then(format_wifi_band_label) {
+        parts.push(band.to_string());
+    }
+    if let Some(ch) = channel {
+        parts.push(format!("ch{ch}"));
+    }
+    if let Some(w) = width_mhz {
+        parts.push(format!("{w}MHz"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 /// Truncates `text` to at most `max_chars` Unicode scalar values, appending `…` if cut.
 pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -672,5 +757,66 @@ mod tests {
         assert_eq!(format_rtt_us(7_300), "7.3ms");
         assert_eq!(format_rtt_us(59_000), "59ms");
         assert_eq!(format_rtt_us(1_250_000), "1.25s");
+    }
+
+    #[test]
+    fn wifi_formatters_and_sanitizer_handle_edge_cases() {
+        assert_eq!(
+            sanitize_terminal_text("Test\x1b[31m\n\r\tSSID"),
+            "Test [31m   SSID"
+        );
+
+        for (mbps, expected) in [
+            (100, "100M"),
+            (866, "866M"),
+            (1_000, "1000M"),
+            (2_402, "2402M"),
+            (5_764, "5764M"),
+            (10_000, "10G"),
+            (11_500, "11.5G"),
+            (25_000, "25G"),
+            (100_000, "100G"),
+        ] {
+            let s = format_link_speed_mbps(mbps);
+            assert_eq!(s, expected, "mbps={mbps}");
+            assert!(s.chars().count() <= 6, "mbps={mbps}: {s:?}");
+        }
+
+        assert_eq!(format_wifi_rate_short(f64::NAN), "");
+        assert_eq!(format_wifi_rate_short(0.0), "");
+        assert_eq!(format_wifi_rate_short(-5.0), "");
+        assert_eq!(format_wifi_rate_short(1.0), "1.0M");
+        assert_eq!(format_wifi_rate_short(6.5), "6.5M");
+        assert_eq!(format_wifi_rate_short(72.2), "72M");
+        assert_eq!(format_wifi_rate_short(866.7), "867M");
+        assert_eq!(format_wifi_rate_short(2402.0), "2402M");
+        assert_eq!(format_wifi_rate_short(10_500.0), "10.5G");
+
+        assert_eq!(format_wifi_standard("802.11be", Some(6135)), "Wi-Fi 7");
+        assert_eq!(format_wifi_standard("802.11ax", Some(5745)), "Wi-Fi 6");
+        assert_eq!(format_wifi_standard("802.11ax", Some(5955)), "Wi-Fi 6E");
+        assert_eq!(format_wifi_standard("802.11ax", None), "Wi-Fi 6");
+        assert_eq!(format_wifi_standard("802.11ac", Some(5180)), "Wi-Fi 5");
+        assert_eq!(format_wifi_standard("802.11n", Some(2437)), "Wi-Fi 4");
+        assert_eq!(format_wifi_standard("802.11g", Some(2412)), "802.11g");
+
+        assert_eq!(
+            format_wifi_band_short(Some(5745), Some(149), Some(160)),
+            Some("5GHz ch149 160MHz".to_string())
+        );
+        assert_eq!(
+            format_wifi_band_short(Some(6135), Some(37), Some(320)),
+            Some("6GHz ch37 320MHz".to_string())
+        );
+        assert_eq!(
+            format_wifi_band_short(Some(2437), Some(6), None),
+            Some("2.4GHz ch6".to_string())
+        );
+        assert_eq!(
+            format_wifi_band_short(None, Some(149), None),
+            Some("ch149".to_string())
+        );
+        assert_eq!(format_wifi_band_short(None, None, None), None);
+        assert_eq!(format_wifi_band_short(Some(900), None, None), None);
     }
 }

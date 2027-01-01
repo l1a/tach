@@ -15,13 +15,172 @@ use ratatui::style::{Color, Style};
 use retch_sysinfo::SensorCategory;
 
 use crate::collector::TelemetryState;
-use crate::format::{format_temp, format_watts};
+use crate::format::{format_temp, format_watts, format_wifi_rate_short, format_wifi_standard};
 use crate::ui::theme::Theme;
 use crate::ui::views::processes::ProcessUiState;
 use crate::ui::widgets::chrome::{
     StatusBarHitbox, StatusHints, TabHitbox, render_status_bar, render_tab_bar,
 };
 use crate::ui::widgets::glow_bar::BarAnimations;
+
+/// Returns a theme-aware severity color for a Wi-Fi link signal reading.
+pub(crate) fn wifi_signal_color(wifi: &retch_sysinfo::WifiLinkSnapshot, theme: &Theme) -> Color {
+    if let Some(pct) = wifi.signal_pct {
+        if pct >= 60 {
+            theme.good
+        } else if pct >= 35 {
+            theme.warn
+        } else {
+            theme.crit
+        }
+    } else if let Some(dbm) = wifi.signal_dbm {
+        if dbm >= -65 {
+            theme.good
+        } else if dbm >= -78 {
+            theme.warn
+        } else {
+            theme.crit
+        }
+    } else {
+        theme.fg_muted
+    }
+}
+
+/// Formats Wi-Fi signal strength with raw dBm and percentage when available (`-48 dBm (100%)`).
+pub(crate) fn format_wifi_signal_full(wifi: &retch_sysinfo::WifiLinkSnapshot) -> Option<String> {
+    match (wifi.signal_dbm, wifi.signal_pct) {
+        (Some(dbm), Some(pct)) => Some(format!("{dbm} dBm ({pct}%)")),
+        (Some(dbm), None) => Some(format!("{dbm} dBm")),
+        (None, Some(pct)) => Some(format!("{pct}%")),
+        (None, None) => None,
+    }
+}
+
+/// Picks the Wi-Fi interface (if any) to summarize in compact `Net` / `Network` wave headers.
+///
+/// Pinning a wired or VPN interface suppresses the Wi-Fi readout; an active physical wired NIC
+/// (one reporting a link speed without Wi-Fi metadata) also suppresses it.
+pub(crate) fn select_header_wifi<'a>(
+    nets: &'a [retch_sysinfo::NetIoSnapshot],
+    pinned_net: Option<&str>,
+) -> Option<&'a retch_sysinfo::NetIoSnapshot> {
+    if let Some(pin) = pinned_net
+        && !pin.eq_ignore_ascii_case("all")
+        && let Some(pinned_iface) = nets.iter().find(|n| n.interface == pin)
+    {
+        return pinned_iface.wifi.is_some().then_some(pinned_iface);
+    }
+    if let Some(active_wifi) = nets.iter().find(|n| n.is_active && n.wifi.is_some()) {
+        return Some(active_wifi);
+    }
+    if nets
+        .iter()
+        .any(|n| n.is_active && n.link_speed_mbps.is_some() && n.wifi.is_none())
+    {
+        return None;
+    }
+    views::io::ordered_net_interfaces(nets)
+        .into_iter()
+        .find(|n| n.is_up && n.wifi.is_some())
+}
+
+/// Builds width-adaptive right-aligned Wi-Fi header spans (**omitting SSID**) fitting `max_width`.
+pub(crate) fn build_wifi_header_spans(
+    iface: &retch_sysinfo::NetIoSnapshot,
+    max_width: usize,
+    theme: &Theme,
+) -> Vec<(String, Color)> {
+    let Some(wifi) = iface.wifi.as_ref() else {
+        return Vec::new();
+    };
+    let sig_color = wifi_signal_color(wifi, theme);
+    let std_str = wifi
+        .phy_standard
+        .as_deref()
+        .map(|p| format_wifi_standard(p, wifi.freq_mhz).to_string());
+    let sig_full = format_wifi_signal_full(wifi);
+    let sig_compact = wifi
+        .signal_dbm
+        .map(|d| format!("{d}dBm"))
+        .or_else(|| wifi.signal_pct.map(|p| format!("{p}%")));
+    let sig_tiny = wifi
+        .signal_pct
+        .map(|p| format!("{p}%"))
+        .or_else(|| wifi.signal_dbm.map(|d| format!("{d}dBm")));
+    let rate_mbps = match (wifi.rx_bitrate_mbps, wifi.tx_bitrate_mbps) {
+        (Some(r), Some(t)) if r.is_finite() && t.is_finite() => Some(f64::from(r.max(t))),
+        (Some(r), _) if r.is_finite() => Some(f64::from(r)),
+        (_, Some(t)) if t.is_finite() => Some(f64::from(t)),
+        _ => iface.link_speed_mbps.map(|m| m as f64),
+    };
+    let speed = rate_mbps
+        .map(format_wifi_rate_short)
+        .filter(|s| !s.is_empty());
+
+    let spans_len =
+        |spans: &[(String, Color)]| -> usize { spans.iter().map(|(s, _)| s.chars().count()).sum() };
+    let join_sep = |parts: Vec<(String, Color)>, sep: &str| -> Vec<(String, Color)> {
+        let mut out = Vec::with_capacity(parts.len() * 2);
+        for (idx, part) in parts.into_iter().enumerate() {
+            if idx > 0 {
+                out.push((sep.to_string(), theme.fg_dim));
+            }
+            out.push(part);
+        }
+        out
+    };
+
+    let mut tier1_parts = Vec::with_capacity(3);
+    if let Some(ref s) = std_str {
+        tier1_parts.push((s.clone(), theme.fg_muted));
+    }
+    if let Some(ref s) = sig_full {
+        tier1_parts.push((s.clone(), sig_color));
+    }
+    if let Some(ref s) = speed {
+        tier1_parts.push((s.clone(), theme.fg_muted));
+    }
+    let tier1 = join_sep(tier1_parts, " · ");
+
+    let mut tier2_parts = Vec::with_capacity(2);
+    if let Some(ref s) = sig_full {
+        tier2_parts.push((s.clone(), sig_color));
+    }
+    if let Some(ref s) = speed {
+        tier2_parts.push((s.clone(), theme.fg_muted));
+    }
+    let tier2 = join_sep(tier2_parts, " · ");
+
+    let tier3 = sig_full
+        .into_iter()
+        .map(|s| (s, sig_color))
+        .collect::<Vec<_>>();
+
+    let mut tier4_parts = Vec::with_capacity(2);
+    if let Some(ref s) = sig_compact {
+        tier4_parts.push((s.clone(), sig_color));
+    }
+    if let Some(ref s) = speed {
+        tier4_parts.push((s.clone(), theme.fg_muted));
+    }
+    let tier4 = join_sep(tier4_parts, " ");
+
+    let tier5 = sig_compact
+        .into_iter()
+        .map(|s| (s, sig_color))
+        .collect::<Vec<_>>();
+    let tier6 = sig_tiny
+        .into_iter()
+        .map(|s| (s, sig_color))
+        .collect::<Vec<_>>();
+
+    for tier in [tier1, tier2, tier3, tier4, tier5, tier6] {
+        if !tier.is_empty() && spans_len(&tier) <= max_width {
+            return tier;
+        }
+    }
+    Vec::new()
+}
 
 /// Returns a theme-aware severity color for a PSI stall percentage.
 pub(crate) fn psi_severity_color(avg10: f32, theme: &Theme) -> Color {
@@ -5835,6 +5994,249 @@ mod tests {
         assert_eq!(
             frame_a, frame_b,
             "eco_mode should produce identical inter-sample frames"
+        );
+    }
+
+    #[test]
+    fn wifi_telemetry_renders_on_overview_and_net_disk_with_sanitization_and_hitboxes() {
+        let theme = Theme::from_id(ThemeId::CatppuccinMocha, false);
+        let mk_wifi_iface = |name: &str, is_active: bool, ssid: &str| {
+            let mut iface = retch_sysinfo::NetIoSnapshot::default();
+            iface.interface = name.to_string();
+            iface.is_up = true;
+            iface.is_active = is_active;
+            iface.link_speed_mbps = Some(2402);
+            iface.rx_bytes_per_sec = 125_000.0;
+            iface.tx_bytes_per_sec = 62_500.0;
+            iface.rx_packets_per_sec = Some(120.0);
+            iface.tx_packets_per_sec = Some(80.0);
+            iface.rx_errors = Some(0);
+            iface.tx_errors = Some(0);
+            iface.rx_total_bytes = 10_485_760;
+            iface.tx_total_bytes = 2_097_152;
+            let mut wifi = retch_sysinfo::WifiLinkSnapshot::default();
+            wifi.ssid = Some(ssid.to_string());
+            wifi.signal_dbm = Some(-48);
+            wifi.signal_pct = Some(100);
+            wifi.rx_bitrate_mbps = Some(2402.0);
+            wifi.tx_bitrate_mbps = Some(1729.0);
+            wifi.freq_mhz = Some(5745);
+            wifi.channel = Some(149);
+            wifi.channel_width_mhz = Some(160);
+            wifi.phy_standard = Some("802.11ax".to_string());
+            iface.wifi = Some(wifi);
+            iface
+        };
+        let mk_wired = |name: &str, is_active: bool| {
+            let mut iface = retch_sysinfo::NetIoSnapshot::default();
+            iface.interface = name.to_string();
+            iface.is_up = true;
+            iface.is_active = is_active;
+            iface.link_speed_mbps = Some(1000);
+            iface.rx_total_bytes = 4_096;
+            iface.tx_total_bytes = 2_048;
+            iface
+        };
+        let mk_vpn = |name: &str, is_active: bool| {
+            let mut iface = retch_sysinfo::NetIoSnapshot::default();
+            iface.interface = name.to_string();
+            iface.is_up = true;
+            iface.is_active = is_active;
+            iface.rx_total_bytes = 1_024;
+            iface.tx_total_bytes = 1_024;
+            iface
+        };
+
+        let render_buf = |w: u16, h: u16, st: &TelemetryState, ui: &mut UiState| -> Buffer {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                render_frame(f.buffer_mut(), area, st, ui, &theme, Instant::now());
+            })
+            .unwrap();
+            term.backend().buffer().clone()
+        };
+        let buf_text = |buf: &Buffer| -> String {
+            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let row_text = |buf: &Buffer, y: u16| -> String {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+
+        // Selection rules: wired active hides Wi-Fi; speedless VPN active falls back to Wi-Fi; wired pin hides Wi-Fi.
+        let wired_active = vec![
+            mk_wifi_iface("wlan0", false, "TestWiFi"),
+            mk_wired("eth0", true),
+        ];
+        assert!(select_header_wifi(&wired_active, None).is_none());
+        let vpn_active = vec![
+            mk_vpn("wg0", true),
+            mk_wifi_iface("wlan0", false, "TestWiFi"),
+        ];
+        assert_eq!(
+            select_header_wifi(&vpn_active, None).map(|n| n.interface.as_str()),
+            Some("wlan0")
+        );
+        let wifi_and_wired = vec![
+            mk_wifi_iface("wlan0", true, "TestWiFi"),
+            mk_wired("eth0", false),
+        ];
+        assert!(select_header_wifi(&wifi_and_wired, Some("eth0")).is_none());
+        assert_eq!(
+            select_header_wifi(&wifi_and_wired, Some("all")).map(|n| n.interface.as_str()),
+            Some("wlan0")
+        );
+        assert_eq!(
+            select_header_wifi(&wifi_and_wired, Some("missing0")).map(|n| n.interface.as_str()),
+            Some("wlan0")
+        );
+
+        // 1 Overview at 80, 120, and 160 cols: never shows SSID; shows signal/rate/standard when space permits.
+        let mut state = sample_state();
+        state.snapshot.net_io = Some(wifi_and_wired.clone());
+        state.history.push_net(&wifi_and_wired);
+        for (w, expect_full) in [(80u16, false), (120u16, true), (160u16, true)] {
+            let mut ui = UiState {
+                active_tab: 0,
+                mirrored: true,
+                ..Default::default()
+            };
+            let buf = render_buf(w, 36, &state, &mut ui);
+            let hdr = row_text(&buf, ui.overview_ui.net_header_area.y);
+            let net_hdr: String = hdr.chars().take(usize::from(w / 2)).collect();
+            assert!(
+                !buf_text(&buf).contains("TestWiFi"),
+                "Overview must never display SSID at {w} cols: {net_hdr}"
+            );
+            assert!(
+                net_hdr.contains("↑") && net_hdr.contains("↓"),
+                "Overview Net header must keep TX/RX rates at {w} cols: {net_hdr}"
+            );
+            if expect_full {
+                assert!(
+                    net_hdr.contains("-48 dBm") || net_hdr.contains("-48dBm"),
+                    "expected dBm signal in Overview Net header at {w} cols: {net_hdr}"
+                );
+                assert!(
+                    net_hdr.contains("2402M"),
+                    "expected link rate in Overview Net header at {w} cols: {net_hdr}"
+                );
+            }
+            if w == 160 {
+                assert!(
+                    net_hdr.contains("Wi-Fi 6"),
+                    "expected Wi-Fi generation at 160 cols: {net_hdr}"
+                );
+            }
+        }
+
+        // Pinning a wired NIC removes Wi-Fi from Overview Net header.
+        let mut pinned_ui = UiState {
+            active_tab: 0,
+            mirrored: true,
+            io_ui: views::io::IoUiState {
+                pinned_net: Some("eth0".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pinned_buf = render_buf(160, 36, &state, &mut pinned_ui);
+        let pinned_hdr: String = row_text(&pinned_buf, pinned_ui.overview_ui.net_header_area.y)
+            .chars()
+            .take(80)
+            .collect();
+        assert!(
+            pinned_hdr.contains("Net [eth0]") && !pinned_hdr.contains("dBm"),
+            "wired pin must suppress Wi-Fi header badge: {pinned_hdr}"
+        );
+
+        // `"all"` and unresolved pins fall back to aggregate in `net_series`, keeping the Wi-Fi badge.
+        for pin in ["all", "missing0"] {
+            let mut fallback_ui = UiState {
+                active_tab: 0,
+                mirrored: true,
+                io_ui: views::io::IoUiState {
+                    pinned_net: Some(pin.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let fallback_buf = render_buf(160, 36, &state, &mut fallback_ui);
+            let fallback_hdr: String =
+                row_text(&fallback_buf, fallback_ui.overview_ui.net_header_area.y)
+                    .chars()
+                    .take(80)
+                    .collect();
+            assert!(
+                fallback_hdr.contains("Wi-Fi 6") && fallback_hdr.contains("-48 dBm"),
+                "pin={pin:?} must keep Wi-Fi badge on aggregate fallback: {fallback_hdr}"
+            );
+        }
+
+        // 4 Net/Disk at 160 cols: Row 1 has 2402M, Row 3 has SSID + radio + RX/TX + colored dBm (%), exact row slots.
+        let mut io_ui = UiState {
+            active_tab: 3,
+            mirrored: true,
+            ..Default::default()
+        };
+        let io_buf = render_buf(160, 36, &state, &mut io_ui);
+        let io_hdr: String = row_text(&io_buf, io_ui.io_ui.net_header_area.y)
+            .chars()
+            .take(80)
+            .collect();
+        assert!(
+            io_hdr.contains("Wi-Fi 6")
+                && io_hdr.contains("-48 dBm")
+                && !io_hdr.contains("TestWiFi"),
+            "Network wave header must show Wi-Fi summary without SSID: {io_hdr}"
+        );
+        let list_y = io_ui.io_ui.net_list_area.y;
+        let r0 = row_text(&io_buf, list_y);
+        let r2 = row_text(&io_buf, list_y + 2);
+        assert!(
+            r0.contains("wlan0") && r0.contains("2402M"),
+            "expected wlan0 speed 2402M on row 0: {r0}"
+        );
+        assert!(
+            r2.contains("TestWiFi")
+                && r2.contains("Wi-Fi 6")
+                && r2.contains("5GHz ch149 160MHz")
+                && r2.contains("↓2402/↑1729M")
+                && r2.contains("-48 dBm (100%)"),
+            "expected full Wi-Fi telemetry on row 2: {r2}"
+        );
+        let dbm_col = r2.find("-48 dBm").unwrap();
+        let dbm_x = r2[..dbm_col].chars().count() as u16;
+        assert_eq!(io_buf[(dbm_x, list_y + 2)].fg, theme.good);
+        assert_eq!(
+            &io_ui.io_ui.net_row_slots[..6],
+            &[
+                Some("wlan0".to_string()),
+                Some("wlan0".to_string()),
+                Some("wlan0".to_string()),
+                Some("eth0".to_string()),
+                Some("eth0".to_string()),
+                None,
+            ]
+        );
+
+        // Untrusted SSID with ANSI ESC / newline control chars is sanitized before rendering.
+        let evil_nets = vec![mk_wifi_iface("wlan0", true, "\x1b[31mEvil\nSSID")];
+        state.snapshot.net_io = Some(evil_nets);
+        let mut evil_ui = UiState {
+            active_tab: 3,
+            mirrored: true,
+            ..Default::default()
+        };
+        let evil_buf = render_buf(180, 36, &state, &mut evil_ui);
+        let evil_r2 = row_text(&evil_buf, evil_ui.io_ui.net_list_area.y + 2);
+        assert!(
+            evil_r2.contains(" [31mEvil SSID")
+                && !evil_r2.contains('\x1b')
+                && !evil_r2.contains('\n'),
+            "expected control chars sanitized in SSID row: {evil_r2:?}"
         );
     }
 }
