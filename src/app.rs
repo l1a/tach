@@ -2436,12 +2436,18 @@ fn handle_mouse(
                 } else if rect_contains(ui.io_ui.net_list_area, mouse.column, mouse.row) {
                     ui.io_ui.focused = IoPane::Interfaces;
                     let rel_row = (mouse.row - ui.io_ui.net_list_area.y) as usize;
-                    let visible = (ui.io_ui.net_list_area.height / 2).max(1) as usize;
-                    let slot = rel_row / 2;
-                    if slot < visible
-                        && let Some(name) =
+                    let hit = if !ui.io_ui.net_row_slots.is_empty() {
+                        ui.io_ui.net_row_slots.get(rel_row).cloned().flatten()
+                    } else {
+                        let visible = (ui.io_ui.net_list_area.height / 2).max(1) as usize;
+                        let slot = rel_row / 2;
+                        if slot < visible {
                             ui.io_ui.net_names.get(ui.io_ui.net_scroll + slot).cloned()
-                    {
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(name) = hit {
                         let msg = match ui.io_ui.toggle_pin_net(name) {
                             Some(n) => format!("Net wave: {n}"),
                             None => "Net wave: All interfaces".to_string(),
@@ -3553,6 +3559,80 @@ mod tests {
             .redraw
         );
         assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("eth1"));
+    }
+
+    #[test]
+    fn net_list_click_maps_three_row_wifi_and_trailing_blank_slots() {
+        let collector = CollectorHandle::spawn(Duration::from_secs(60), 30, false, false);
+        let mut ui = UiState {
+            active_tab: 3,
+            io_ui: crate::ui::views::io::IoUiState {
+                net_list_area: Rect::new(0, 10, 50, 6),
+                net_area: Rect::new(0, 9, 50, 7),
+                net_names: vec!["wlan0".to_string(), "eth0".to_string()],
+                net_row_slots: vec![
+                    Some("wlan0".to_string()),
+                    Some("wlan0".to_string()),
+                    Some("wlan0".to_string()),
+                    Some("eth0".to_string()),
+                    Some("eth0".to_string()),
+                    None,
+                ],
+                net_scroll: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let state = test_state_with_procs(Vec::new());
+        let mut theme = Theme::from_id(ThemeId::default(), false);
+        let mut active_custom = false;
+        let mut user_cycled_theme = false;
+        let mut interval_ms = 1000u64;
+        let mut paused = false;
+        let now = Instant::now();
+
+        let mut click = |ui: &mut UiState, row: u16| {
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 8,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                ui,
+                &mut theme,
+                None,
+                &mut active_custom,
+                &mut user_cycled_theme,
+                None,
+                &mut interval_ms,
+                &mut paused,
+                &collector,
+                &state,
+                now,
+            )
+            .redraw
+        };
+
+        // Rows 10, 11, 12 all belong to the 3-line Wi-Fi entry `wlan0`.
+        assert!(click(&mut ui, 10));
+        assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("wlan0"));
+        assert!(click(&mut ui, 11));
+        assert_eq!(ui.io_ui.pinned_net, None);
+        assert!(click(&mut ui, 12));
+        assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("wlan0"));
+
+        // Rows 13 and 14 belong to the 2-line wired entry `eth0`.
+        assert!(click(&mut ui, 13));
+        assert_eq!(ui.io_ui.pinned_net.as_deref(), Some("eth0"));
+        assert!(click(&mut ui, 14));
+        assert_eq!(ui.io_ui.pinned_net, None);
+
+        // Trailing blank row 15 leaves pin unchanged while focusing Interfaces.
+        assert!(click(&mut ui, 15));
+        assert_eq!(ui.io_ui.focused, IoPane::Interfaces);
+        assert_eq!(ui.io_ui.pinned_net, None);
     }
 
     #[test]
